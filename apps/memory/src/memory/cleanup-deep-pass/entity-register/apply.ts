@@ -24,6 +24,7 @@ import { linkEntityIdentity } from "../../entity-attribute-wiring.ts";
 import { isMidChainNode } from "../../entity-placement-loop-internal/chain-structure.ts";
 import { createEntityRow, ENTITY_REGISTER_GATE_SOURCE, shouldCreateEntityRow } from "../../entity-row-gate.ts";
 import { toNfc } from "../../nfc.ts";
+import { nodeEmbeddingText } from "../../node-embedding-text.ts";
 import { withMemoryMutationLock } from "../../shared-memory-mutation-lock.ts";
 import { runImmediateTransactionAsync } from "./apply-transaction.ts";
 import { readMemoEventAt } from "./candidate-query.ts";
@@ -214,6 +215,18 @@ function earlierLinkTargets(ctx: ApplyContext): LinkTarget[] {
 }
 
 /**
+ * 메모(원본)의 지금 project_id — 일정 노드가 같은 값을 갖는다. 메모 행이 없으면 번호를 밝혀 멈춘다
+ * (일정 노드를 프로젝트 없이 만들지 않는다).
+ */
+function readMemoProjectId(store: SqliteMemoryStore, memoId: number): string | null {
+  const row = store.getRawDb().query("SELECT project_id FROM knowledge_nodes WHERE id = ?").get(memoId) as
+    | { project_id: string | null }
+    | null;
+  if (row === null) throw new Error(`${ERROR_PREFIX}: 메모 ${memoId} 가 knowledge_nodes 에 없어 일정 노드의 프로젝트를 정할 수 없음`);
+  return row.project_id;
+}
+
+/**
  * 트랜잭션 안에서 메모 event_at 을 다시 읽어 비어 있을 때만 inferred 로 채우고 기록을 남긴다. 의미 추출의 setEventAt 은
  * 기억 쓰기 잠금을 잡지 않아 판정과 쓰기 사이에 값이 들어올 수 있다 — 그러면 쓰지 않고 skipped 에 사유를 남긴다
  * (판정이 낡은 것이 아니라 채울 것이 없어진 것이라 메모의 다른 반영은 그대로 간다). 출처 검사(canWriteField)는
@@ -269,7 +282,7 @@ export async function applyMemoChanges(
     const skipped: ApplyOutcome["skipped"] = [];
     const prepared = await prepareEntities(ctx, changes.entities, skipped);
     const scheduleTitle = schedule ? toNfc(schedule.title) : null;
-    const scheduleVector = scheduleTitle !== null ? await store.embedder.embed(scheduleTitle) : null;
+    const scheduleVector = scheduleTitle !== null ? await store.embedder.embed(nodeEmbeddingText(scheduleTitle)) : null;
     const earlierTargets = schedule ? earlierLinkTargets(ctx) : [];
 
     // ── 쓰기(트랜잭션 안): 본문이 동기 SQL 인 저장소 메서드만 기다린다 ──
@@ -325,6 +338,8 @@ export async function applyMemoChanges(
           {
             content: scheduleTitle,
             sourceType: "llm_extract",
+            // 파생물은 원본의 프로젝트를 따른다(단계 B 설계 3.2·3.4, 판정 R76) — 트랜잭션 안에서 메모의 지금 값을 읽는다.
+            project_id: readMemoProjectId(store, memo.nodeId),
             metadata: {
               [SCHEDULE_OCCURRENCE_KEY]: true,
               [SCHEDULE_SOURCE_NODE_KEY]: memo.nodeId,

@@ -28,7 +28,7 @@ beforeEach(() => {
 afterEach(() => db.close());
 
 function save(content: string) {
-  return saveSharedMemoryInput(store, { content, source: "mcp", author: "claude-code", projectId: null, force: true });
+  return saveSharedMemoryInput(store, { aiRecordsDecompose: false, content, source: "mcp", author: "claude-code", projectId: null, force: true });
 }
 
 function projectCount(): number {

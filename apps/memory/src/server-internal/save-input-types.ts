@@ -19,14 +19,32 @@ import type { ChunkingSettings } from "../memory/origin-chunks.ts";
 import type { WriteGuardOptions } from "./write-guard/write-guard.ts";
 import type { DuplicateCheckOptions } from "./write-guard/duplicate-check.ts";
 import { describeInputSource, type NodeSourceRef } from "../memory/node-sources/source-ref.ts";
+import { INPUT_KIND_METADATA_KEY, type InputKind } from "../memory/input-kind.ts";
+import type { ConflictCandidateView, SaveConflictCheck } from "./save-input-conflicts.ts";
+import { CONFLICT_SCAN_METADATA_KEY } from "../memory/conflict-scan-targets.ts";
+import { CONFLICT_SCAN_SKIP_METADATA_KEY } from "../memory/conflict-scan-skip.ts";
+import { CONFLICT_DISMISSALS_METADATA_KEY } from "../memory/conflict-dismissal.ts";
+import type { ConflictScanQueue } from "../memory/conflict-scan-queue.ts";
 
 /**
  * 서버만 기록하는 metadata 칸 (SA-0). 가시성 판정이 sharedMemory·extractedTo 를,
  * 백필 후보 판정이 extracted·extractedTo 를 읽는다. 클라이언트 자유 metadata 로
  * 채우면 개정 번호·상태·계보를 위조할 수 있으므로 REST 저장 라우트는 400 으로
  * 거르고, saveTextInput 은 extraMetadata 로 이 칸을 받지 않는다.
+ *
+ * inputKind(저장 도구의 종류, 2026-12-08 단계 B 설계 2.5)도 서버가 저장 통로에서 정해 쓰는 칸이다 —
+ * saveTextInput 은 args.inputKind 로만 받는다.
+ *
+ * conflictScan(저장 뒤 문장 단위 충돌 검사의 표지, 2026-12-08 단계 C 16.7.4)도 검사만 쓴다 — 클라이언트가 채우면
+ * 검사하지 않은 기록을 검사한 것처럼 꾸밀 수 있다.
+ *
+ * conflictDismissals("충돌 아님" 기록, 2026-12-08 단계 C 6.1)도 "충돌 아님" 처리만 쓴다 — 클라이언트가 채우면 아무도
+ * 확인하지 않은 쌍을 충돌 검사에서 빼 버릴 수 있다.
  */
-export const SERVER_OWNED_METADATA_KEYS = ["sharedMemory", "extracted", "extractedTo"] as const;
+export const SERVER_OWNED_METADATA_KEYS = [
+  "sharedMemory", "extracted", "extractedTo", INPUT_KIND_METADATA_KEY, CONFLICT_SCAN_METADATA_KEY,
+  CONFLICT_SCAN_SKIP_METADATA_KEY, CONFLICT_DISMISSALS_METADATA_KEY,
+] as const;
 export type ServerOwnedMetadataKey = (typeof SERVER_OWNED_METADATA_KEYS)[number];
 
 /** metadata 에 든 첫 서버 관리 칸. 값이 null 이어도 칸이 있으면 해당한다. */
@@ -66,7 +84,13 @@ export interface SaveTextInputArgs {
   importance?: number;
   /** 사용자 손 태그(#태그) — 원본 노드 metadata.tags 로 보존(유실 차단). */
   hashtags?: string[];
-  /** 다중 프로젝트 어휘 가르마. 미지정 시 NULL(공통 어휘). */
+  /**
+   * 다중 프로젝트 어휘 가르마(project 인자). 미지정 시 NULL(공통 어휘).
+   *
+   * 2026-12-08 단계 B 설계 3.4 — saveTextInput 은 이 인자와 본문 사슬로 저장 프로젝트를 먼저 정하고
+   * (resolveWriteProject), 갈래(plain·immediate·일정)에는 이 칸을 **저장 값**으로 바꾼 입력을 넘긴다.
+   * 그래서 갈래 안에서 읽는 args.projectId 는 원본·청크·조각·즉시 추출 문장·일정 기록이 함께 쓰는 값이다.
+   */
   projectId?: string | null;
   /** 청크 분해 설정. 호출처가 settings.chunking 에서 동적으로 읽어 넘긴다. */
   chunking?: SaveTextChunkingSettings;
@@ -110,6 +134,17 @@ export interface SaveTextInputArgs {
    */
   regexEnabled?: boolean;
   /**
+   * 설정 extractor.aiRecords.decompose(2026-12-08 단계 B 설계 2.4, 계획서 P1). 호출처가 호출 시점의
+   * 최신 설정에서 읽어 넘긴다(regexEnabled 와 같은 방식). 거짓·미지정이면 AI 가 쓴 기록(MCP 저장 또는
+   * #AI기록 태그)은 정규식 조각도 즉시 추출(작은 모델 문장)도 만들지 않는다. 참이면 예전처럼 쪼갠다.
+   */
+  aiRecordsDecompose: boolean;
+  /**
+   * 저장 도구의 종류(설계 2.5). 원본 metadata.inputKind 로 서버가 쓴다. 미지정이면 칸을 쓰지 않는다
+   * (종류를 모르는 통로). 클라이언트 metadata 로는 받지 않는다(SERVER_OWNED_METADATA_KEYS).
+   */
+  inputKind?: InputKind;
+  /**
    * 태그 wiring 입력 시점 이동 spec §4.2(T2) — 태그 개념 노드 신규 작성 시 송출할
    * 데이터 변동 trigger. 호출처(memories.ts/ingest.ts)가 deps.autoCleanupTrigger
    * 를 호출 시점에 동적으로 넘긴다(구조분해 금지 정신). 미지정이면 wireHashtagConcepts
@@ -145,13 +180,24 @@ export interface SaveTextInputArgs {
    * 없으면 즉시 추출 갈래가 LLM 을 직접 부른다(잠금을 쥐지 않은 호출처).
    */
   preparedExtraction?: PreparedImmediateExtraction;
+  /**
+   * 2026-12-08 단계 C 16.7.5·16.9.5 (C-3b, 판정 R83) — 저장 뒤 충돌 검사 대기열. 새 원본을 만든 직후 원본 id 를 넣고
+   * (기다리지 않는다) 결과로 conflictCheck 를 정한다. 호출처가 deps.conflictScan 을 *호출 시점에* 넘긴다(구조분해 금지).
+   * 선택 칸이지만 빠지면 조용히 넘기지 않는다 — 저장 결과가 conflictCheck "failed" 와 경고
+   * `conflict check failed: conflict scan queue not wired` 를 싣는다. 운영 저장 길(MCP 저장 도구·/ingest·POST /memories·
+   * 이어 쓰기·나누기)은 모두 넘기고 길마다 시험이 지킨다.
+   */
+  conflictScan?: ConflictScanQueue;
 }
 
 /** prepareImmediateExtraction 결과 — 준비에 쓴 입력과 잠금 밖에서 한 일. */
 export interface PreparedImmediateExtraction {
   /** 준비에 쓴 본문(쓰기 관문을 거친 content)의 sha256. 저장 때 같은 본문인지 확인한다. */
   readonly contentHash: string;
-  /** 준비에 쓴 정규화 projectId. */
+  /**
+   * 준비 때 정한 저장 프로젝트(writeProjectBindingKey) — 저장 값, 사슬이 새 프로젝트를 만들 계획이면
+   * `new:<이름>`. 잠금 안 saveTextInput 이 다시 정한 값과 다르면 멈춘다.
+   */
   readonly projectId: string | null;
   /**
    * 잠금 밖 유사-중복 관문이 계산한 임베딩. 잠금 안 재검사와 원본 저장이 재사용한다
@@ -242,4 +288,15 @@ export interface SaveTextInputResult {
    * 비멱등 wiring 이 추가돼도 재입력이 그것을 다시 돌리지 않게 하는 방어(spec §5.2).
    */
   cacheHit: boolean;
+  /**
+   * 2026-12-08 단계 C 4.4·4.5 — 저장 직후 원본 충돌 검사 결과(save-input-conflicts.ts). saveTextInput 을 거친
+   * kind="memory" 결과에는 세 칸이 항상 함께 있다. entity_patch 결과와, saveTextInput 을 거치지 않는 재전송
+   * 재사용 결과(shared-memory-write.ts replayResult)에는 없다 — 응답을 만드는 곳은 saveResponseConflictReport 로
+   * 읽는다(없으면 재사용 규칙대로 채우고, 새 원본인데 없으면 오류).
+   */
+  conflictCheck?: SaveConflictCheck;
+  /** 열린 충돌 상대 가운데 유사도 높은 순 SAVE_CONFLICT_CANDIDATE_LIMIT 개. */
+  conflictCandidates?: ConflictCandidateView[];
+  /** 자르기 전 열린 충돌 상대 수. */
+  conflictCandidateTotal?: number;
 }

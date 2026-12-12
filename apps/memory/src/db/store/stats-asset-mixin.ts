@@ -34,6 +34,7 @@ import type {
 } from "../store-internal/document-repository.ts";
 import type { DocumentParseStatus } from "../../memory/document-parse-status.ts";
 import type { Constructor, StoreInternals } from "./base.ts";
+import { filterAutoTrashEligibleIdsSync } from "../store-internal/auto-trash-eligibility.ts";
 
 /**
  * abandonDocumentRecord 결과 — kept: 주인 행이 있어(노드 저장이 커밋된 뒤의 실패) 기록을 그대로 뒀다. released: 기록·원장
@@ -128,6 +129,11 @@ export function StatsAssetMixin<TBase extends Constructor<StoreInternals>>(
       maxAgeDays: number,
     ): Promise<ArchivedNode[]> {
       return this.statsRepo.getArchiveSoonToPurge(warnDays, maxAgeDays);
+    }
+
+    /** 자동 휴지통 후보 묶음 중 AI 프로젝트 기억의 파생물이 아닌 id(auto-trash-eligibility.ts). */
+    async filterAutoTrashEligibleIds(ids: readonly number[]): Promise<number[]> {
+      return filterAutoTrashEligibleIdsSync(this.db, ids);
     }
 
     async logAutoCleanupActivity(summary: {

@@ -44,6 +44,7 @@ import {
   renderSemanticExtractionSection,
 } from "./settings-llm-section";
 import { renderDangerZone } from "./settings-danger-zone";
+import { renderBackfillAttemptsPanel } from "./settings-backfill-attempts-panel";
 import { renderDocumentOcrSettingsPanelWith } from "./settings-document-ocr-panel";
 import { DOCUMENT_OCR_API_PROVIDER_LABELS } from "./settings-document-ocr-labels";
 import { createDocumentProcessingApi, linkedDocumentId, renderDocumentProcessingPanel } from "./settings-document-processing";
@@ -149,7 +150,7 @@ const MEMORY_SECTIONS: MemorySectionDescriptor[] = [
 
 const MEMORY_SECTION_PATHS: Record<MemorySectionId, string[]> = {
   basic: ["ui.startPage", "db.path"],
-  ai: ["metadataInfer.enabled"],
+  ai: ["metadataInfer.enabled", "llm.extractor.conflictJudgeAiRecords"],
   cleanup: [
     "autoCleanup.enabled",
     "trashManagement.enabled",
@@ -472,6 +473,15 @@ const MEMORY_SCHEMA_OVERRIDES: Record<
     title: "같은 사실로 볼 기준",
     description: "",
   },
+  "search.conflictMode": {
+    "x-ui": {
+      widget: "select",
+      enumLabels: {
+        flag: "표시만 (두 기억 모두 검색에 나옴)",
+        hide: "새 기억을 숨김 (확인 필요로 바꿈)",
+      },
+    },
+  },
   "search.mentionBoost": {
     title: "사람 이름 보너스",
     description: "",
@@ -500,6 +510,9 @@ const MEMORY_SCHEMA_OVERRIDES: Record<
     title: "이미지 유사도 하한",
     description: "",
   },
+  // 리랭커 점수 하한(단계 D 설계 6.5) — 등록 안 된 모델이면 값이 있어야 서버가 시작되고, 바꾸면 재시작해야
+  // 반영된다. 이 두 사실이 사용자에게 보여야 해서 스키마 설명을 보인다(제목은 스키마의 한글 제목 그대로).
+  "search.resultFloor.rerankerAbsolute": { "x-ui": { showDescription: true } },
   reranker: {
     title: "검색 결과 재정렬",
     description: "",
@@ -512,9 +525,10 @@ const MEMORY_SCHEMA_OVERRIDES: Record<
     title: "재정렬 모델",
     description: "",
   },
+  // 채점 쌍 수 상한(단계 D 설계 5.4) — 후보 수가 아니라 (질의, 글 조각) 쌍 수라 스키마 설명을 보인다.
   "reranker.topK_input": {
-    title: "재정렬할 후보 수",
-    description: "",
+    title: "재정렬 채점 쌍 수 상한",
+    "x-ui": { showDescription: true },
   },
   "reranker.topK_output": {
     title: "최종 결과 수",
@@ -528,16 +542,20 @@ const MEMORY_SCHEMA_OVERRIDES: Record<
   "llm.extractor.maxOutputTokens": { "x-ui": { showDescription: true } },
   // 장소·시각 채우기 출력 한도도 같은 이유(잘림 멈춤·한도 변경 시 재시도·Ollama 창 관계)로 스키마 설명을 보인다.
   "metadataInfer.maxOutputTokens": { "x-ui": { showDescription: true } },
+  // 충돌 판정에 AI 기록 보내기(2026-12-08 단계 C 16.10.6) — 바깥으로 나가는 본문을 정하는 칸이라 스키마 설명을 보인다.
+  "llm.extractor.conflictJudgeAiRecords": {
+    "x-ui": {
+      widget: "select",
+      showDescription: true,
+      enumLabels: { auto: "자동(바깥 API 면 보내지 않음)", on: "늘 보냄", off: "보내지 않음" },
+    },
+  },
   "reranker.host": {
     title: "재정렬 실행 위치",
     description: "",
   },
   valueDecay: {
     title: "시간이 지난 메모리 점수",
-    description: "",
-  },
-  "valueDecay.importanceDecay": {
-    title: "중요도 감소 속도",
     description: "",
   },
   "valueDecay.recencyHalfLifeDays": {
@@ -1078,6 +1096,24 @@ function renderImplementationMemorySection(host: HTMLElement, state: InitState):
     "메모리 처리 결과를 비교하며 조정하는 고급 설정입니다. 특별히 조정할 필요가 없다면 기본값을 유지하세요.";
   host.appendChild(warning);
   renderScopedSettingsForm(host, state, "implementation");
+  attachConflictScanAttemptsPanel(host);
+}
+
+/** 충돌 후보 처리 방식 칸이 없을 때 — 패널 자리를 조용히 다른 곳으로 옮기지 않고 칸 이름으로 멈춘다. */
+const CONFLICT_MODE_FIELD_PATH = "search.conflictMode";
+
+/**
+ * 저장 뒤 충돌 검사 실패 기록 패널(2026-12-08 단계 C 16.7.6) — 검색 설정 묶음의 충돌 후보 처리 방식 칸 바로 아래에 붙인다.
+ * 처음 그릴 때 한 번 불러온다.
+ */
+export function attachConflictScanAttemptsPanel(host: HTMLElement): void {
+  const field = host.querySelector(`.form-field[data-path="${CONFLICT_MODE_FIELD_PATH}"]`);
+  if (field === null) {
+    throw new Error(`설정 화면에 ${CONFLICT_MODE_FIELD_PATH} 칸이 없어 충돌 검사 실패 기록 패널을 붙일 수 없습니다`);
+  }
+  const panel = renderBackfillAttemptsPanel("conflict_scan");
+  field.after(panel.element);
+  void panel.refresh();
 }
 
 function renderMemorySubsection(

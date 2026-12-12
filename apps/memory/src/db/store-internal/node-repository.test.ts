@@ -302,8 +302,8 @@ describe("NodeRepository — 백필 후보 추출 상태와 편집 무효화 (SL
     const set = await fixtureSet();
     const listed = await candidates();
     expect([...listed].sort((a, b) => a - b)).toEqual([...set.eligible].sort((a, b) => a - b));
-    for (const id of set.eligible) expect(store.nodeRepo.isBackfillCandidateEligible(id)).toBe(true);
-    for (const id of set.excluded) expect(store.nodeRepo.isBackfillCandidateEligible(id)).toBe(false);
+    for (const id of set.eligible) expect(store.nodeRepo.isBackfillCandidateEligible(id, { excludeAiAuthored: false })).toBe(true);
+    for (const id of set.excluded) expect(store.nodeRepo.isBackfillCandidateEligible(id, { excludeAiAuthored: false })).toBe(false);
   });
 
   test("긴 글 판정은 SQL 로 하지 않는다 — 청크가 모두 계보 무효화된 옛 원문의 청크 상태를 백필이 읽는다", async () => {
@@ -320,7 +320,7 @@ describe("NodeRepository — 백필 후보 추출 상태와 편집 무효화 (SL
     const before = totalChanges();
     const first = await candidates();
     const second = await candidates();
-    for (const id of [...set.eligible, ...set.excluded]) store.nodeRepo.isBackfillCandidateEligible(id);
+    for (const id of [...set.eligible, ...set.excluded]) store.nodeRepo.isBackfillCandidateEligible(id, { excludeAiAuthored: false });
     store.nodeRepo.getOriginChunkState(set.longInvalidatedChunks);
     expect(second).toEqual(first);
     expect(totalChanges()).toBe(before);

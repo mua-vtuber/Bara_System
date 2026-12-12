@@ -68,6 +68,20 @@ export function ConceptCrudMixin<
       rawName: string,
       roles: ConceptRoleFlags = {},
     ): Promise<string> {
+      return (await this.findOrCreateConceptReportingCreated(rawName, roles))
+        .conceptId;
+    }
+
+    /**
+     * `findOrCreateConcept` 와 같은 동작이되 "이번 호출이 새 행을 만들었는가"를 함께
+     * 돌려준다. 조회와 INSERT 가 같은 동기 구간(첫 await 앞)이라 읽기와 만들기 사이에
+     * 다른 저장이 끼어들 틈이 없다. 개념 탄생 신호(emerge)가 이 칸으로 새로 생긴
+     * 개념만 가려낸다.
+     */
+    async findOrCreateConceptReportingCreated(
+      rawName: string,
+      roles: ConceptRoleFlags = {},
+    ): Promise<{ conceptId: string; created: boolean }> {
       const name = toNfc(rawName).trim();
       if (!name) {
         throw new Error("findOrCreateConcept: name must be non-empty");
@@ -106,7 +120,7 @@ export function ConceptCrudMixin<
             now,
             existing.concept_id,
           );
-        return existing.concept_id;
+        return { conceptId: existing.concept_id, created: false };
       }
 
       const conceptId = this.newConceptId();
@@ -151,7 +165,7 @@ export function ConceptCrudMixin<
       // 게이트(mergeConceptAlias/resolveAliasSuggestion)가 사용자 확인 후 한다.
       await this.detectAndSaveAliasSuggestions(conceptId, rowid, now);
 
-      return conceptId;
+      return { conceptId, created: true };
     }
 
     /**

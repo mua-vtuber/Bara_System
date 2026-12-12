@@ -26,6 +26,11 @@ import {
 } from "./concept-merge-query.ts";
 import type { Constructor, ConceptRepoInternals } from "./concept-repo-base.ts";
 import { toNfc } from "../../memory/nfc.ts";
+import {
+  beginAliasMergeSnapshot,
+  completeAliasMergeSnapshot,
+  type AliasMergeCapture,
+} from "./concept-alias-merge-snapshot.ts";
 
 /**
  * suggestion mixin(detectAndSaveAliasSuggestions·resolveAliasSuggestion)이
@@ -40,7 +45,16 @@ export interface ConceptAliasMergeSurface {
   mergeConceptAlias(
     targetConceptId: string,
     sourceConceptId: string,
+    options?: MergeConceptAliasOptions,
   ): Promise<void>;
+}
+
+/**
+ * suggestionId 를 주면 합치기 직전 상태를 정리 저널에 같은 트랜잭션으로 남긴다(F2f — 되돌리기 근거).
+ * 주지 않는 호출(정리 제안의 동의어 합치기 등)은 기록을 남기지 않는다.
+ */
+export interface MergeConceptAliasOptions {
+  suggestionId?: string;
 }
 
 export function ConceptAliasMergeMixin<
@@ -73,6 +87,7 @@ export function ConceptAliasMergeMixin<
      * 벡터를 트랜잭션 안에서 동기 INSERT 한다(addNode/upsertConceptVec 패턴).
      * extraTxWork 가 주어지면 같은 트랜잭션 콜백 안에서 함께 실행한다(merge 의
      * usage count 합산·엣지 재연결·source 삭제를 한 덩어리로 묶기 위함).
+     * beforeTxWork 는 같은 트랜잭션의 맨 처음(별칭 UPDATE 전)에 실행한다(합치기 직전 상태 기록).
      *
      * concept_nodes_fts 는 ko_aliases/en_aliases UPDATE 트리거(concept_fts_update)가
      * 자동 재동기하므로 별칭이 즉시 개념 FTS 검색에 색인된다(별도 FTS 쓰기 없음).
@@ -86,6 +101,7 @@ export function ConceptAliasMergeMixin<
       alias: string,
       now: string,
       extraTxWork?: () => void,
+      beforeTxWork?: () => void,
     ): Promise<void> {
       const lang = aliasLangOf(alias);
       const newKoAliases =
@@ -108,6 +124,9 @@ export function ConceptAliasMergeMixin<
       }
 
       const tx = this.db.transaction(() => {
+        // 합치기 직전 상태 기록(F2f)처럼 어떤 행도 바뀌기 전에 읽어야 하는 일.
+        beforeTxWork?.();
+
         this.db
           .query(
             `UPDATE concept_nodes SET
@@ -208,6 +227,10 @@ export function ConceptAliasMergeMixin<
      *      FK CASCADE 가 source 참조 suggestions 정리.
      *   6. target 의 concept_vec 을 재합성된 embedding_text 로 갱신.
      *
+     * options.suggestionId 가 있으면(대시보드 별칭 제안 합치기) 1 보다 먼저 합치기 직전 상태를, 5 다음에
+     * 옮긴 행·지운 행을 정리 저널(item_key='alias_merge')에 같은 트랜잭션으로 쓴다
+     * (concept-alias-merge-snapshot.ts — 되돌리기 근거, F2f).
+     *
      * embed() 는 async 라 동기 bun:sqlite 트랜잭션 밖에서 먼저 호출하고, 그 결과
      * 벡터를 트랜잭션 안에서 동기 INSERT 한다(addNode/upsertConceptVec 패턴).
      *
@@ -217,6 +240,7 @@ export function ConceptAliasMergeMixin<
     async mergeConceptAlias(
       targetConceptId: string,
       sourceConceptId: string,
+      options: MergeConceptAliasOptions = {},
     ): Promise<void> {
       if (targetConceptId === sourceConceptId) {
         throw new Error(
@@ -247,6 +271,16 @@ export function ConceptAliasMergeMixin<
       ).rowid;
 
       const now = nowKst();
+      const { suggestionId } = options;
+      let capture: AliasMergeCapture | null = null;
+      const beforeTxWork =
+        suggestionId === undefined
+          ? undefined
+          : () => {
+              capture = beginAliasMergeSnapshot(this.db, {
+                suggestionId, targetConceptId, sourceConceptId, now,
+              });
+            };
 
       // 별칭 추가·embedding_text 재합성·concept_vec 갱신은 addConceptAlias 와
       // 공통 경로(appendAliasAndRebuildVec)를 재사용한다 — 중복 구현 0.
@@ -321,7 +355,10 @@ export function ConceptAliasMergeMixin<
         this.db
           .query("DELETE FROM concept_nodes WHERE concept_id = ?")
           .run(sourceConceptId);
-      });
+
+        // (6) 제안에서 온 합치기면 옮긴 행·지운 행·대상의 합친 직후 행으로 기록을 마무리한다.
+        if (capture !== null) completeAliasMergeSnapshot(this.db, capture);
+      }, beforeTxWork);
 
       // 합류 = DB 변경 → 검색 캐시 무효화 신호(db_revision bump). facade 가 주입.
       this.onConceptChange?.();

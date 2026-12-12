@@ -6,10 +6,12 @@
  * 데이터 fixture 만 쓴다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../db/migrations.ts";
 import type { SqliteMemoryStore } from "../../db/store.ts";
+import { CleanupProposalsRepository } from "../../db/store-internal/cleanup-proposals-repository.ts";
 import { CLEANUP_STAGE_LLM_LIMITS } from "../../memory/cleanup-deep-pass/stage-constants.ts";
 import { regexFingerprint } from "../../memory/cleanup-deep-pass/stage-fingerprint.ts";
 import { getStageResult } from "../../memory/cleanup-deep-pass/stage-results-ledger.ts";
@@ -34,6 +36,7 @@ beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: 384 });
   settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store: { getRawDb: () => db } as unknown as SqliteMemoryStore,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],
@@ -297,6 +300,39 @@ describe("regex_pattern_add 외부 제출 — 서버 하네스 판정", () => {
     const second = seed("좀비고양이출현 사건이 또 있었다");
     const r2 = await submit(zombiePayload(second.nodeId, { exampleInput: "좀비고양이출현 사건이 또 있었다" }), second.candidate);
     expect(r2.ok && r2.proposalId !== null).toBe(true);
+  });
+
+  test("정리 제외 메모의 숨은 대기 제안은 다른 메모의 같은 규칙을 막지 않고, 다시 대상이 되면 목록에 다시 보인다", async () => {
+    // 메모 X: AI 가 프로젝트에 저장한 기록(정리 제외). 그 메모의 정규식 제안이 pending 으로 숨어 있다.
+    const hiddenSource = Number(
+      db
+        .prepare(
+          "INSERT INTO knowledge_nodes (content, platform, project_id, source_type, created_at) VALUES (?, 'mcp', 'prj_hidden', 'auto_capture', '2026-07-19 10:00:00')",
+        )
+        .run(ZOMBIE).lastInsertRowid,
+    );
+    const repo = new CleanupProposalsRepository(db);
+    const hiddenId = repo.insert("regex_pattern_add", {
+      sourceNodeId: hiddenSource,
+      pattern: "(좀비고양이출현)\\s+사건",
+      score: 2,
+      category: "fact",
+    });
+    expect(repo.countPending()).toBe(0);
+    expect(repo.findPending(10)).toEqual([]);
+
+    // 숨은 메모 원문도 과매치 표본에 들어가므로 이 시험은 과매치 게이트를 연다(중복 게이트만 본다).
+    settings.cleanupDeepPass.regexStrengthen.overmatchThreshold = 1;
+    // 정리 대상 메모 Y 가 같은 규칙을 내면 숨은 제안 때문에 중복으로 거절되지 않고 통과한다.
+    const second = seed("좀비고양이출현 사건이 또 있었다");
+    const r = await submit(zombiePayload(second.nodeId, { exampleInput: "좀비고양이출현 사건이 또 있었다" }), second.candidate);
+    expect(r.ok && r.proposalId !== null && r.rejected === undefined).toBe(true);
+    // 숨은 제안은 지우거나 닫지 않았다.
+    expect(repo.findById(hiddenId)?.status).toBe("pending");
+
+    // X 가 다시 정리 대상이 되면(프로젝트 표시가 빠지면) 숨은 제안이 목록에 다시 보인다.
+    db.prepare("UPDATE knowledge_nodes SET project_id = NULL WHERE id = ?").run(hiddenSource);
+    expect(repo.findPending(10).map((p) => p.id)).toContain(hiddenId);
   });
 
   test("regexL0 배선 없음 → 503(누락 식별자) + 원장·제안 기록 없음", async () => {

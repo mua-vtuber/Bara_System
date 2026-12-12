@@ -74,11 +74,10 @@ function formatPass(trace: SearchRetrievalPassTrace): string {
     `vecfts=${ms(t?.vectorFtsMs ?? null)}`,
     `concept=${ms(t?.conceptMs ?? null)}`,
     `image=${ms(t?.imageVecMs ?? null)}`,
-    `project=${ms(t?.projectMs ?? null)}`,
     `person=${ms(t?.personMs ?? null)}`,
     `graph=${ms(t?.graphMs ?? null)}`,
     `score=${ms(t?.scoreMs ?? null)}`,
-    `touch=${ms(t?.touchMs ?? null)}`,
+    `relevance=${ms(t?.relevanceMs ?? null)}`,
   ];
   return `[${fields.join(" ")}]`;
 }

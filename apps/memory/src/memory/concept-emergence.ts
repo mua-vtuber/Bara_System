@@ -12,8 +12,8 @@
  *    Task 1 이 토큰화를 Kiwi 로 바꿔 "커피를/커피가" 가 "커피" 한 단어로
  *    합산된다 — 조사 흡수 전제.
  *  - docCount ≥ 임계(default `CONCEPT_EMERGENCE_THRESHOLD` = 50) 단어를
- *    `findOrCreateConcept` 로 upsert. 이름 UNIQUE 라 기존 동명 개념과 합류해
- *    순증가가 자동 억제된다(같은 이름 합치기 규칙·Task 2).
+ *    `findOrCreateConceptReportingCreated` 로 upsert. 이름 UNIQUE 라 기존 동명
+ *    개념과 합류해 순증가가 자동 억제되고, 합류한 것은 탄생 신호에서 빠진다.
  *
  * 전체 누적 = 매 종료 사이클에 저장된 전체 글을 다시 집계하는 방식이라
  * 새 카운터 테이블·새 스키마가 없다(spec §6). 종료 1회 사이클에만 도는
@@ -35,8 +35,13 @@ import type { MemoryNode } from "./types.ts";
 export interface ConceptEmergeStore {
   /** 저장된 전체 글을 삽입 순서로 반환(limit 상한). */
   getAllNodes(limit?: number): Promise<MemoryNode[]>;
-  /** 이름 UNIQUE upsert — 같은 이름은 한 concept_nodes 행으로 합류. */
-  findOrCreateConcept(name: string): Promise<string>;
+  /**
+   * 이름 UNIQUE upsert — 같은 이름은 한 concept_nodes 행으로 합류. `created` 는 이번
+   * 호출이 새 행을 만들었을 때만 true(같은 동기 구간에서 판정, 경쟁 틈 없음).
+   */
+  findOrCreateConceptReportingCreated(
+    name: string,
+  ): Promise<{ conceptId: string; created: boolean }>;
 }
 
 export interface EmergeRepeatedWordsOptions {
@@ -54,7 +59,7 @@ export interface EmergeRepeatedWordsOptions {
 }
 
 /**
- * emerge 가 만든/합류한 개념 하나의 창발 신호 재료. 그래프 라이브 연출(2d)이
+ * emerge 가 이번 회차에 새로 만든 개념 하나의 창발 신호 재료. 그래프 라이브 연출(2d)이
  * 이 한 항목으로 "출처들에서 한 점으로 모이는 수렴선 + 탄생 번쩍" 을 그린다.
  */
 export interface EmergedConcept {
@@ -71,13 +76,13 @@ export interface EmergeRepeatedWordsSummary {
   scannedNodes: number;
   /** docCount ≥ 임계로 후보가 된 단어 수. */
   candidateWords: number;
-  /** 실제 upsert 된 개념 수(후보 = upsert 수, 합류 포함). */
+  /** 실제 upsert 된 개념 수(후보 = upsert 수, 합류 포함). 새로 만든 수는 `emerged.length`. */
   conceptsUpserted: number;
   /** 사용한 임계값. */
   threshold: number;
   /**
-   * 이번 사이클에 승격된 개념마다 nodeId·word·fromSources 추적. 후보 0 이면
-   * 빈 배열(정직한 빈 결과). 검색·RRF·스키마와 무관 — 발견 사이클 반환만 넓힌다.
+   * 이번 사이클에 새로 만들어진 개념마다 nodeId·word·fromSources 추적(이미 있던
+   * 개념에 합류한 단어는 제외). 새로 만든 것이 0 이면 빈 배열(정직한 빈 결과). 검색·RRF·스키마와 무관 — 발견 사이클 반환만 넓힌다.
    */
   emerged: EmergedConcept[];
 }
@@ -133,8 +138,10 @@ export async function emergeRepeatedWords(
   let conceptsUpserted = 0;
   for (const freq of frequencies) {
     // 이름 UNIQUE upsert — 기존 동명 개념과 합류(중복 0).
-    const conceptId = await store.findOrCreateConcept(freq.word);
+    const { conceptId, created } = await store.findOrCreateConceptReportingCreated(freq.word);
     conceptsUpserted += 1;
+    // 이미 있던 개념에 합류한 것은 탄생 신호 대상이 아니다(회차마다 반복 방지).
+    if (!created) continue;
     // concept:<conceptId> — graph.ts 의 conceptKey(`concept:${conceptId}`)와 같은 형식.
     emerged.push({
       nodeId: `concept:${conceptId}`,

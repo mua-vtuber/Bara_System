@@ -17,8 +17,14 @@
  *  - 먼저 저장된 독립 기억이 regex 원자나 추출 자식을 같은 본문으로 흡수해 받은 계보 엣지(regex·merged_into)는
  *    원문 편집 뒤 낡은 연결이라 모두 끊긴다. 그 기억은 철회되지 않는다.
  * by-id 편집 규칙(설계 5.7, Q2): REST·MCP 편집은 같은 id 로 고치고 출처 행을 더하지 않는다 — 편집자는 출처가 아니다.
+ *
+ * 2026-12-08 단계 B 설계 3.2·3.3 (B2): 직접 저장(출처 provenance 가 source)은 이제 원본에만 흡수된다. 대시보드
+ * 저장이 같은 본문의 regex 원자·추출 자식에 흡수되는 일은 새로 생기지 않고, 새 원본이 된다(첫 describe 의
+ * 마지막 시험). 자기 출처 행을 가진 파생 노드는 B2 앞에 저장된 자료에 남아 있으므로, 그 상태는 예전 저장 경로가
+ * 부르던 저장소 흡수 함수(absorbInput)로 만들어 계보 무효화 규칙을 계속 확인한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { TEST_EXTRACTION_BACKFILL_RETRY } from "../../test-utils/backfill-retry.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -48,7 +54,8 @@ import { buildMemoryApi } from "../../server.ts";
 import { createAuthGate } from "../auth-gate.ts";
 import { saveTextInput } from "../save-input.ts";
 import { NodeSourceRepository } from "../../db/store-internal/node-source-repository.ts";
-import { sourceKeyOf } from "../../memory/node-sources/source-ref.ts";
+import { describeInputSource, sourceKeyOf } from "../../memory/node-sources/source-ref.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const EXTRACTION_MODEL = "extraction-fixture";
 const AUTHOR = "owner";
@@ -57,9 +64,13 @@ const DISCORD_SOURCE = "discord-channel";
 const MCP_CLIENT = "ai-editor";
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
-/** 실제 builtin regex 양식이 원자 두 개("운영팀 채널로 보내기로 확정했다." 등)를 만드는 문장. */
+/** 실제 builtin regex 양식이 원자를 만드는 문장. 조각은 문장 단위라 이 문장 전체가 원자 본문이 된다. */
 const REGEX_SENTENCE = "배포 알림은 앞으로 운영팀 채널로 보내기로 확정했다.";
-const REGEX_ATOM = "운영팀 채널로 보내기로 확정했다.";
+const REGEX_ATOM = REGEX_SENTENCE;
+/** 조각을 만들지 않는 앞 문장을 더한 두 문장 메모 — 한 문장짜리 메모는 원문과 같아 조각을 만들지 않는다. */
+const REGEX_MEMO = `회의 메모를 정리했다. ${REGEX_SENTENCE}`;
+/** 원자 두 개(REGEX_SENTENCE 와 둘째 결정 문장)를 만드는 메모 — 출처 행 없는 원자가 하나 더 필요한 시험용. */
+const REGEX_MEMO_TWO_ATOMS = `${REGEX_MEMO} 회의록은 앞으로 공용 위키에 올리기로 확정했다.`;
 const REGEX_EDITED = "배포 알림 경로는 다음 회의에서 다시 정한다.";
 
 const TWO_SENTENCES = "배포 창구는 금요일 오후로 정했다. 롤백 담당은 운영팀이 맡는다.";
@@ -149,9 +160,10 @@ function makeHarness(): Harness {
   // 중복 흡수는 같은 문장(유사도 1)만 — 문장 사실이 자기 원문(두 문장 전체)에 흡수되지 않게 한다.
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: `http://127.0.0.1:${llm.server.port}`, model: EXTRACTION_MODEL }),
-    store, embedder, { duplicateSim: 0.999, minImportance: 0 },
+    store, embedder, { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.999, minImportance: 0 },
   );
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
     getSettings: () => settings,
   });
@@ -174,6 +186,7 @@ async function connectMcp(h: Harness): Promise<Client> {
     getMcpBodyLimit: () => MEMORY_DEFAULTS.security.maxTextBytes,
   }));
   registerMcpRoutes(app, {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store: h.store, retriever: new HybridRetriever(h.store, embedder), assembler: new ContextAssembler(),
     getSettings: () => h.settings,
   });
@@ -199,6 +212,7 @@ function builtinRegexL0(): RegexL0Extractor {
 /** Discord 봇이 보내는 모양으로 regex 를 켜고 저장한다(추출기 없음 — plain 갈래). */
 async function saveDiscordWithRegex(h: Harness, content: string, messageId: string) {
   const saved = await saveTextInput(h.store, {
+    aiRecordsDecompose: false,
     content, source: PLATFORM, author: AUTHOR, force: true,
     extraMetadata: { messageId, source: DISCORD_SOURCE },
     regexL0: builtinRegexL0(), regexEnabled: true,
@@ -210,6 +224,7 @@ async function saveDiscordWithRegex(h: Harness, content: string, messageId: stri
 async function saveDiscordExtracted(h: Harness, content: string, messageId: string) {
   h.llm.items = [{ content: KEPT_FACT, memoryType: "episode", importance: 0.8 }];
   const saved = await saveTextInput(h.store, {
+    aiRecordsDecompose: false,
     content, source: PLATFORM, author: AUTHOR, force: true,
     extraMetadata: { messageId, source: DISCORD_SOURCE },
     extractor: h.extractor, extractorSettings: h.settings.llm.extractor,
@@ -219,17 +234,23 @@ async function saveDiscordExtracted(h: Harness, content: string, messageId: stri
   return { origin: saved.originNodeId!, child: saved.extracted[0]! };
 }
 
-/** 대시보드 저장 — 같은 본문이면 저장 경로가 기존 노드로 흡수한다. */
+/** 대시보드 저장 — 같은 본문의 원본이 있으면 저장 경로가 그 원본으로 흡수한다(파생 노드로는 흡수하지 않는다). */
 async function saveDashboard(h: Harness, content: string) {
-  return await saveTextInput(h.store, { content, source: "dashboard", author: AUTHOR });
+  return await saveTextInput(h.store, { aiRecordsDecompose: false, content, source: "dashboard", author: AUTHOR });
 }
 
-/** Discord 원문과, 대시보드 저장을 흡수한 추출 자식. */
+/**
+ * B2 앞에 저장된 자료의 모양 — 파생 노드가 대시보드 저장을 흡수해 그 출처 행을 가진 상태. 예전 저장 경로가
+ * 부르던 저장소 흡수 함수(absorbInput)를 같은 출처(대시보드 직접 저장)로 부른다.
+ */
+async function absorbLegacyDashboardSave(h: Harness, derivedId: number): Promise<void> {
+  await h.store.absorbInput(derivedId, { kind: "source", source: describeInputSource({ source: "dashboard", author: AUTHOR }) });
+}
+
+/** Discord 원문과, 대시보드 저장을 흡수한 추출 자식(예전 자료). */
 async function childWithDashboardSave(h: Harness, messageId: string) {
   const { origin, child } = await saveDiscordExtracted(h, TWO_SENTENCES, messageId);
-  const dashboard = await saveDashboard(h, KEPT_FACT);
-  expect(dashboard.cacheHit).toBe(true);
-  expect(dashboard.originNodeId).toBe(child);
+  await absorbLegacyDashboardSave(h, child);
   expect(lineageParents(h.db, child)).toEqual([origin]);
   expect((await h.store.getNode(origin))!.metadata.extractedTo).toEqual([child]);
   expect(sourceKeys(h.db, child)).toEqual([DASHBOARD_SAVE_KEY]);
@@ -264,7 +285,7 @@ function lineageParents(db: Database, id: number): number[] {
 }
 
 async function runBackfill(h: Harness): Promise<BackfillCycleSummary> {
-  const handle = startBackfillScheduler(h.extractor, h.store, { intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
+  const handle = startBackfillScheduler(h.extractor, h.store, { aiRecordsDecompose: () => false, intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
   try {
     return await handle.tickNow();
   } finally {
@@ -283,13 +304,12 @@ async function expectKeptAndDetached(h: Harness, child: number): Promise<void> {
 }
 
 describe("원문 편집과 자기 출처를 가진 기억 (REST PATCH /memories/:id)", () => {
-  test("대시보드 저장을 흡수한 regex 원자는 원문 편집 뒤에도 기본 조회에 남고 원문 계보만 끊긴다", async () => {
+  test("대시보드 저장을 흡수한 regex 원자(예전 자료)는 원문 편집 뒤에도 기본 조회에 남고 원문 계보만 끊긴다", async () => {
     const h = makeHarness();
-    const discord = await saveDiscordWithRegex(h, REGEX_SENTENCE, "msg-edit-regex");
-    const dashboard = await saveDashboard(h, REGEX_ATOM);
-    expect(dashboard.cacheHit).toBe(true);
-    const kept = dashboard.originNodeId!;
+    const discord = await saveDiscordWithRegex(h, REGEX_MEMO_TWO_ATOMS, "msg-edit-regex");
+    const kept = (await h.store.findNodeIdByContentHash(REGEX_ATOM))!;
     expect(discord.regexAtoms).toContain(kept);
+    await absorbLegacyDashboardSave(h, kept);
     // 흡수된 대시보드 저장은 그 원자의 출처 행으로 남는다(설계 3.6).
     expect(sourceKeys(h.db, kept)).toEqual([DASHBOARD_SAVE_KEY]);
     const others = discord.regexAtoms.filter((id) => id !== kept);
@@ -311,7 +331,7 @@ describe("원문 편집과 자기 출처를 가진 기억 (REST PATCH /memories/
     expect(sourceKeys(h.db, discord.origin)).toEqual([messageKey("msg-edit-regex")]);
   }, 120_000);
 
-  test("대시보드 저장을 흡수한 추출 자식은 편집 뒤에도 남고, 재추출이 다시 흡수해 계보가 생겨도 자기 출처로 남는다", async () => {
+  test("대시보드 저장을 흡수한 추출 자식(예전 자료)은 편집 뒤에도 남고, 재추출이 다시 흡수해 계보가 생겨도 자기 출처로 남는다", async () => {
     const h = makeHarness();
     const { origin, child } = await childWithDashboardSave(h, "msg-edit-llm");
 
@@ -356,7 +376,7 @@ describe("원문 편집과 자기 출처를 가진 기억 (REST PATCH /memories/
     const h = makeHarness();
     // 같은 본문을 먼저 대시보드에 저장했다 — 뒤 Discord 글의 regex 원자가 이 노드로 흡수된다.
     const independent = (await saveDashboard(h, REGEX_ATOM)).originNodeId!;
-    const discord = await saveDiscordWithRegex(h, REGEX_SENTENCE, "msg-edit-independent");
+    const discord = await saveDiscordWithRegex(h, REGEX_MEMO, "msg-edit-independent");
     expect(discord.regexAtoms).toContain(independent);
     expect(lineageParents(h.db, independent)).toEqual([discord.origin]);
 
@@ -375,6 +395,7 @@ describe("원문 편집과 자기 출처를 가진 기억 (REST PATCH /memories/
     const independent = (await saveDashboard(h, KEPT_FACT)).originNodeId!;
     h.llm.items = [{ content: KEPT_FACT, memoryType: "episode", importance: 0.8 }];
     const saved = await saveTextInput(h.store, {
+      aiRecordsDecompose: false,
       content: TWO_SENTENCES, source: PLATFORM, author: AUTHOR, force: true,
       extraMetadata: { messageId: "msg-edit-merged", source: DISCORD_SOURCE },
       extractor: h.extractor, extractorSettings: h.settings.llm.extractor,
@@ -395,6 +416,42 @@ describe("원문 편집과 자기 출처를 가진 기억 (REST PATCH /memories/
     expect(await searchIds(h, KEPT_FACT)).toContain(independent);
     // 원문 쪽도 낡은 기록이 없다 — 편집이 추출 대기로 표시하며 extractedTo 를 지웠다.
     expect((await h.store.getNode(origin))!.metadata).not.toHaveProperty("extractedTo");
+  }, 120_000);
+
+  test("regex 원자·추출 자식과 같은 본문의 대시보드 저장은 새 원본이 되고, 원문 편집 뒤에도 그대로 남는다(B2)", async () => {
+    const h = makeHarness();
+    const regexDiscord = await saveDiscordWithRegex(h, REGEX_MEMO_TWO_ATOMS, "msg-new-rule-regex");
+    const atom = (await h.store.findNodeIdByContentHash(REGEX_ATOM))!;
+    expect(regexDiscord.regexAtoms).toContain(atom);
+    const llmDiscord = await saveDiscordExtracted(h, TWO_SENTENCES, "msg-new-rule-llm");
+    const derived = [atom, llmDiscord.child];
+    const mentionsBefore = derived.map((id) => mentionCount(h.db, id));
+
+    const fromAtom = await saveDashboard(h, REGEX_ATOM);
+    const fromChild = await saveDashboard(h, KEPT_FACT);
+    const owns = [fromAtom.originNodeId!, fromChild.originNodeId!];
+    expect([fromAtom.cacheHit, fromChild.cacheHit]).toEqual([false, false]);
+    for (const id of owns) {
+      expect(derived).not.toContain(id);
+      expect(sourceKeys(h.db, id)).toEqual([DASHBOARD_SAVE_KEY]);
+      expect(lineageParents(h.db, id)).toEqual([]);
+    }
+    // 파생 노드는 직접 저장을 받지 않았다 — 언급 수·출처 행 그대로.
+    expect(derived.map((id) => mentionCount(h.db, id))).toEqual(mentionsBefore);
+    for (const id of derived) expect(sourceKeys(h.db, id)).toEqual([]);
+
+    await editContent(h, regexDiscord.origin, REGEX_EDITED);
+    await editContent(h, llmDiscord.origin, EDITED_TWO_SENTENCES);
+
+    // 자기 출처 행이 없는 파생 노드는 옛 주장과 함께 철회되고, 새 원본은 편집의 계보 밖이라 그대로다.
+    expect(await statusOf(h, atom)).toMatchObject({ status: "retracted", invalidatedBy: regexDiscord.origin });
+    expect(await statusOf(h, llmDiscord.child)).toMatchObject({ status: "retracted", invalidatedBy: llmDiscord.origin });
+    for (const id of owns) {
+      expect((await h.store.getNode(id))!.metadata.sharedMemory).toBeUndefined();
+      expect(isVisible(h, id)).toBe(true);
+    }
+    expect(await searchIds(h, REGEX_ATOM)).toContain(owns[0]!);
+    expect(await searchIds(h, KEPT_FACT)).toContain(owns[1]!);
   }, 120_000);
 });
 

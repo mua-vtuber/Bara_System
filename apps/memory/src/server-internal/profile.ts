@@ -26,7 +26,8 @@
  * 가시성 필터로 전부 빠졌을 때를 구분하지 않고 똑같이 "no preferences stored
  * yet"을 돌려줬다(예: 유일한 선호를 철회하면 "보관된 선호가 없다"는 거짓 인상을
  * 준다 — 실은 있지만 지금 안 보이는 것). 이제 세 원인을 나눈다:
- *   1) 저장 행 자체가 0건 — NOTE_NONE_STORED(문구 불변, 기존 계약 유지).
+ *   1) 직접 저장한 선호(save_preference)가 0건 — NOTE_NONE_STORED. 이 응답은 직접 저장한 선호만 싣기 때문에
+ *      "save_preference 로 저장한 선호가 아직 없다"고 말한다(파생물·store_memory 선호는 omitted 칸이 센다).
  *   2) 저장 행은 있으나 가시성 필터(scope·활성 상태)로 전부 빠짐 —
  *      NOTE_NONE_CURRENT + omitted.outOfScope(다른 프로젝트 소속)·
  *      omitted.notCurrent(철회·대체 등 비활성) 건수. matchesMemoryScope 로
@@ -35,6 +36,12 @@
  *   3) facet 지정 조회인데 그 facet 에 해당하는 항목이 없음 — 위 두 상태와
  *      달리 회신 대상 전체가 아니라 facet 하나만 비어 있는 것이므로
  *      noteForFacet(facet) 로 별도 문구를 만든다.
+ *
+ * 2026-12-08 단계 E 설계 7.2 — "직접 저장된 선호"만 싣는다(directPreferenceNodeSql):
+ * save_preference 원본, 사람이 쓴 메모(inputKind memo)인 preference 원본, inputKind 가 없는
+ * 옛 원본. 파생물(정규식 조각·추출 문장 등)과 store_memory 로 memoryType preference 를 준
+ * 원본(general)은 빠지고, 이번 범위·현재 조건 안에서 빠진 수만 omitted.derived·notDirect 로 센다.
+ * notDirect 가 1 이상이면 notes.notDirect 로 그 기억을 어디서 보는지 알린다.
  */
 
 import type { MemoryApiDeps } from "./types.ts";
@@ -48,6 +55,8 @@ import {
 import { resolveMemoryReadScope, scopeNoteFields } from "../memory/project-scope-resolver.ts";
 import { readMemoryVisibility } from "../memory/shared-memory-read.ts";
 import { listOpenConflicts, listOriginMarks, type OriginMarks } from "../memory/open-conflicts.ts";
+import { derivedNodeSql, originNodeSql } from "../memory/derived-node.ts";
+import { inputKindSql, readInputKind, type InputKind } from "../memory/input-kind.ts";
 
 /**
  * 이 표면이 통째 주입하는 선호 트랙 값. `MemoryType` 합집합에서 값을 가져와
@@ -81,11 +90,43 @@ export const UNCLASSIFIED_FACET = "unclassified" as const;
  * 없다"와 "저장은 됐지만 지금 안 보인다"를 같은 문구로 뭉개면, 유일한 선호를
  * 철회한 사용자가 "선호를 저장한 적이 없다"는 잘못된 인상을 받는다.
  */
-export const NOTE_NONE_STORED = "no preferences stored yet";
+export const NOTE_NONE_STORED = "no preferences saved with save_preference yet";
 export const NOTE_NONE_CURRENT = "no current preferences in this scope";
 export function noteForFacet(facet: ProfileFacet): string {
   return `no preferences for facet ${facet}`;
 }
+
+/** notes.notDirect 문구 — store_memory 로 저장한 preference 를 어디서 보는지(단계 E 설계 7.2, M11). */
+export const NOTE_NOT_DIRECT_PREFERENCES =
+  "memoryType preference memories saved with store_memory are not listed here; find them with search_memory memoryType preference.";
+
+/**
+ * store_memory 에 memoryType "preference" 를 주면 저장 응답 warnings 에 싣는 문구(단계 E 설계 7.2, Q1).
+ * 그 기억은 get_profile 에 들지 않으므로 조용히 빠지지 않게 저장하는 쪽에 알린다.
+ */
+export const PROFILE_EXCLUDED_PREFERENCE_WARNING =
+  "memoryType preference saved with store_memory is not shown by get_profile; use save_preference for standing preferences.";
+
+/**
+ * alias 행이 "직접 저장된 선호"다(SQL 조건 조각, 단계 E 설계 7.2). memory_type 조건은 호출부 WHERE 가 건다.
+ *   - 원본이고(파생물이 아니고)
+ *   - inputKind 가 preference(save_preference), 또는 memory_type 이 preference 이면서 inputKind 가 없거나
+ *     memo(사람이 쓴 메모·옛 원본).
+ * alias 는 호출부가 정한 SQL 별칭만 받는다.
+ */
+export function directPreferenceNodeSql(alias: string): string {
+  const kind = inputKindSql(alias);
+  return `(${originNodeSql(alias)} AND (${kind} = 'preference'`
+    + ` OR (${alias}.memory_type = 'preference' AND (${kind} IS NULL OR ${kind} = 'memo'))))`;
+}
+
+/**
+ * 프로필 행 읽기 SQL — preference 행 전부와, 행마다 파생물인지·직접 저장 선호인지를 한 번에 읽는다.
+ * 테스트가 같은 SQL 로 색인 사용을 확인하도록 내보낸다.
+ */
+export const PROFILE_ROWS_SQL =
+  `SELECT a.*, ${derivedNodeSql("a")} AS profile_is_derived, ${directPreferenceNodeSql("a")} AS profile_is_direct`
+  + ` FROM knowledge_nodes a WHERE a.memory_type = ? ORDER BY a.created_at DESC, a.id DESC`;
 
 /**
  * 가시성 필터로 빠진 저장 행의 두 원인. matchesMemoryScope 로 나눈다 — scope 가
@@ -96,12 +137,23 @@ export function noteForFacet(facet: ProfileFacet): string {
 export interface ProfileOmitted {
   outOfScope: number;
   notCurrent: number;
+  /** 이번 범위·현재 조건 안의 파생물 preference 수(프로필에 넣지 않는다). */
+  derived: number;
+  /** 이번 범위·현재 조건 안의, 직접 저장 선호가 아닌 원본 preference 수(store_memory 로 저장한 것). */
+  notDirect: number;
+}
+
+/** notDirect 가 1 이상일 때만 싣는 안내. */
+export interface ProfileNotes {
+  notDirect: string;
 }
 
 /** get_profile 응답 한 항목 — 통째 주입 표면이므로 본문 전체를 담는다(검색 결과의 excerpt 와 다름). */
 export interface ProfileEntry {
   id: number;
   content: string;
+  /** 저장 통로(단계 E 설계 7.2). 옛 원본은 값이 없어 null 이다 — 값을 지어내지 않는다. */
+  inputKind: InputKind | null;
   createdAt: string;
   projectId: string | null;
   author: string;
@@ -123,8 +175,10 @@ export interface ProfileReport {
   facets: Partial<Record<ProfileFacet | typeof UNCLASSIFIED_FACET, ProfileEntry[]>>;
   /** 회신 대상 전체가 비었을 때만 채워지는 설명 문구(spec H). 그 외에는 필드 자체를 생략한다. */
   note?: string;
-  /** note 가 NOTE_NONE_CURRENT 일 때만 동반 — 가시성 필터로 빠진 저장 행의 원인별 개수. */
+  /** 빠진 preference 행의 원인별 개수. 하나라도 1 이상일 때만 싣는다(네 칸 모두). */
   omitted?: ProfileOmitted;
+  /** omitted.notDirect 가 1 이상일 때만 — 그 기억을 어디서 보는지. */
+  notes?: ProfileNotes;
 }
 
 /** metadata.facet 값이 닫힌 enum 안에 있는지 좁힌다. 그 외(오탈자·구버전 값 포함)는 전부 unclassified 로 간다. */
@@ -172,7 +226,7 @@ export async function getProfileForRequest(deps: MemoryApiDeps, request: Profile
  * get_profile 본체. REST GET /profile · MCP get_profile 이 그대로 호출한다.
  *
  * 데이터 출처: memory_type='preference' 행 전체를 `idx_kn_memory_type` 인덱스로
- * 걸러 created_at DESC 로 읽는다(최근순 — spec H "response per facet: ordered
+ * 걸러 created_at DESC 로 읽고(PROFILE_ROWS_SQL), 그중 직접 저장 선호만 싣는다(최근순 — spec H "response per facet: ordered
  * recent-first"). 그 외 검색·임베딩·유사도 계산은 전혀 돌지 않는다(D-D).
  *
  * 성장 가정: cap 없이 전량 회신한다 — 선호는 성격상 사용자당 수십~백여 건 규모를
@@ -183,29 +237,39 @@ export function getProfile(deps: MemoryApiDeps, args: GetProfileArgs): ProfileRe
   const scope = args.scope;
   const visibleIds = readMemoryVisibility(deps.store, scope, args.includeInactive).allowedIds;
   const db = deps.store.getRawDb();
-  const rows = db
-    .query(
-      `SELECT * FROM knowledge_nodes WHERE memory_type = ? ORDER BY created_at DESC, id DESC`,
-    )
-    .all(PROFILE_MEMORY_TYPE) as KnowledgeNodeRow[];
+  const rows = db.query(PROFILE_ROWS_SQL).all(PROFILE_MEMORY_TYPE) as ProfileRow[];
 
   if (rows.length === 0) {
     return { facets: {}, note: NOTE_NONE_STORED };
   }
 
   const buckets = new Map<ProfileFacet | typeof UNCLASSIFIED_FACET, ProfileEntry[]>();
-  // SA-7 — 가시성 필터로 빠진 저장 행을 원인별로 센다(내용은 담지 않는다).
-  const omitted: ProfileOmitted = { outOfScope: 0, notCurrent: 0 };
-  const visibleNodes = rows
-    .map((row) => rowToNode(row))
-    .filter((node) => {
-      if (visibleIds && !visibleIds.has(node.id)) {
-        if (matchesMemoryScope(node.projectId, scope)) omitted.notCurrent += 1;
-        else omitted.outOfScope += 1;
-        return false;
-      }
-      return true;
-    });
+  // 빠진 행을 원인별로 센다(내용은 담지 않는다). 각 수는 "그 이유만 아니면 실렸을" 행이다:
+  // 범위·현재 조건 밖이면 직접 저장 선호만 outOfScope/notCurrent 로 세고, 조건 안이면 파생물은
+  // derived, 직접 저장이 아닌 원본은 notDirect 로 센다.
+  const omitted: ProfileOmitted = { outOfScope: 0, notCurrent: 0, derived: 0, notDirect: 0 };
+  let directStored = 0;
+  const visibleNodes: ReturnType<typeof rowToNode>[] = [];
+  for (const row of rows) {
+    const node = rowToNode(row);
+    const visible = !visibleIds || visibleIds.has(node.id);
+    if (row.profile_is_direct === 1) directStored += 1;
+    if (!visible) {
+      if (row.profile_is_direct !== 1) continue;
+      if (matchesMemoryScope(node.projectId, scope)) omitted.notCurrent += 1;
+      else omitted.outOfScope += 1;
+      continue;
+    }
+    if (row.profile_is_derived === 1) {
+      omitted.derived += 1;
+      continue;
+    }
+    if (row.profile_is_direct !== 1) {
+      omitted.notDirect += 1;
+      continue;
+    }
+    visibleNodes.push(node);
+  }
   // WP-B1-10(SL-3 표시) — 표시 대상 전체를 한 번의 일괄 질의로 조회해 N+1을 피한다.
   const visibleIdList = visibleNodes.map((node) => node.id);
   const openConflicts = listOpenConflicts(db, visibleIdList);
@@ -218,8 +282,8 @@ export function getProfile(deps: MemoryApiDeps, args: GetProfileArgs): ProfileRe
       : UNCLASSIFIED_FACET;
     const marks = originMarks.get(node.id);
     const entry: ProfileEntry = {
-      id: node.id, content: node.content, createdAt: node.createdAt, projectId: node.projectId,
-      author: node.author, sharedMemory: readSharedMemoryForNode(node),
+      id: node.id, content: node.content, inputKind: readInputKind(node.metadata), createdAt: node.createdAt,
+      projectId: node.projectId, author: node.author, sharedMemory: readSharedMemoryForNode(node),
       conflicts: openConflicts.get(node.id) ?? [],
       ...(marks ? { originMarks: marks } : {}),
     };
@@ -240,11 +304,20 @@ export function getProfile(deps: MemoryApiDeps, args: GetProfileArgs): ProfileRe
     if (list) facets[key] = list;
   }
 
-  if (Object.keys(facets).length > 0) return { facets };
+  const anyOmitted = omitted.outOfScope + omitted.notCurrent + omitted.derived + omitted.notDirect > 0;
+  const extras: Pick<ProfileReport, "omitted" | "notes"> = {
+    ...(anyOmitted ? { omitted } : {}),
+    ...(omitted.notDirect > 0 ? { notes: { notDirect: NOTE_NOT_DIRECT_PREFERENCES } } : {}),
+  };
+  if (Object.keys(facets).length > 0) return { facets, ...extras };
   // 회신 대상이 비었다 — 원인을 가른다. facet 을 지정했는데 그 facet 만 없는
   // 경우는 가시성과 무관하게(가시 항목이 있어도) 별도 문구를 쓴다: 전체가
   // 아니라 그 facet 하나가 빈 것이기 때문이다.
-  if (args.facet) return { facets: {}, note: noteForFacet(args.facet) };
-  if (omitted.outOfScope + omitted.notCurrent > 0) return { facets: {}, note: NOTE_NONE_CURRENT, omitted };
-  return { facets: {}, note: NOTE_NONE_STORED };
+  if (args.facet) return { facets: {}, note: noteForFacet(args.facet), ...extras };
+  // 직접 저장 선호가 있는데 지금 하나도 안 보이면 "지금 이 범위에 없음", 아예 없으면 "저장된 것 없음".
+  if (directStored > 0) return { facets: {}, note: NOTE_NONE_CURRENT, ...extras };
+  return { facets: {}, note: NOTE_NONE_STORED, ...extras };
 }
+
+/** PROFILE_ROWS_SQL 한 행 — 노드 칸과, 파생물·직접 저장 판정(SQLite 참은 1). */
+type ProfileRow = KnowledgeNodeRow & { profile_is_derived: number; profile_is_direct: number };

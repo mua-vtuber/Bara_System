@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { createGracefulExit, SHUTDOWN_FAILED_EXIT_CODE } from "./graceful-exit.ts";
 import { RESTART_EXIT_CODE } from "./restart-policy.ts";
 
+// 실제 Bun.serve + 바깥 프로세스 클라이언트로 보는 서버 종료 순서 시험은 graceful-exit.serve.test.ts 에 있다.
+
 function harness(stop: () => Promise<void>) {
   const exits: number[] = [];
   const logs: string[] = [];

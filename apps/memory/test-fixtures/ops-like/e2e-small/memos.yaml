@@ -1,0 +1,10 @@
+# 무거운 종단 검사용 작은 메모 자료. 형식은 ../README.md 와 같다.
+memos:
+  - key: sm-01
+    traits: [relative_date]
+    daysAgo: 0
+    content: 내일 저녁 7시 반 요가 수업, 매트 챙겨 가기
+  - key: sm-02
+    traits: [person]
+    daysAgo: 3
+    content: 도하람이 빌려 간 등산 스틱 두 개 아직 못 돌려받음

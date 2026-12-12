@@ -13,6 +13,7 @@
  * 실 SQLite(:memory:) + 실 Bgem3Embedder + 실 MemoryExtractor(OllamaClient). mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -33,6 +34,7 @@ import { MemoryExtractor } from "../../memory/extractor.ts";
 import { OllamaClient } from "../../llm/ollama-client.ts";
 import { startProviderStandIn, type ProviderStandIn } from "../../test-utils/provider-stand-in.ts";
 import type { ObservableLlmClient } from "../../llm/types.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 let embedder: Bgem3Embedder;
 let ollamaUp = false;
@@ -69,8 +71,8 @@ describe("POST /memories/from-text — 태그 wiring 합류 (메인 결정 2)", 
       baseUrl: "http://127.0.0.1:11434",
       model: "exaone3.5:32b",
     });
-    const extractor = new MemoryExtractor(llm, store, embedder);
-    const app = buildMemoryApi({ store, retriever, assembler, extractor });
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
+    const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, extractor });
     return { app, db, store };
   }
 
@@ -101,8 +103,8 @@ describe("POST /memories/from-text — 태그 wiring 합류 (메인 결정 2)", 
         usage: null,
       }),
     };
-    const extractor = new MemoryExtractor(llm, store, embedder);
-    const app = buildMemoryApi({ store, retriever, assembler, extractor });
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
+    const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, extractor });
     return { app, db, store };
   }
 
@@ -295,8 +297,8 @@ describe("POST /memories/from-text — 추출 실패 (잘림·형식 두 번 깨
     const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     const store = new SqliteMemoryStore(db, embedder);
     const llm = new OllamaClient({ baseUrl: standIn.origin, model: "test-model", timeoutMs: 5000 });
-    const extractor = new MemoryExtractor(llm, store, embedder);
-    const app = buildMemoryApi({ store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), extractor });
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
+    const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), extractor });
     return { app, db, store };
   }
 

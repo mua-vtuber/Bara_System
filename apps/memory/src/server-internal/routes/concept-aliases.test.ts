@@ -20,6 +20,7 @@
  * 핵심: GET 은 부수효과 0(합류 트리거 안 함). 합류는 POST resolve(merged) 한 통로뿐.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -50,7 +51,7 @@ function makeHarness(): Harness {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
   return { app, db, store };
 }
 
@@ -208,5 +209,78 @@ describe("POST /api/concept-aliases/:id/resolve — 합치기/거절", () => {
     expect(res.status).toBe(404);
     const body = (await res.json()) as { error: string };
     expect(body.error).toContain("casug_nope");
+  });
+});
+
+/** F2f — 합친 기록 목록과 되돌리기. */
+describe("GET /api/concept-aliases/merged + POST /api/concept-aliases/:id/undo", () => {
+  async function mergeOne(): Promise<{ candidateId: string; newId: string; suggestionId: string }> {
+    const ids = await seedSuggestion(harness.store);
+    const sug = (await harness.store.listAliasSuggestions("pending"))[0]!;
+    const res = await harness.app.request(`/api/concept-aliases/${sug.suggestionId}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "merged" }),
+    });
+    expect(res.status).toBe(200);
+    return { ...ids, suggestionId: sug.suggestionId };
+  }
+
+  test("합친 뒤 목록에 되돌릴 수 있는 기록 → 되돌리기 200 → 목록 비고 두 개념 살아남", async () => {
+    const { candidateId, newId, suggestionId } = await mergeOne();
+    const listRes = await harness.app.request("/api/concept-aliases/merged");
+    expect(listRes.status).toBe(200);
+    const list = (await listRes.json()) as { merges: Array<Record<string, unknown>> };
+    expect(list.merges).toEqual([
+      expect.objectContaining({
+        suggestion_id: suggestionId, source_concept_name: "automobile", target_concept_name: "자동차", undoable: true,
+      }),
+    ]);
+
+    const res = await harness.app.request(`/api/concept-aliases/${suggestionId}/undo`, { method: "POST" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ undone: suggestionId, source_concept_name: "automobile", target_concept_name: "자동차" });
+    expect(await harness.store.getConcept(newId)).not.toBeNull();
+    expect((await harness.store.getConcept(candidateId))!.enAliases).not.toContain("automobile");
+    expect((await harness.store.listAliasSuggestions("rejected")).map((s) => s.suggestionId)).toEqual([suggestionId]);
+
+    const after = (await (await harness.app.request("/api/concept-aliases/merged")).json()) as { merges: unknown[] };
+    expect(after.merges).toEqual([]);
+  });
+
+  test("두 번째 되돌리기 → 409 ALREADY_UNDONE", async () => {
+    const { suggestionId } = await mergeOne();
+    expect((await harness.app.request(`/api/concept-aliases/${suggestionId}/undo`, { method: "POST" })).status).toBe(200);
+    const res = await harness.app.request(`/api/concept-aliases/${suggestionId}/undo`, { method: "POST" });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { code: string }).code).toBe("ALREADY_UNDONE");
+  });
+
+  test("합친 뒤 대상에 별칭을 더하면 409 + 바뀐 개념 이름·엣지 수", async () => {
+    const { candidateId, suggestionId } = await mergeOne();
+    await harness.store.addConceptAlias(candidateId, "자가용");
+    const res = await harness.app.request(`/api/concept-aliases/${suggestionId}/undo`, { method: "POST" });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({
+      code: "STATE_CHANGED", changed_concept_names: ["자동차"], changed_edge_count: 0,
+    });
+  });
+
+  test("기록 없는 id → 404", async () => {
+    const res = await harness.app.request("/api/concept-aliases/casug_nope/undo", { method: "POST" });
+    expect(res.status).toBe(404);
+    expect(((await res.json()) as { error: string }).error).toContain("casug_nope");
+  });
+
+  test("되돌린 제안을 다시 합치려 하면 409", async () => {
+    const { suggestionId } = await mergeOne();
+    expect((await harness.app.request(`/api/concept-aliases/${suggestionId}/undo`, { method: "POST" })).status).toBe(200);
+    const res = await harness.app.request(`/api/concept-aliases/${suggestionId}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "merged" }),
+    });
+    expect(res.status).toBe(409);
   });
 });

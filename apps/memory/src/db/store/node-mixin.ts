@@ -6,6 +6,7 @@
 import type {
   MemoryNode,
   MemoryRevision,
+  RevisionSummary,
   RevisionType,
 } from "../../memory/types.ts";
 import type {
@@ -56,6 +57,14 @@ export function NodeMixin<TBase extends Constructor<StoreInternals>>(
 
     async getRevisionsForNode(nodeId: number): Promise<MemoryRevision[]> {
       return this.revisionRepo.getRevisionsForNode(nodeId);
+    }
+
+    getRevisionSummariesForNodes(
+      nodeIds: readonly number[],
+      limit: number,
+      excerptMaxChars: number,
+    ): Map<number, RevisionSummary> {
+      return this.revisionRepo.getRevisionSummariesForNodes(nodeIds, limit, excerptMaxChars);
     }
 
     async listRecentRevisions(
@@ -307,6 +316,7 @@ export function NodeMixin<TBase extends Constructor<StoreInternals>>(
       since?: string;
       minImportance?: number;
       excludeBlockedAt?: string;
+      excludeAiAuthored?: boolean;
     }): Promise<MemoryNode[]> {
       return this.nodeRepo.getBackfillCandidates(opts);
     }

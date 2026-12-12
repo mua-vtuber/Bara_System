@@ -20,6 +20,7 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TEST_CLEANUP_SCHEDULE } from "../../memory/src/test-utils/cleanup-schedule.ts";
 import { Bgem3Embedder } from "../../memory/src/embedding/bge-m3.ts";
 import { openMemoryDatabase } from "../../memory/src/db/migrations.ts";
 import { SqliteMemoryStore } from "../../memory/src/db/store.ts";
@@ -91,6 +92,7 @@ beforeEach(async () => {
   await installAssetFileRemover(store, assetStore);
   const settings = getMemorySettings("/nonexistent-message-sync-test", "/nonexistent-message-sync-test.secrets.json");
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
     assetStore, getSettings: () => settings,
   });

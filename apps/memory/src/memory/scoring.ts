@@ -7,21 +7,15 @@
  * Port of backend/app/services/memory/scoring.py
  */
 
+import { zonedTimestampToDate } from "../db/store-internal/helpers.ts";
+
 /**
- * Parse an ISO timestamp string, treating naive timestamps as UTC.
- *
- * Matches Python's datetime.fromisoformat() + .replace(tzinfo=timezone.utc)
- * behavior for naive datetimes. JS Date treats naive strings as local time
- * by default, so we explicitly append "Z" when no timezone marker present.
+ * 시각 입력을 Date 로 바꾼다. 글자는 zonedTimestampToDate 가 설정 시간대 벽시계로 읽는다
+ * (D2 / R35 나 — 옛 parseIsoAsUtc 는 Z 를 붙여 UTC 로 읽어 9시간 어긋났다).
  */
-function parseIsoAsUtc(s: string): Date | null {
-  const hasTimezone = /[Zz]$|[+-]\d{2}:?\d{2}$/.test(s);
-  const normalized = hasTimezone ? s : s + "Z";
-  const d = new Date(normalized);
-  if (Number.isNaN(d.getTime())) {
-    return null;
-  }
-  return d;
+function toInstant(lastAccessedAt: string | Date): Date | null {
+  if (typeof lastAccessedAt !== "string") return lastAccessedAt;
+  return zonedTimestampToDate(lastAccessedAt);
 }
 
 /**
@@ -31,22 +25,18 @@ function parseIsoAsUtc(s: string): Date | null {
  *
  * @param lastAccessedAt ISO timestamp string or Date of last access.
  * @param halfLifeDays Number of days for the score to halve. Default 30.
+ * @param now 기준 시각. 한 검색 안의 후보들은 같은 now 를 받아야 점수가 같은 기준으로
+ *            나온다(후보마다 new Date() 를 따로 부르면 마지막 자릿수가 갈린다).
  * @returns Recency score in [0.0, 1.0]. Returns 0.0 on parse failure.
  */
 export function computeRecency(
   lastAccessedAt: string | Date,
   halfLifeDays: number = 30.0,
+  now: Date = new Date(),
 ): number {
-  const now = new Date();
-
-  let dt: Date | null;
-  if (typeof lastAccessedAt === "string") {
-    dt = parseIsoAsUtc(lastAccessedAt);
-    if (dt === null) {
-      return 0.0;
-    }
-  } else {
-    dt = lastAccessedAt;
+  const dt = toInstant(lastAccessedAt);
+  if (dt === null) {
+    return 0.0;
   }
 
   const ageMs = now.getTime() - dt.getTime();
@@ -79,6 +69,7 @@ export function computeRecency(
  * @param lastAccessedAt ISO timestamp string or Date of last access.
  * @param halfLifeDays Number of days for the score to halve. Default 90.
  * @param isProtected metadata.is_protected 면 true — 시간 감쇠 면제.
+ * @param now 기준 시각(computeRecency 와 같은 이유로 한 검색 안에서는 하나를 쓴다).
  * @returns Effective importance in [0.0, 1.0]. Returns 0.0 on parse failure
  *          (단 isProtected=true 면 importance 반환).
  */
@@ -87,21 +78,15 @@ export function computeEffectiveImportance(
   lastAccessedAt: string | Date,
   halfLifeDays: number = 90,
   isProtected: boolean = false,
+  now: Date = new Date(),
 ): number {
   if (isProtected) {
     return Math.max(0.0, Math.min(1.0, importance));
   }
 
-  const now = new Date();
-
-  let dt: Date | null;
-  if (typeof lastAccessedAt === "string") {
-    dt = parseIsoAsUtc(lastAccessedAt);
-    if (dt === null) {
-      return 0.0;
-    }
-  } else {
-    dt = lastAccessedAt;
+  const dt = toInstant(lastAccessedAt);
+  if (dt === null) {
+    return 0.0;
   }
 
   const ageMs = now.getTime() - dt.getTime();

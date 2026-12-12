@@ -142,7 +142,7 @@ test.skipIf(!vaultWorks)("a save while the restore still reads the backup is ref
     expect(stages).toEqual(["restore-verify"]);
     expect(await service.dispatch("backup.cancel", { kind: "restore" }, ctx(), [])).toEqual({ cancelled: true });
     expect(await joined).toMatchObject({ code: "CANCELLED", publicMessage: messages.restore.cancelled });
-    expect(await service.dispatch("backup.status", {}, ctx(), [])).toEqual({ export: null, restore: null });
+    expect(await service.dispatch("backup.status", {}, ctx(), [])).toEqual({ export: null, restore: null, offsite: expect.objectContaining({ state: "not-applicable" }) });
     expect(readFileSync(s.db, "utf8")).toBe("current database");
     expect(await rejection(service.dispatch("backup.join", { kind: "other" }, ctx(), []))).toMatchObject({ code: "INVALID_INPUT" });
   } finally {

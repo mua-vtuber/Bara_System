@@ -14,7 +14,7 @@ export interface Presentation { scale: number; lift: number }
 /** The part of a `pet-feedback` the machine reads. An `answer` always names its outcome: `contracts.ts` defines the
  * values, and a feedback without one is a contract break the screen reports instead of passing on (section 9.1). */
 export type MotionFeedback =
-  | { id: string; kind: "working" | "saved" | "error"; sequence?: number }
+  | { id: string; kind: "working" | "saved" | "error" | "duplicate"; sequence?: number }
   | { id: string; kind: "answer"; answerOutcome: AnswerOutcome; sequence?: number };
 
 /** What the machine shows. `booting` is before `start`, the rest follow the priority of section 6.3. */

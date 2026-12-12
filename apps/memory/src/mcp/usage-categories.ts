@@ -26,6 +26,7 @@ export const TOOL_USAGE_CATEGORY: Readonly<Record<string, ToolUsageCategory>> = 
   store_memory: "save", save_decision: "save", save_idea: "save",
   save_question: "save", save_preference: "save",
   update_memory: "correct", supersede_memory: "correct", retract_memory: "correct",
+  dismiss_conflict: "correct",
   cleanup_list_candidates: "cleanup", cleanup_submit_proposal: "cleanup",
   cleanup_report_no_finding: "cleanup", cleanup_run_status: "cleanup",
   bara_doctor: "diagnose",

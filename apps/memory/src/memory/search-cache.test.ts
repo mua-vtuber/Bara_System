@@ -59,6 +59,8 @@ function makeResult(id: number, score: number): RetrievalResult {
       mentionBoost: 0,
       supersedePenalty: 1.0,
       precisionStrength: 0,
+      relevance: score,
+      relevanceScaled: 1,
       cueGraphBoost: 1.0,
     },
   };
@@ -343,6 +345,24 @@ describe("buildCacheKey — 라우트 식별 12칸 + 폴백 패스 각각이 키
   test("memoryType 만 바뀌어도 키가 달라진다", () => {
     expect(buildCacheKey(baseKeyInput())).not.toBe(
       buildCacheKey({ ...baseKeyInput(), memoryType: "preference" }),
+    );
+  });
+
+  test("inputKinds·statuses 만 바뀌어도 키가 달라지고, 목록 순서는 키에 영향이 없다", () => {
+    const base = buildCacheKey(baseKeyInput());
+    const decision = buildCacheKey({ ...baseKeyInput(), inputKinds: ["decision"] });
+    const idea = buildCacheKey({ ...baseKeyInput(), inputKinds: ["idea"] });
+    expect(decision).not.toBe(base);
+    expect(decision).not.toBe(idea);
+    expect(buildCacheKey({ ...baseKeyInput(), inputKinds: ["idea", "decision"] })).toBe(
+      buildCacheKey({ ...baseKeyInput(), inputKinds: ["decision", "idea"] }),
+    );
+    const disputed = buildCacheKey({ ...baseKeyInput(), statuses: ["disputed"] });
+    expect(disputed).not.toBe(base);
+    expect(disputed).not.toBe(decision);
+    // 종류 목록과 상태 목록은 서로 다른 칸이다(같은 글자여도 키가 갈린다).
+    expect(buildCacheKey({ ...baseKeyInput(), inputKinds: ["decision"] })).not.toBe(
+      buildCacheKey({ ...baseKeyInput(), statuses: ["decision"] }),
     );
   });
 

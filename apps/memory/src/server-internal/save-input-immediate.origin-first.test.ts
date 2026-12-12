@@ -15,6 +15,7 @@
  *    자식 INSERT 를 막아 재현).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { TEST_EXTRACTION_BACKFILL_RETRY } from "../test-utils/backfill-retry.ts";
 import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -26,7 +27,7 @@ import { openMemoryDatabase } from "../db/migrations.ts";
 import { SqliteMemoryStore } from "../db/store.ts";
 import { NodeSourceRepository } from "../db/store-internal/node-source-repository.ts";
 import { OllamaClient } from "../llm/ollama-client.ts";
-import { ConflictChecker } from "../memory/conflict-checker.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 import { ContextAssembler } from "../memory/context-assembler.ts";
 import { MemoryExtractor } from "../memory/extractor.ts";
 import { HybridRetriever } from "../memory/retriever.ts";
@@ -95,12 +96,13 @@ function makeHarness(): Harness {
   const llm = startPromptOllamaChatServer(REPLIES);
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder,
-    { conflictChecker: new ConflictChecker(store, { simLow: BGE_M3.conflictLow, simHigh: BGE_M3.conflictHigh }), duplicateSim: BGE_M3.dedupSim },
+    { conflictScan: createTestConflictScan(store, embedder), duplicateSim: BGE_M3.dedupSim },
   );
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   settings.llm.extractor.enabled = true;
   settings.llm.extractor.mode = "immediate";
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), extractor,
     getSettings: () => settings,
   });
@@ -253,7 +255,7 @@ describe("C2 — 원문과 같은 문장을 돌려주는 즉시 추출", () => {
 describe("원문은 LLM 응답 뒤에 저장된다", () => {
   test("잠금 없이 부르는 POST /memories 의 LLM 이 느린 동안 백필 주기는 원문을 후보로 잡지 않는다", async () => {
     const h = makeHarness();
-    const scheduler = startBackfillScheduler(h.extractor, h.store, { intervalMs: 60_000, batchSize: 5, retry: TEST_EXTRACTION_BACKFILL_RETRY });
+    const scheduler = startBackfillScheduler(h.extractor, h.store, { aiRecordsDecompose: () => false, intervalMs: 60_000, batchSize: 5, retry: TEST_EXTRACTION_BACKFILL_RETRY });
     try {
       const release = h.llm.hold();
       const arrived = h.llm.nextRequest();
@@ -272,7 +274,7 @@ describe("원문은 LLM 응답 뒤에 저장된다", () => {
       // 원문은 처음부터 추출 완료로 표시돼 저장 뒤에도 후보가 아니다.
       const after = await scheduler.tickNow();
       expect(after).toMatchObject({ candidatesFound: 0, processed: 0 });
-      expect(h.store.nodeRepo.isBackfillCandidateEligible(originId)).toBe(false);
+      expect(h.store.nodeRepo.isBackfillCandidateEligible(originId, { excludeAiAuthored: false })).toBe(false);
       expect(h.llm.requestCount()).toBe(1);
     } finally {
       await scheduler.stop();
@@ -297,7 +299,7 @@ describe("원문 저장 뒤 추출 저장 실패", () => {
       expect(nodes(h.db).map((row) => [row.id, row.source_type])).toEqual([[originId, "auto_capture"]]);
       expect(JSON.parse(nodeRow(h.db, originId).metadata_json)).toMatchObject({ extracted: 0 });
       expect(JSON.parse(nodeRow(h.db, originId).metadata_json)).not.toHaveProperty("extractedTo");
-      expect(h.store.nodeRepo.isBackfillCandidateEligible(originId)).toBe(true);
+      expect(h.store.nodeRepo.isBackfillCandidateEligible(originId, { excludeAiAuthored: false })).toBe(true);
       expect(sourceKeys(h.db, originId)).toEqual([messageKey("msg-store-fail")]);
       const logged = warn.mock.calls.map((call: unknown[]) => call.map(String).join(" "))
         .filter((line) => line.includes("추출 저장 실패"));

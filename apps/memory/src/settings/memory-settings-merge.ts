@@ -40,7 +40,7 @@ export function deepMergeWithDefaults(
           incomingGroup as Record<string, unknown>,
         );
       } else if (groupKey === "extractor") {
-        mergeExtractorRegex(
+        mergeExtractorSubObjects(
           currentGroup as Record<string, Record<string, unknown>>,
           incomingGroup as Record<string, unknown>,
         );
@@ -95,7 +95,7 @@ export function mergeShallowGroups(
           incomingGroup as Record<string, unknown>,
         );
       } else if (groupKey === "extractor") {
-        mergeExtractorRegex(
+        mergeExtractorSubObjects(
           currentGroup as Record<string, Record<string, unknown>>,
           incomingGroup as Record<string, unknown>,
         );
@@ -186,16 +186,20 @@ function mergeCleanupDeepPass(
   const incomingPersonLink = incomingGroup.personLink;
   const incomingLensDraft = incomingGroup.lensDraft;
   const incomingEntityRegister = incomingGroup.entityRegister;
+  const incomingConflictResolve = incomingGroup.conflictResolve;
+  const incomingDuplicateMerge = incomingGroup.duplicateMerge;
   const incomingRelationDiscovery = incomingGroup.relationDiscovery;
   const incomingReliability = incomingGroup.reliability;
   const incomingBudget = incomingGroup.budget;
-  // 일곱 sub-object 를 뺀 나머지 평면 칸은 얕게 합류 (현재 평면 칸 0 → flat={} no-op).
+  // 하위 묶음 열 개를 뺀 나머지 평면 칸은 얕게 합류 (현재 평면 칸 0 → flat={} no-op).
   const {
     regexStrengthen: _dropRegex,
     summary: _dropSummary,
     personLink: _dropPersonLink,
     lensDraft: _dropLensDraft,
     entityRegister: _dropEntityRegister,
+    conflictResolve: _dropConflictResolve,
+    duplicateMerge: _dropDuplicateMerge,
     relationDiscovery: _dropRelationDiscovery,
     reliability: _dropReliability,
     budget: _dropBudget,
@@ -206,6 +210,8 @@ function mergeCleanupDeepPass(
     personLink?: unknown;
     lensDraft?: unknown;
     entityRegister?: unknown;
+    conflictResolve?: unknown;
+    duplicateMerge?: unknown;
     relationDiscovery?: unknown;
     reliability?: unknown;
     budget?: unknown;
@@ -215,6 +221,8 @@ function mergeCleanupDeepPass(
   void _dropPersonLink;
   void _dropLensDraft;
   void _dropEntityRegister;
+  void _dropConflictResolve;
+  void _dropDuplicateMerge;
   void _dropRelationDiscovery;
   void _dropReliability;
   void _dropBudget;
@@ -229,6 +237,9 @@ function mergeCleanupDeepPass(
   mergeSubObject(currentGroup, "lensDraft", incomingLensDraft);
   // 항목·일정 자동 등록(2026-10-10) — entityRegister(3칸)도 얕은 sub-object merge.
   mergeSubObject(currentGroup, "entityRegister", incomingEntityRegister);
+  // 충돌 정리·중복 합치기(2026-12-08 단계 F) — 둘 다 2칸(enabled·batchSize). 칸 하나만 와도 나머지 칸 보존.
+  mergeSubObject(currentGroup, "conflictResolve", incomingConflictResolve);
+  mergeSubObject(currentGroup, "duplicateMerge", incomingDuplicateMerge);
   mergeSubObject(currentGroup, "relationDiscovery", incomingRelationDiscovery);
   // 효율 가동 spec 4.A-5 — reliability 는 평면 4칸이라 얕은 sub-object merge.
   mergeSubObject(currentGroup, "reliability", incomingReliability);
@@ -429,15 +440,22 @@ function mergeLlmSlots(
  * `{ regex: { enabled: false } }` 처럼 칸 하나만 들어온 partial 도 정합 (langs /
  * 두 토글 등 다른 칸은 디스크 옛 값 보존). llm 슬롯 부분 갱신과 같은 정신.
  */
-function mergeExtractorRegex(
+/**
+ * extractor 그룹의 하위 객체(regex·aiRecords)를 칸 단위로 병합한다. 저장된 설정에 하위 객체가 없으면
+ * 기본값(cloneDefaults)이 그대로 남는다 — 예: aiRecords 가 없던 옛 설정 파일은 decompose=false.
+ */
+const EXTRACTOR_SUB_OBJECT_KEYS = ["regex", "aiRecords"] as const;
+
+function mergeExtractorSubObjects(
   currentExtractor: Record<string, Record<string, unknown>>,
   incomingExtractor: Record<string, unknown>,
 ): void {
-  const incomingRegex = incomingExtractor.regex;
-  if (incomingRegex && typeof incomingRegex === "object") {
-    const currentRegex = currentExtractor.regex;
-    if (!currentRegex) return;
-    Object.assign(currentRegex, incomingRegex as Record<string, unknown>);
+  for (const key of EXTRACTOR_SUB_OBJECT_KEYS) {
+    const incoming = incomingExtractor[key];
+    if (!incoming || typeof incoming !== "object") continue;
+    const current = currentExtractor[key];
+    if (!current) continue;
+    Object.assign(current, incoming as Record<string, unknown>);
   }
 }
 

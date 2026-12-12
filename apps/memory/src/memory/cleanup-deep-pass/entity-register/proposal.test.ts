@@ -39,7 +39,7 @@ async function proposalFor(content: string, entities: Array<{ type: string; name
     result: { nodeId, entities, eventDateText: schedule?.dateText ?? null, eventDate: schedule?.date ?? null, scheduleTitle: schedule?.title ?? null },
     index, allowedTypes: new Set(["person", "place"]), ignoredNames: new Set(), scheduleIgnored: false, activeSchedule: null,
     memoEventAt: readMemoEventAt(db, nodeId), memoDateIgnored: false,
-    autoApply: true, profile: judgeProfileFromLanguage(),
+    autoApply: true, memoAiAuthored: false, profile: judgeProfileFromLanguage(),
   });
   const payload = buildEntityRegisterProposal(j, {
     inputFingerprint: entityRegisterFingerprint({ content, createdAt: node.createdAt }), stageVersion: 1, runId: "run_1", autoApplied: [],

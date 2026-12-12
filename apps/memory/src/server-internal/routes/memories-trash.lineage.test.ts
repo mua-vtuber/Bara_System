@@ -11,8 +11,13 @@
  *  - WP-B1-20T 설계 5.4 — 계획은 출처 삭제와 같은 planSourceRemoval(trash 방아쇠)이다. 자기 출처 행이 있는
  *    자손은 남고, 옮긴 노드의 출처 행은 보관 출처 표로 갔다가 복원 때 돌아온다. 행 없는 파생은
  *    archived_lineage 행으로 계보 부모를 기록한다.
+ *  - 2026-12-08 단계 B 설계 3.2·3.3 (B2) — 직접 저장(출처 provenance 가 source)은 원본에만 흡수돼, 대시보드
+ *    저장이 같은 본문의 파생 노드에 흡수되는 일은 새로 생기지 않는다(새 원본이 된다). 자기 출처 행을 가진
+ *    파생 노드는 B2 앞 자료에 남아 있으므로, 그 상태는 예전 저장 경로가 부르던 저장소 흡수 함수(absorbInput)로
+ *    만들어 생존 규칙을 계속 확인한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -25,11 +30,13 @@ import { RegexL0Extractor } from "../../memory/regex-l0/extractor.ts";
 import { buildMemoryApi } from "../../server.ts";
 import { saveTextInput } from "../save-input.ts";
 import { NodeSourceRepository } from "../../db/store-internal/node-source-repository.ts";
-import { archivedLineageKeyOf, sourceKeyOf } from "../../memory/node-sources/source-ref.ts";
+import { archivedLineageKeyOf, describeInputSource, sourceKeyOf } from "../../memory/node-sources/source-ref.ts";
 import { lineageOrphans } from "../../test-utils/lineage-invariant.ts";
 
-/** 실제 builtin regex 양식이 원자를 만드는 문장. */
+/** 실제 builtin regex 양식이 원자를 만드는 문장. 조각은 문장 단위라 이 문장 전체가 원자 본문이 된다. */
 const REGEX_SENTENCE = "배포 알림은 앞으로 운영팀 채널로 보내기로 확정했다.";
+/** 조각을 만들지 않는 앞 문장을 더한 두 문장 메모 — 한 문장짜리 메모는 원문과 같아 조각을 만들지 않는다. */
+const REGEX_MEMO = `회의 메모를 정리했다. ${REGEX_SENTENCE}`;
 const LONG_PARAGRAPHS = [
   "첫 문단은 금요일 오후 창구를 쓴다. 이유는 주말 대응 인력 때문이다.",
   "둘째 문단은 알림 경로를 정한다. 운영팀 채널로 보낸다.",
@@ -56,7 +63,7 @@ afterEach(() => {
 function makeHarness(): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
-  const app = buildMemoryApi({ store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
   const h = { app, db, store };
   harnesses.push(h);
   return h;
@@ -88,7 +95,8 @@ describe("POST /memories/:id/trash — 계보 파생 노드", () => {
   test("재추출로 extractedTo 에서 빠진 옛 자식과 regex 원자까지 함께 옮긴다", async () => {
     const h = makeHarness();
     const saved = await saveTextInput(h.store, {
-      content: REGEX_SENTENCE, source: "discord", author: "owner", force: true,
+      aiRecordsDecompose: false,
+      content: REGEX_MEMO, source: "discord", author: "owner", force: true,
       regexL0: new RegexL0Extractor({ patternPaths: [], boosterPaths: [], userRepo: undefined, langs: ["ko"] }),
       regexEnabled: true,
     });
@@ -112,6 +120,7 @@ describe("POST /memories/:id/trash — 계보 파생 노드", () => {
   test("긴 글을 옮기면 청크와 청크의 추출 자식도 함께 옮긴다", async () => {
     const h = makeHarness();
     const saved = await saveTextInput(h.store, {
+      aiRecordsDecompose: false,
       content: LONG_PARAGRAPHS.join("\n\n"), source: "test", author: "owner", force: true,
       chunking: { tokenCap: 80, minChunkTokens: 1 },
     });
@@ -177,20 +186,65 @@ function countByContent(db: Database, content: string): number {
   return (db.query("SELECT COUNT(*) AS n FROM knowledge_nodes WHERE content = ?").get(content) as { n: number }).n;
 }
 
-describe("POST /memories/:id/trash — 파생 노드에 흡수된 독립 저장", () => {
-  test("regex 원자에 흡수된 대시보드 저장은 원문을 옮겨도 남고, 복원·재이동에도 중복·유실이 없다", async () => {
+/** B2 앞 자료의 모양 — 파생 노드가 대시보드 저장을 흡수해 그 출처 행을 가진 상태(예전 저장 경로가 부르던 흡수 함수). */
+async function absorbLegacyDashboardSave(h: Harness, derivedId: number): Promise<void> {
+  await h.store.absorbInput(derivedId, { kind: "source", source: describeInputSource({ source: "dashboard", author: "owner" }) });
+}
+
+function mentionCountOf(db: Database, id: number): number {
+  return (db.query("SELECT mention_count AS n FROM knowledge_nodes WHERE id = ?").get(id) as { n: number }).n;
+}
+
+describe("POST /memories/:id/trash — 파생 노드와 같은 본문의 독립 저장", () => {
+  test("regex 원자와 같은 본문의 대시보드 저장은 새 원본이 되고, 원문을 옮겨도 남으며 복원·재이동에도 한 벌이다(B2)", async () => {
     const h = makeHarness();
     const saved = await saveTextInput(h.store, {
-      content: REGEX_SENTENCE, source: "discord", author: "owner", force: true,
+      aiRecordsDecompose: false,
+      content: REGEX_MEMO, source: "discord", author: "owner", force: true,
       regexL0: new RegexL0Extractor({ patternPaths: [], boosterPaths: [], userRepo: undefined, langs: ["ko"] }),
       regexEnabled: true,
     });
     const origin = saved.originNodeId!;
-    const atomContent = "운영팀 채널로 보내기로 확정했다.";
-    const dashboard = await saveTextInput(h.store, { content: atomContent, source: "dashboard", author: "owner" });
-    expect(dashboard.cacheHit).toBe(true);
-    const absorbed = dashboard.originNodeId!;
+    const atomContent = REGEX_SENTENCE;
+    const atom = (await h.store.findNodeIdByContentHash(atomContent))!;
+    expect(saved.extracted).toContain(atom);
+    const atomMentions = mentionCountOf(h.db, atom);
+    const dashboard = await saveTextInput(h.store, { aiRecordsDecompose: false, content: atomContent, source: "dashboard", author: "owner" });
+    expect(dashboard.cacheHit).toBe(false);
+    const own = dashboard.originNodeId!;
+    expect(saved.extracted).not.toContain(own);
+    // 파생 노드는 직접 저장을 받지 않았다 — 언급 수·출처 행 그대로.
+    expect(mentionCountOf(h.db, atom)).toBe(atomMentions);
+    expect(sourceKeys(h.db, atom)).toEqual([]);
+
+    const first = await trash(h, origin);
+    expect(first.cascadeTrashedIds).toEqual(ascending(saved.extracted));
+    expect(liveIds(h.db)).toEqual([own]);
+    expect(await searchIds(h, atomContent)).toContain(own);
+
+    // 원문을 복원해도 사용자 저장은 한 벌이다(옮긴 적이 없으니 되살아나는 사본이 없다).
+    await restore(h, origin);
+    expect(liveIds(h.db)).toEqual(ascending([origin, own]));
+    expect(countByContent(h.db, atomContent)).toBe(1);
+
+    const second = await trash(h, origin);
+    expect(second.cascadeTrashedIds).toEqual([]);
+    expect(liveIds(h.db)).toEqual([own]);
+  });
+
+  test("regex 원자에 흡수된 대시보드 저장(예전 자료)은 원문을 옮겨도 남고, 복원·재이동에도 중복·유실이 없다", async () => {
+    const h = makeHarness();
+    const saved = await saveTextInput(h.store, {
+      aiRecordsDecompose: false,
+      content: REGEX_MEMO, source: "discord", author: "owner", force: true,
+      regexL0: new RegexL0Extractor({ patternPaths: [], boosterPaths: [], userRepo: undefined, langs: ["ko"] }),
+      regexEnabled: true,
+    });
+    const origin = saved.originNodeId!;
+    const atomContent = REGEX_SENTENCE;
+    const absorbed = (await h.store.findNodeIdByContentHash(atomContent))!;
     expect(saved.extracted).toContain(absorbed);
+    await absorbLegacyDashboardSave(h, absorbed);
     const others = saved.extracted.filter((id) => id !== absorbed);
 
     const first = await trash(h, origin);
@@ -209,16 +263,15 @@ describe("POST /memories/:id/trash — 파생 노드에 흡수된 독립 저장"
     expect(liveIds(h.db)).toEqual([absorbed]);
   });
 
-  test("extractedTo 에만 남은 LLM 추출 자식이 대시보드 저장을 품었으면 복원 뒤 다시 옮겨도 남는다", async () => {
+  test("extractedTo 에만 남은 LLM 추출 자식이 대시보드 저장을 품었으면(예전 자료) 복원 뒤 다시 옮겨도 남는다", async () => {
     const h = makeHarness();
-    const saved = await saveTextInput(h.store, { content: "원문 본문이다. 두 문장이다.", source: "discord", author: "owner", force: true });
+    const saved = await saveTextInput(h.store, { aiRecordsDecompose: false, content: "원문 본문이다. 두 문장이다.", source: "discord", author: "owner", force: true });
     const origin = saved.originNodeId!;
     const childContent = "원문에서 뽑은 사실";
     const child = await h.store.addNode({ content: childContent, sourceType: "llm_extract" });
     await h.store.addEdge(mergedInto(child, origin));
     await h.store.markNodeExtracted(origin, [child]);
-    const dashboard = await saveTextInput(h.store, { content: childContent, source: "dashboard", author: "owner" });
-    expect(dashboard.originNodeId).toBe(child);
+    await absorbLegacyDashboardSave(h, child);
 
     expect((await trash(h, origin)).cascadeTrashedIds).toEqual([]);
     expect(liveIds(h.db)).toEqual([child]);
@@ -245,7 +298,8 @@ describe("POST /memories/:id/trash — 출처 행의 이동과 복원 (WP-B1-20T
     const h = makeHarness();
     const messageId = "msg-trash-rows";
     const saved = await saveTextInput(h.store, {
-      content: REGEX_SENTENCE, source: "discord", author: "owner", force: true,
+      aiRecordsDecompose: false,
+      content: REGEX_MEMO, source: "discord", author: "owner", force: true,
       extraMetadata: { messageId, source: "discord-channel" },
       regexL0: new RegexL0Extractor({ patternPaths: [], boosterPaths: [], userRepo: undefined, langs: ["ko"] }),
       regexEnabled: true,
@@ -253,9 +307,10 @@ describe("POST /memories/:id/trash — 출처 행의 이동과 복원 (WP-B1-20T
     const origin = saved.originNodeId!;
     const messageKey = sourceKeyOf({ kind: "message", platform: "discord", messageId });
     const dashboardKey = sourceKeyOf({ kind: "direct_save", channel: "dashboard", actor: "owner" });
-    const held = (await saveTextInput(h.store, { content: "운영팀 채널로 보내기로 확정했다.", source: "dashboard", author: "owner" }))
-      .originNodeId!;
+    // B2 앞 자료의 모양 — regex 원자가 대시보드 저장을 흡수해 그 출처 행을 가진 상태.
+    const held = (await h.store.findNodeIdByContentHash(REGEX_SENTENCE))!;
     expect(saved.extracted).toContain(held);
+    await absorbLegacyDashboardSave(h, held);
     const others = saved.extracted.filter((id) => id !== held);
 
     expect((await trash(h, origin)).cascadeTrashedIds).toEqual(ascending(others));

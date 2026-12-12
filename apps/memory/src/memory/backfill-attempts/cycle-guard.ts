@@ -9,7 +9,8 @@
  *      줄이 있으므로 매 주기 전부 봐도 부담이 작다.
  *   2. now — 후보 SQL 의 막힘 판정 기준 시각(생성 때 한 번 읽은 주기 시작 시각을 설정 시간대 문자열로 바꾼 값).
  *   3. recordSuccess — 호출부가 성공 저장과 같은 쓰기 잠금 안에서 부른다.
- *   4. recordFailure — classifyBackfillFailure 로 나눈다. counted 는 기록(상한이면 멈춤 + 한 줄 로그), terminal(출력 한도에
+ *   4. recordFailure — classifyBackfillFailure 로 나눈다(생성 인자 classify 를 주면 그것으로 — 저장 뒤 충돌 검사가 자기 분류를 쓴다,
+ *      2026-12-08 단계 C 16.8.3. 주지 않으면 지금 동작 그대로). counted 는 기록(상한이면 멈춤 + 한 줄 로그), terminal(출력 한도에
  *      잘림)은 첫 번에 멈춤으로 기록(+ 한 줄 로그)하고 다음 대상으로 넘어간다, uncounted 는 기록 안 함, stop_cycle 은 기록 없이 "stop" 을 돌려 호출부가 남은 대상을 건드리지 않고 주기를 끝낸다.
  *      기록 표 쓰기 자체가 실패하면(예: SQLITE_BUSY) 삼키지도 던지지도 않고 원래 실패와 쓰기 오류를 함께 로그에 남기고
  *      "ledger_write_failed" 로 주기를 멈춘다.
@@ -22,14 +23,24 @@ import { pastCutoffInZone } from "../../db/store-internal/helpers.ts";
 import type { BackfillAttemptKind } from "../../db/store-internal/backfill-attempts-sql.ts";
 import { errorMessage } from "../../llm/errors.ts";
 import { redactSecrets } from "../cleanup-deep-pass/redact-secrets.ts";
-import { classifyBackfillFailure, type BackfillStopReason } from "./classify.ts";
+import { classifyBackfillFailure, type BackfillFailureVerdict, type BackfillStopReason } from "./classify.ts";
 import type { BackfillAttemptRow, BackfillAttemptsLedger, BackfillRetryPolicy } from "./ledger.ts";
 
 /** 기록 표 쓰기 실패로 주기를 끝낸 사유 — 분류(BackfillStopReason)와 별도로 가드가 붙인다. */
 export const BACKFILL_LEDGER_WRITE_FAILED = "ledger_write_failed";
 
-/** 주기를 중간에 끝낸 사유 — 분류 결과 세 가지 + 기록 표 쓰기 실패. */
-export type BackfillCycleStopReason = BackfillStopReason | typeof BACKFILL_LEDGER_WRITE_FAILED;
+/** 주기를 중간에 끝낸 사유 — 분류가 낸 중단 사유(기본은 BackfillStopReason 세 가지) + 기록 표 쓰기 실패. */
+export type BackfillCycleStopReason<R extends string = BackfillStopReason> = R | typeof BACKFILL_LEDGER_WRITE_FAILED;
+
+/**
+ * 가드가 받는 분류 결과 — classifyBackfillFailure 의 결과와 같은 모양이고, 주기 중단(stop_cycle)의 사유 이름만 분류 함수가
+ * 정한다(저장 뒤 충돌 검사는 embedder_not_ready 같은 서버 전체 원인 이름을 쓴다).
+ */
+export type BackfillGuardVerdict<R extends string = BackfillStopReason> =
+  | Exclude<BackfillFailureVerdict, { klass: "stop_cycle" }>
+  | { klass: "stop_cycle"; reason: R; status: number | null };
+
+export type BackfillFailureClassifier<R extends string = BackfillStopReason> = (error: unknown) => BackfillGuardVerdict<R>;
 
 /** 기록할 대상 하나. label 은 로그에 쓰는 이름(예: "node 70", "node 12 (asset ab…)"). */
 export interface BackfillTargetRef {
@@ -39,38 +50,44 @@ export interface BackfillTargetRef {
   label: string;
 }
 
-export interface BackfillRetrySummary {
+export interface BackfillRetrySummary<R extends string = BackfillStopReason> {
   /** 다시 시도를 기다리는 줄 수(이 종류). */
   retryWait: number;
   /** 멈춘 줄 수(이 종류). */
   stopped: number;
   /** 이번 주기를 중간에 끝낸 사유. 끝까지 돌았으면 null. */
-  cycleStopped: BackfillCycleStopReason | null;
+  cycleStopped: BackfillCycleStopReason<R> | null;
 }
 
 export type BackfillFailureOutcome = "continue" | "stop";
 
-export interface BackfillCycleGuardArgs {
+export interface BackfillCycleGuardArgs<R extends string = BackfillStopReason> {
   ledger: BackfillAttemptsLedger;
   kind: BackfillAttemptKind;
   policy: BackfillRetryPolicy;
   logPrefix: string;
   /** 시계(epoch ms를 돌려주는 함수). 막힘 기준 시각(now)은 생성 때 한 번 읽은 값으로 고정하고, 센 실패의 다음 시도 시각은 실패 순간의 값으로 계산한다. */
   clock: () => number;
+  /** 실패 분류 함수. 주지 않으면 classifyBackfillFailure(추출·캡션 — 지금 동작 그대로). */
+  classify?: BackfillFailureClassifier<R>;
 }
 
-/** 로그 머리 — 추출은 spec 4.5 예시 그대로 "backfill", 캡션은 "caption backfill". */
+/** 로그 머리 — 추출은 spec 4.5 예시 그대로 "backfill", 캡션은 "caption backfill", 저장 뒤 충돌 검사는 "conflict scan". */
 const KIND_LOG_NAME: Readonly<Record<BackfillAttemptKind, string>> = {
   extraction: "backfill",
   caption: "caption backfill",
+  conflict_scan: "conflict scan",
 };
 
-export class BackfillCycleGuard {
+export class BackfillCycleGuard<R extends string = BackfillStopReason> {
   readonly now: string;
-  private stopReason: BackfillCycleStopReason | null = null;
+  private stopReason: BackfillCycleStopReason<R> | null = null;
+  private readonly classify: BackfillFailureClassifier<R>;
 
-  constructor(private readonly args: BackfillCycleGuardArgs) {
+  constructor(private readonly args: BackfillCycleGuardArgs<R>) {
     this.now = pastCutoffInZone(args.clock());
+    // 분류 함수를 주지 않으면 R 은 기본 BackfillStopReason 이라 classifyBackfillFailure 의 결과 모양과 같다.
+    this.classify = args.classify ?? (classifyBackfillFailure as unknown as BackfillFailureClassifier<R>);
   }
 
   async reconcile(
@@ -116,7 +133,7 @@ export class BackfillCycleGuard {
 
   recordFailure(target: BackfillTargetRef, error: unknown): BackfillFailureOutcome {
     const { ledger, kind, policy, logPrefix, clock } = this.args;
-    const verdict = classifyBackfillFailure(error);
+    const verdict = this.classify(error);
     const message = redactSecrets(errorMessage(error));
     if (verdict.klass === "uncounted") return "continue";
     if (verdict.klass === "stop_cycle") {
@@ -154,14 +171,14 @@ export class BackfillCycleGuard {
     return "continue";
   }
 
-  summary(): BackfillRetrySummary {
+  summary(): BackfillRetrySummary<R> {
     const counts = this.args.ledger.counts(this.args.kind);
     return { retryWait: counts.waitingRetry, stopped: counts.stopped, cycleStopped: this.stopReason };
   }
 }
 
 /** 주기 요약 줄에 덧붙이는 글(spec 4.5 5단계). */
-export function formatRetrySummary(summary: BackfillRetrySummary): string {
+export function formatRetrySummary<R extends string>(summary: BackfillRetrySummary<R>): string {
   const base = `retry-wait ${summary.retryWait}, stopped ${summary.stopped}`;
   return summary.cycleStopped === null ? base : `${base}, cycle-stopped(${summary.cycleStopped})`;
 }

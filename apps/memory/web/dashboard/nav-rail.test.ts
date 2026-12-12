@@ -41,3 +41,15 @@ describe("nav-rail 테마 토글", () => {
     expect(btn!.getAttribute("aria-pressed")).toBe("true");
   });
 });
+
+describe("nav-rail 충돌 확인 항목", () => {
+  test("충돌 확인 항목이 #conflicts 로 연결되고 현재 화면일 때 강조된다", () => {
+    const nav = renderNavRail("conflicts");
+    const item = nav.querySelector<HTMLAnchorElement>('[data-nav-id="conflicts"]');
+    expect(item).not.toBeNull();
+    expect(item!.getAttribute("href")).toBe("/web/dashboard.html#conflicts");
+    expect(item!.getAttribute("aria-label")).toBe("충돌 확인");
+    expect(item!.getAttribute("aria-current")).toBe("page");
+    expect(nav.querySelector('[data-nav-id="archive"]')!.getAttribute("aria-current")).toBeNull();
+  });
+});

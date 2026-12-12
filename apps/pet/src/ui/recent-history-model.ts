@@ -39,7 +39,9 @@ export function answerEntry(question: string, feedback: Feedback, generated: boo
 
 /** The outcome of a `memory.save` / `memory.status` answer, in the order the saved bubble names it
  * (`savedFeedback`): a failed classification first, then the applied category, then an entity update.
- * `null` for a save that has not ended (`pending`, `unknown`): it stays in the outbox instead. */
+ * `null` for a save that has not ended (`pending`, `unknown`): it stays in the outbox instead. Also `null` for
+ * `duplicate`: that save ended, but the memo was not stored and its notice (bubble, result screen) offers "그래도 저장",
+ * so it is not listed here; a forced save that follows is listed as its own save. */
 export function saveOutcome(result: SaveResult): SaveOutcome | null {
   if (result.state === "rejected") return { kind: "rejected", ...(result.message?.trim() ? { reason: result.message } : {}) };
   if (result.state !== "saved") return null;

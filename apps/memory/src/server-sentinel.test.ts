@@ -28,14 +28,14 @@ describe("resolveModelSentinel — 충돌·중복 임계 모델 연동 (C1/M5)",
   test("bge-m3 운영 default 흐름 — sentinel 이 모델 충돌·중복 임계로 풀린다", () => {
     // server.ts 가 settings.search 칸(-1)을 모델값으로 푸는 그 경로를 복제 검증.
     const t = conflictThresholdsOf("bge-m3");
-    expect(resolveModelSentinel(-1, t.conflictLow)).toBe(0.55);
+    expect(resolveModelSentinel(-1, t.conflictLow)).toBe(0.65);
     expect(resolveModelSentinel(-1, t.conflictHigh)).toBe(0.85);
     expect(resolveModelSentinel(-1, t.dedupSim)).toBe(0.85);
   });
 
   test("사용자 오버라이드는 모델과 무관 — 명시값이면 모델이 무엇이든 그 값", () => {
     const bge = conflictThresholdsOf("bge-m3");
-    // 사용자가 conflictCheckMin=0.6 으로 직접 저장하면 bge-m3 의 0.55 가 아니라 0.6.
+    // 사용자가 conflictCheckMin=0.6 으로 직접 저장하면 bge-m3 의 모델값(conflictLow)이 아니라 0.6.
     expect(resolveModelSentinel(0.6, bge.conflictLow)).toBe(0.6);
   });
 });

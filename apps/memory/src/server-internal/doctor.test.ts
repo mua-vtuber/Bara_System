@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Bgem3Embedder } from "../embedding/bge-m3.ts";
 import { EMBEDDING_DIMENSIONS } from "../embedding/factory.ts";
@@ -19,8 +19,10 @@ import { SqliteMemoryStore } from "../db/store.ts";
 import { makeWalTempDir, cleanupTempDir } from "../db/wal-test-helpers.ts";
 import { getConfiguredTimeZone, nowKst, setTimeZone } from "../db/store-internal/helpers.ts";
 import { addImageAssetNode } from "../memory/image-asset.ts";
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
+import { writeUnverifiedRoundFixture, writeVerifiedRoundFixture } from "../test-utils/backup-round-fixture.ts";
 import type { MemoryApiDeps } from "./types.ts";
-import { runDoctor } from "./doctor.ts";
+import { fixMessageFor, runDoctor } from "./doctor.ts";
 
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
@@ -45,7 +47,7 @@ afterEach(() => {
 
 /** getSettings 없는 최소 deps — embedder 단계가 default(bge-m3)로 판정하는 경로. */
 function baseDeps(overrides: Partial<MemoryApiDeps> = {}): MemoryApiDeps {
-  return { store, retriever: {} as never, assembler: {} as never, ...overrides };
+  return { store, retriever: {} as never, assembler: {} as never, cleanupSchedule: TEST_CLEANUP_SCHEDULE, ...overrides };
 }
 
 // ── healthy path ───────────────────────────────────────────────────────────
@@ -351,7 +353,7 @@ test("backup 배선됨 + 유효 회차 0개 — backup unhealthy(빈 backupDir)"
   mkdirSync(backupDir, { recursive: true });
   const report = runDoctor({
     ...baseDeps({ store: fileStore }),
-    backup: { backupDir, dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
+    backup: { backupDir, enabled: true, minKeepCount: 3, cronTime: "04:00", dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
   });
   const backupStage = report.stages.find((s) => s.name === "backup")!;
   expect(backupStage.healthy).toBe(false);
@@ -359,32 +361,38 @@ test("backup 배선됨 + 유효 회차 0개 — backup unhealthy(빈 backupDir)"
   fileDb.close();
 });
 
-test("backup 배선됨 + 최근 유효 회차 있음 — backup healthy", async () => {
+test("backup 배선됨 + 최근 검증 회차 있음 — backup healthy", async () => {
   const { dir, file } = makeWalTempDir("bara-doctor-");
   tempDirs.push(dir);
   const fileDb = openMemoryDatabase(file, { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
   const fileStore = new SqliteMemoryStore(fileDb, embedder);
   const backupDir = join(dir, "backups");
-  const roundDir = join(backupDir, "round-1");
-  mkdirSync(roundDir, { recursive: true });
-  writeFileSync(
-    join(roundDir, "manifest.json"),
-    JSON.stringify({
-      timestamp: new Date().toISOString().replace("T", " ").slice(0, 19),
-      epochMs: Date.now(),
-      appVersion: "0.1.0",
-      schemaVersion: 1,
-      files: [],
-      assets: [],
-      durationMs: 1,
-    }),
-  );
+  writeVerifiedRoundFixture(backupDir, Date.now());
   const report = runDoctor({
     ...baseDeps({ store: fileStore }),
-    backup: { backupDir, dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
+    backup: { backupDir, enabled: true, minKeepCount: 3, cronTime: "04:00", dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
   });
   const backupStage = report.stages.find((s) => s.name === "backup")!;
   expect(backupStage.healthy).toBe(true);
+  expect(backupStage.detail).toContain("검증 회차 1개");
+  fileDb.close();
+});
+
+test("backup — 회차가 있어도 검증 기록이 없는 옛 회차뿐이면 unhealthy(검증 회차 0개)", async () => {
+  const { dir, file } = makeWalTempDir("bara-doctor-");
+  tempDirs.push(dir);
+  const fileDb = openMemoryDatabase(file, { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
+  const fileStore = new SqliteMemoryStore(fileDb, embedder);
+  const backupDir = join(dir, "backups");
+  writeUnverifiedRoundFixture(backupDir, Date.now());
+  const report = runDoctor({
+    ...baseDeps({ store: fileStore }),
+    backup: { backupDir, enabled: true, minKeepCount: 3, cronTime: "04:00", dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
+  });
+  const backupStage = report.stages.find((s) => s.name === "backup")!;
+  expect(backupStage.healthy).toBe(false);
+  expect(backupStage.detail).toContain("검증된 백업 회차 없음");
+  expect(backupStage.detail).toContain("옛 회차 1개");
   fileDb.close();
 });
 
@@ -396,23 +404,13 @@ test("backup — timestamp 문자열이 다른 zone 표기라도 epochMs 가 최
   const fileDb = openMemoryDatabase(file, { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
   const fileStore = new SqliteMemoryStore(fileDb, embedder);
   const backupDir = join(dir, "backups");
-  const roundDir = join(backupDir, "round-1");
-  mkdirSync(roundDir, { recursive: true });
-  writeFileSync(
-    join(roundDir, "manifest.json"),
-    JSON.stringify({
-      timestamp: "1999-01-01 00:00:00", // 일부러 오래된 표시 문자열 — epochMs 만 진실.
-      epochMs: Date.now(),
-      appVersion: "0.1.0",
-      schemaVersion: 1,
-      files: [],
-      assets: [],
-      durationMs: 1,
-    }),
-  );
+  const roundDir = writeVerifiedRoundFixture(backupDir, Date.now());
+  const manifest = JSON.parse(readFileSync(join(roundDir, "manifest.json"), "utf-8")) as Record<string, unknown>;
+  manifest["timestamp"] = "1999-01-01 00:00:00"; // 일부러 오래된 표시 문자열 — epochMs 만 진실.
+  writeFileSync(join(roundDir, "manifest.json"), JSON.stringify(manifest));
   const report = runDoctor({
     ...baseDeps({ store: fileStore }),
-    backup: { backupDir, dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
+    backup: { backupDir, enabled: true, minKeepCount: 3, cronTime: "04:00", dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
   });
   const backupStage = report.stages.find((s) => s.name === "backup")!;
   expect(backupStage.healthy).toBe(true);
@@ -426,12 +424,34 @@ test("disk — 파일 DB dataDir 이 존재·쓰기 가능하면 healthy", async
   const fileStore = new SqliteMemoryStore(fileDb, embedder);
   const report = runDoctor({
     ...baseDeps({ store: fileStore }),
-    backup: { backupDir: join(dir, "backups"), dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
+    backup: { backupDir: join(dir, "backups"), enabled: true, minKeepCount: 3, cronTime: "04:00", dbPath: file, settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
   });
   const diskStage = report.stages.find((s) => s.name === "disk")!;
   expect(diskStage.healthy).toBe(true);
   expect(diskStage.detail).toContain("GB");
   fileDb.close();
+});
+
+test("disk — 데이터 폴더가 없어 쓸 수 없으면 비정상이고 조치는 쓰기 권한 안내", () => {
+  const { dir, file } = makeWalTempDir("bara-doctor-");
+  tempDirs.push(dir);
+  const fileDb = openMemoryDatabase(file, { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
+  const fileStore = new SqliteMemoryStore(fileDb, embedder);
+  const report = runDoctor({
+    ...baseDeps({ store: fileStore }),
+    backup: { backupDir: join(dir, "backups"), enabled: true, minKeepCount: 3, cronTime: "04:00", dbPath: join(dir, "없는폴더", "x.sqlite"), settingsFilePath: join(dir, "s.json"), appVersion: "0.1.0", schemaVersion: 1 },
+  });
+  const diskStage = report.stages.find((s) => s.name === "disk")!;
+  expect(diskStage.healthy).toBe(false);
+  expect(diskStage.detail).toContain("쓰기 불가");
+  expect(fixMessageFor("disk", diskStage.detail)).toContain("쓰기 권한");
+  fileDb.close();
+});
+
+test("disk 조치 문구 — 여유 부족은 공간 확보, 그 밖(statfs 실패)은 디스크 상태 확인으로 갈라진다", () => {
+  expect(fixMessageFor("disk", "데이터 폴더 여유 공간 100.0MB — 500MB 미만")).toContain("여유 공간을 확보");
+  expect(fixMessageFor("disk", "여유 공간 확인 실패(statfs) — 데이터 폴더, cause=x")).toContain("statfs");
+  expect(fixMessageFor("disk", "데이터 폴더 쓰기 불가 — cause=x")).toContain("쓰기 권한");
 });
 
 // ── 예외 흡수 — 계약 3 ────────────────────────────────────────────────────
@@ -452,4 +472,93 @@ test("한 단계 예외는 그 단계만 unhealthy 로 흡수 — 전체 진단�
   expect(report.stages[0]!.healthy).toBe(false);
   expect(report.stages[0]!.detail).toContain("DB 강제 예외");
   expect(report.firstBlockingCause?.stage).toBe("db");
+});
+
+test("rerankerFloor — 시작 때 정한 리랭커 하한과 출처를 표시하고, 리랭커가 꺼져 있으면 null(단계 D 설계 6.5)", () => {
+  expect(runDoctor(baseDeps()).rerankerFloor).toBeNull();
+  expect(runDoctor(baseDeps({ rerankerFloor: { value: 0.002, source: "user-setting" } })).rerankerFloor).toEqual({
+    value: 0.002,
+    source: "user-setting",
+    label: "리랭커 하한 0.002 (사용자 지정)",
+  });
+  const fromMap = runDoctor(baseDeps({ rerankerFloor: { value: 0.001, source: "model-map" } })).rerankerFloor!;
+  expect(fromMap.label).toBe("리랭커 하한 0.001 (모델 등록값)");
+  // 단계 수(8)는 그대로 — 하한은 진단 단계가 아니라 표시 칸이다.
+  expect(runDoctor(baseDeps()).stages.length).toBe(8);
+});
+
+test("unreadableProtectUntil — 읽을 수 없는 보호 기한 수를 세고 1 이상이면 경고 한 줄(단계 E 설계 6.2)", async () => {
+  await store.addNode({ content: "보호 기한 없는 지어낸 메모" });
+  await store.addNode({ content: "날짜 보호 기한 메모", metadata: { protectUntil: "2027-01-31" } });
+  const clean = runDoctor(baseDeps());
+  expect(clean.unreadableProtectUntil).toBe(0);
+  expect(clean.warnings).toEqual([]);
+
+  await store.addNode({ content: "깨진 보호 기한 메모", metadata: { protectUntil: "내년쯤" } });
+  const report = runDoctor(baseDeps());
+  expect(report.unreadableProtectUntil).toBe(1);
+  expect(report.warnings).toHaveLength(1);
+  expect(report.warnings[0]).toContain("metadata.protectUntil 1건");
+  // 검색을 막는 문제가 아니라 단계가 아니다 — 단계 수와 첫 원인은 그대로.
+  expect(report.stages.length).toBe(8);
+  expect(report.firstBlockingCause).toBeNull();
+});
+
+test("unreadableProtectUntil — 점검 조회가 실패하면 null 과 원인 경고(0 으로 숨기지 않는다)", () => {
+  const brokenStore = Object.create(store) as SqliteMemoryStore;
+  Object.defineProperty(brokenStore, "getRawDb", {
+    value: () => ({ query: () => { throw new Error("DB 강제 예외(테스트)"); } }),
+  });
+  const report = runDoctor(baseDeps({ store: brokenStore }));
+  expect(report.unreadableProtectUntil).toBeNull();
+  expect(report.warnings.some((w) => w.includes("보호 기한(metadata.protectUntil) 점검 실패"))).toBe(true);
+});
+
+// ── 단계 G(G4) — notices·stateCounts·warnings 가 runDoctor 보고서에 실리는지 ──
+
+test("runDoctor — 일정 꺼짐은 정상 + 알림 CLEANUP_OFF, stateCounts 일곱 칸이 모두 숫자", () => {
+  const report = runDoctor(baseDeps());
+  expect(report.stages.find((s) => s.name === "cleanup")!.healthy).toBe(true);
+  expect(report.notices.map((n) => n.code)).toContain("CLEANUP_OFF");
+  expect(Object.keys(report.stateCounts).sort()).toEqual([
+    "consecutiveFailedCleanupRuns", "derivedProjectMismatch", "hiddenPendingProposals", "openConflicts",
+    "oldRuleDerivatives", "originsWithoutInputKind", "pendingProposals",
+  ].sort());
+  for (const value of Object.values(report.stateCounts)) expect(typeof value).toBe("number");
+});
+
+test("runDoctor — 종류 기록 없는 원본이 있으면 건수 + 알림 REPAIR_NEEDED", async () => {
+  await store.addNode({ content: "G4 가상 원본 하나" });
+  await store.addNode({ content: "G4 가상 원본 둘" });
+  const report = runDoctor(baseDeps());
+  expect(report.stateCounts.originsWithoutInputKind).toBeGreaterThanOrEqual(2);
+  expect(report.notices.map((n) => n.code)).toContain("REPAIR_NEEDED");
+  // 수리 신호는 알림일 뿐이라 단계 판정은 바뀌지 않는다.
+  expect(report.stages.every((s) => s.healthy)).toBe(true);
+});
+
+test("runDoctor — 한 건수 조회가 실패하면 그 칸만 null 이고 warnings 에 원인이 실린다", () => {
+  db.run("DROP TABLE cleanup_proposals");
+  const report = runDoctor(baseDeps());
+  expect(report.stateCounts.pendingProposals).toBeNull();
+  expect(report.stateCounts.openConflicts).not.toBeNull();
+  expect(report.warnings.some((w) => w.includes("상태 건수(pendingProposals) 조회 실패"))).toBe(true);
+});
+
+test("runDoctor — 정리 일정이 켜졌는데 전체 실행 연속 2번 실패면 cleanup 비정상 + firstBlockingCause 에 원인과 조치", () => {
+  for (const [id, hoursAgo] of [["g4-f1", 3], ["g4-f2", 1]] as const) {
+    const at = pastZoneString(hoursAgo * 3_600_000);
+    db.run(
+      `INSERT INTO cleanup_runs (run_id, trigger, status, started_at, finished_at, options_json, aggregates_json)
+       VALUES (?, 'scheduled', 'failed', ?, ?, '{}', '{"stopReason":"G4 시험 실패 원인"}')`,
+      [id, at, at],
+    );
+  }
+  const report = runDoctor(baseDeps({ cleanupSchedule: () => ({ state: "on", reason: null, intervalDays: 1 }) }));
+  const cleanup = report.stages.find((s) => s.name === "cleanup")!;
+  expect(cleanup.healthy).toBe(false);
+  expect(cleanup.detail).toContain("G4 시험 실패 원인");
+  expect(report.firstBlockingCause?.stage).toBe("cleanup");
+  expect(report.firstBlockingCause?.fix).toContain("stopReason");
+  expect(report.stateCounts.consecutiveFailedCleanupRuns).toBe(2);
 });

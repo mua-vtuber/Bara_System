@@ -8,7 +8,7 @@
  * runEnrichedRerankerVariant)으로 둔다. metrics.ts·answer-map.ts·기존 채널 sweep
  * variant 는 *불변* — 이건 한 갈래의 추가 측정 경로다(공통 인프라 1.1 권위 보존).
  *
- * 측정 창 주의: Reranker.rerank 는 topKInput 만 채점하고 topKOutput 만 회신한다.
+ * 측정 창 주의: Reranker.rerank 는 (질의, 창) 쌍을 topKInput 개까지만 채점하고 topKOutput 만 회신한다.
  * 운영 default(topK_output 5)는 nDCG 창(20)을 못 채우므로 측정에서는 호출부가
  * topKInput·topKOutput 을 eval 창 크기 이상으로 키운 Reranker 를 주입한다(spec
  * 11.1 "상위 채점" 정신 보존, 측정 창만 확대). 운영 default 값은 spec 11.3.1 유지.
@@ -20,7 +20,7 @@ import { SqliteMemoryStore } from "../../db/store.ts";
 import { HybridRetriever } from "../retriever.ts";
 import type { Embedder } from "../../embedding/types.ts";
 import type { RetrieveTuning } from "../retriever.ts";
-import type { Reranker } from "../reranker.ts";
+import type { RerankLimits, Reranker } from "../reranker.ts";
 import { computeNdcg, computeRecallByGroup, computeMrr } from "./metrics.ts";
 import { EVAL_QUERIES, toAnswerGroups, mapGroupsToNodeIds } from "./answer-map.ts";
 import {
@@ -34,6 +34,11 @@ import {
   loadEnrichedCorpus,
   DEFAULT_ENRICHED_RETRIEVAL_LIMIT,
 } from "./harness-enriched.ts";
+
+/** 주입된 Reranker 의 한도(측정 창 크기로 키운 topKInput·topKOutput)를 채점 한도로 쓴다. */
+function rerankLimitsOf(reranker: Reranker): RerankLimits {
+  return { maxPairs: reranker.topKInput, outputLimit: reranker.topKOutput };
+}
 
 /** +reranker variant 측정 옵션(flat·enriched 공통 모양). */
 export interface RerankerVariantOptions {
@@ -89,7 +94,12 @@ export async function runRerankerVariant(
       tuning: options.tuning,
     });
     // 2단계: POST-RRF 재정렬(cross-encoder). 모델 부재면 RRF 순서 그대로(degrade).
-    const reranked = await reranker.rerank(q.query, rrfResults);
+    const reranked = await reranker.rerank(
+      q.query,
+      rrfResults,
+      rerankLimitsOf(reranker),
+      store.nodeRepo.listOriginsWithActiveChunks(rrfResults.map((r) => r.node.id)),
+    );
     const ranked = reranked.map((r) => r.node.id);
     perQuery.push({
       id: q.id,
@@ -135,7 +145,12 @@ export async function runEnrichedRerankerVariant(
       channelMask: options.mask,
       tuning: options.tuning,
     });
-    const reranked = await reranker.rerank(q.query, rrfResults);
+    const reranked = await reranker.rerank(
+      q.query,
+      rrfResults,
+      rerankLimitsOf(reranker),
+      store.nodeRepo.listOriginsWithActiveChunks(rrfResults.map((r) => r.node.id)),
+    );
     const ranked = reranked.map((r) => r.node.id);
     perQuery.push({
       id: q.id,

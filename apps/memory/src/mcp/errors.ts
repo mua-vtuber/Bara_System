@@ -13,20 +13,26 @@
  * cleanup 비활성 갈래(tools-cleanup) — T13 시점의 "예약" 상태는 P3 에서 해소됐다.
  * UNKNOWN_PROJECT·AMBIGUOUS_PROJECT 는 읽기 범위 해석기(memory/project-scope-resolver.ts)의
  * 오류 — 범위를 받는 읽기 도구 4종(recall_context·search_memory·list_recent·get_profile)이 낸다.
+ * CONFLICT_NOT_FOUND 는 dismiss_conflict 가 낸다 — 두 기억 사이에 충돌 표시도 "충돌 아님" 기록도 없다(2026-12-08 단계 C 6.3).
  */
 
-export type BaraToolErrorCode =
-  | "INVALID_INPUT"
-  | "NOT_FOUND"
-  | "DUPLICATE"
-  | "SECRET_DETECTED"
-  | "DISABLED"
-  | "STALE_CANDIDATE"
-  | "CONFLICT"
-  | "FORBIDDEN"
-  | "UNKNOWN_PROJECT"
-  | "AMBIGUOUS_PROJECT"
-  | "INTERNAL";
+/** 오류 코드 목록의 단일 출처 — 형(BaraToolErrorCode)과 사용 기록의 코드 검사가 이 배열에서 나온다. */
+export const BARA_TOOL_ERROR_CODES = [
+  "INVALID_INPUT",
+  "NOT_FOUND",
+  "DUPLICATE",
+  "SECRET_DETECTED",
+  "DISABLED",
+  "STALE_CANDIDATE",
+  "CONFLICT",
+  "FORBIDDEN",
+  "UNKNOWN_PROJECT",
+  "AMBIGUOUS_PROJECT",
+  "CONFLICT_NOT_FOUND",
+  "INTERNAL",
+] as const;
+
+export type BaraToolErrorCode = (typeof BARA_TOOL_ERROR_CODES)[number];
 
 export interface BaraToolErrorPayload {
   code: BaraToolErrorCode;

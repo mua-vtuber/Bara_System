@@ -24,8 +24,10 @@
  * 비용은 임베딩 재사용 + sqlite-vec top-1 조회 한 번뿐이다. LLM 은 어디에도
  * 쓰지 않는다(D-D 승인 비용).
  *
- * ── 프로젝트 경계(T16 수정 1회차) ────────────────────────────────────────────
- * 비교는 **같은 project_id 안에서만** 한다. 전역으로 견주면 두 가지가 깨진다:
+ * ── 프로젝트 경계(T16 수정 1회차 → 2026-12-08 단계 B 설계 3.2) ────────────────
+ * 비교는 **같은 프로젝트를 가리키는 값 묶음 안의 원본끼리만** 한다(호출자가
+ * resolveWriteProject 로 정한 comparisonProjectIds). 파생물(청크·조각·LLM 문장)은
+ * 원본 본문의 일부라 섞으면 원본이 자기 조각에 걸려 거절된다. 전역으로 견주면 두 가지가 깨진다:
  * (1) 같은 글을 두 번째 프로젝트에 남기는 것이 불가능해진다 — 정확-중복 흡수는
  * (content_hash, project_id) 스코프라 해시 프리체크를 정상 통과하는데, 그 뒤
  * 전역 KNN 이 다른 프로젝트의 같은 글을 유사도 1.0 으로 잡아 거부해 버린다.
@@ -36,6 +38,7 @@
 
 import type { SqliteMemoryStore } from "../../db/store.ts";
 import { toNfc } from "../../memory/nfc.ts";
+import { nodeEmbeddingText } from "../../memory/node-embedding-text.ts";
 
 /** 회신 excerpt 로 실을 기존 기억 본문의 최대 글자 수. */
 const EXCERPT_MAX_CHARS = 120;
@@ -140,7 +143,8 @@ export async function checkDuplicateBeforeStore(
   store: SqliteMemoryStore,
   content: string,
   threshold: number,
-  projectId: string | null,
+  /** 같은 프로젝트로 보는 저장 값 묶음. null = 무소속(project_id IS NULL) 범위. */
+  projectIds: readonly string[] | null,
   options?: DuplicateCheckOptions,
   /**
    * 같은 본문으로 이 함수가 이미 계산한 임베딩(WP-B1-08 — 잠금 밖 준비에서 한 번 검사하고 잠금
@@ -160,18 +164,21 @@ export async function checkDuplicateBeforeStore(
   // 여기서 원문 그대로 임베딩해 그 벡터를 저장에 재사용시키면, NFD 로 들어온
   // 입력에서 저장된 content(NFC)와 저장된 벡터(NFD)가 서로 다른 정규화 상태로
   // 갈린다. 눈에 안 보이게 어긋나므로 같은 문자열에서 나오도록 여기서 맞춘다.
-  const embedding = precomputedEmbedding ?? await store.embedder.embed(toNfc(content));
+  //
+  // 저장 벡터와 같은 글(태그·분류 사슬을 뗀 본문, 단계 H3 node-embedding-text.ts)로 만든다 — 이 벡터가 저장에 그대로
+  // 쓰이고, 비교 상대인 저장 벡터도 같은 규칙으로 만들어졌다.
+  const embedding = precomputedEmbedding ?? await store.embedder.embed(nodeEmbeddingText(toNfc(content)));
 
-  // **같은 프로젝트 안에서만** 견준다(T16 수정 1회차). 전역 KNN 이면 다른
+  // **같은 프로젝트 묶음의 원본끼리만** 견준다(T16 수정 1회차, 2026-12-08 단계 B 설계 3.2). 전역 KNN 이면 다른
   // 프로젝트의 기억이 후보로 잡혀, 같은 글을 두 번째 프로젝트에 남기는 것이
   // 막히고(정확-중복 흡수는 project 스코프라 해시 프리체크를 통과해 여기 온다)
   // 남의 프로젝트 노드 id·발췌가 회신에 실려 나간다(기억 경계 유출). 흡수 키가
   // (content_hash, project_id) 인 것과 같은 정신 — project 는 노드 정체성의
   // 1급 스코프다(D8).
-  const hits = await store.searchByVectorInProject(
+  const hits = await store.searchOriginsByVectorInProjects(
     embedding,
     DUPLICATE_KNN_K,
-    projectId,
+    projectIds,
   );
   const top = hits[0];
   if (top === undefined) return { embedding };

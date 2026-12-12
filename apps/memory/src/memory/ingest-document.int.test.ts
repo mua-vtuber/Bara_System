@@ -5,6 +5,7 @@ import { openMemoryDatabase } from "../db/migrations.ts";
 import { SqliteMemoryStore } from "../db/store.ts";
 import { ingestDocument } from "./ingest-document.ts";
 import { describeInputSource } from "./node-sources/source-ref.ts";
+import { derivedKindOf } from "./derived-node.ts";
 
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
@@ -307,5 +308,42 @@ describe("addDocumentGraphAtomic — 문서 단위 원자성", () => {
 
     // 롤백된 삽입에는 변동 신호가 안 나간다.
     expect(store.getDbRevision()).toBe(revBefore);
+  });
+
+  // 판정 R75 — 원본 입력(문서 노드)은 원본에만 흡수한다. 같은 본문의 파생물(LLM 문장)에 붙지 않는다.
+  test("문서 노드는 같은 글의 파생물에 흡수되지 않는다", async () => {
+    const shared = "착륙 지점은 북쪽 분화구로 정했다";
+    const originId = await store.addNode({
+      content: "탐사 회의 메모 원문",
+      sourceType: "auto_capture",
+      provenance: { kind: "source", source: describeInputSource({ source: "test", author: "사용자" }) },
+    });
+    const derivedId = await store.addNode({
+      content: shared,
+      sourceType: "llm_extract",
+      provenance: { kind: "derived", parentId: originId, relation: "merged_into", edgeProvenance: "llm_extract", extractionOriginId: originId },
+    });
+    const derivedBefore = db.prepare("SELECT mention_count FROM knowledge_nodes WHERE id = ?").get(derivedId) as { mention_count: number };
+
+    const documentId = store.createDocument({ assetSha256: "docsha", title: "착륙 문서", documentType: "free" });
+    const { document } = await store.addDocumentGraphAtomic({
+      documentId,
+      document: {
+        content: shared,
+        sourceType: "document",
+        author: "사용자",
+        platform: "test",
+        provenance: { kind: "source", source: describeInputSource({ source: "test", author: "사용자" }) },
+      },
+      chunks: [],
+      chunkLineage: { relation: "parent_of", provenance: "system" },
+    });
+
+    expect(document.reused).toBe(false);
+    expect(document.id).not.toBe(derivedId);
+    const documentNode = (await store.getNode(document.id))!;
+    expect(derivedKindOf(documentNode)).toBeNull();
+    const derivedAfter = db.prepare("SELECT mention_count FROM knowledge_nodes WHERE id = ?").get(derivedId) as { mention_count: number };
+    expect(derivedAfter.mention_count).toBe(derivedBefore.mention_count);
   });
 });

@@ -12,6 +12,13 @@ import type {
   DocumentOcrSettings,
 } from "./memory-settings-slots";
 
+/**
+ * 충돌 후보를 찾았을 때의 처리 방식(search.conflictMode). flag = 표시만(두 기억 모두 검색에 나옴),
+ * hide = 옛 동작(새로 들어온 쪽을 disputed 로 바꿔 기본 검색에서 숨김). 첫 값이 기본값이다.
+ */
+export const CONFLICT_MODES = ["flag", "hide"] as const;
+export type ConflictMode = (typeof CONFLICT_MODES)[number];
+
 export interface MemorySettings {
   db: {
     path: string;
@@ -54,6 +61,13 @@ export interface MemorySettings {
       userPatternsEnabled: boolean;
       /** 대시보드 사용자 추가 booster 합류 여부. default true. */
       userBoostersEnabled: boolean;
+    };
+    /**
+     * AI 가 쓴 기록(MCP 저장 또는 #AI기록 태그)의 분해 여부(2026-12-08 단계 B 설계 2.4, 계획서 P1).
+     * decompose false(default) = 정규식 조각·즉시 추출·백필 추출을 하지 않는다. true = 예전처럼 쪼갠다.
+     */
+    aiRecords: {
+      decompose: boolean;
     };
   };
   /**
@@ -181,6 +195,26 @@ export interface MemorySettings {
       batchSize: number;
     };
     /**
+     * 충돌 정리(2026-12-08 단계 F 설계 5.2) — 열린 충돌 쌍을 정리 AI 가 판정해 정리 제안(conflict_resolve)으로 넣는다.
+     * 켜짐은 후보 조회와 제안 넣기만 뜻한다. 적용은 대시보드 승인뿐.
+     */
+    conflictResolve: {
+      /** 단계 가동. default true(판정 R61). 꺼지면 후보 조회가 DISABLED. */
+      enabled: boolean;
+      /** 한 번에 보내는 쌍 수. default 10. */
+      batchSize: number;
+    };
+    /**
+     * 중복 합치기(2026-12-08 단계 F 설계 5.2) — 거의 같은 원본 쌍을 정리 AI 가 판정해 정리 제안(memory_merge)으로 넣는다.
+     * 켜짐은 후보 조회와 제안 넣기만 뜻한다. 적용은 대시보드 승인뿐.
+     */
+    duplicateMerge: {
+      /** 단계 가동. default true(판정 R61). 꺼지면 후보 조회가 DISABLED. */
+      enabled: boolean;
+      /** 한 번에 보내는 쌍 수. default 10. */
+      batchSize: number;
+    };
+    /**
      * 데이터 정리 AI 효율 가동 spec 5.B-2 — 관계 발굴 자동 반영 게이트. 요약 단계가
      * 발굴한 관계를 llm_relation 개념 엣지로 자동 반영할지. relation_summaries 행은
      * 이 값과 무관하게 항상 저장(정리 자산). autoApply=false 면 엣지 자동 생성만 보류.
@@ -236,6 +270,8 @@ export interface MemorySettings {
         personLink: number;
         lensDraft: number;
         entityRegister: number;
+        conflictResolve: number;
+        duplicateMerge: number;
       };
     };
   };
@@ -265,6 +301,8 @@ export interface MemorySettings {
     enabled: boolean;
     cronTime: string;
     retentionDays: number;
+    /** 검증된 회차를 새것부터 이 개수만큼은 나이와 상관없이 남긴다(단계 G 설계 3.2·Q1). 정수 1~30. */
+    minKeepCount: number;
     dir: string;
   };
   /**
@@ -284,6 +322,8 @@ export interface MemorySettings {
     mergeSimThreshold: number;
     conflictCheckMin: number;
     conflictSameMax: number;
+    /** 충돌 후보 처리 방식. 서버를 다시 시작해야 적용된다. */
+    conflictMode: ConflictMode;
     mentionBoost: number;
     /**
      * 강도-반영 정밀 재채점 가중치 λ(강도-반영 융합 설계 §4.2 / T4). 유사도 채널
@@ -332,6 +372,11 @@ export interface MemorySettings {
       mode: "off" | "absolute" | "baselineMargin";
       absolute: number;
       margin: number;
+      /**
+       * 단계 D 설계 6.5 — AI 경로 리랭커 점수 하한. -1 = 리랭커 모델 연동 factory 값
+       * (RERANKER_RESULT_FLOORS), 0~1 = 사용자 지정(맵보다 앞섬). 그 밖의 값은 검증이 거부한다.
+       */
+      rerankerAbsolute: number;
     };
     /**
      * T21(spec C) — `responseMode:"index"` 색인 회신의 건수 상한. full 모드
@@ -361,7 +406,10 @@ export interface MemorySettings {
     topK_input: number;
     /** 재정렬 후 회신할 상위 N 결과 수. */
     topK_output: number;
-    /** (질의, 글) 한 쌍을 리랭커에 넣을 최대 토큰 수. 넘으면 글 뒷부분을 자른다. */
+    /**
+     * (질의, 글 조각) 한 쌍을 리랭커에 넣을 최대 토큰 수. 글을 자르지 않고 이 한도에 맞는 조각 여러 개로
+     * 나눠 채점한다(후보당 조각 수 상한 RERANKER_MAX_WINDOWS_PER_CANDIDATE, 넘는 글은 부분 채점).
+     */
     maxPairTokens: number;
     /** 리랭커 가동 위치 — 현 단계 'local' 한 갈래. */
     host: "local";
@@ -371,7 +419,6 @@ export interface MemorySettings {
    * 가닥 분리.
    */
   valueDecay: {
-    importanceDecay: number;
     recencyHalfLifeDays: number;
     importanceHalfLifeDays: number;
   };
@@ -534,6 +581,7 @@ export type MemorySettingsPartial = {
       ? {
           // Phase 6a T10 — regex sub-object 안 칸 단위 부분 갱신 정합.
           regex?: Partial<MemorySettings["extractor"]["regex"]>;
+          aiRecords?: Partial<MemorySettings["extractor"]["aiRecords"]>;
         }
       : K extends "images"
         ? Partial<Omit<MemorySettings["images"], "autoConceptLink">> & {
@@ -567,6 +615,12 @@ export type MemorySettingsPartial = {
               >;
               entityRegister?: Partial<
                 MemorySettings["cleanupDeepPass"]["entityRegister"]
+              >;
+              conflictResolve?: Partial<
+                MemorySettings["cleanupDeepPass"]["conflictResolve"]
+              >;
+              duplicateMerge?: Partial<
+                MemorySettings["cleanupDeepPass"]["duplicateMerge"]
               >;
               relationDiscovery?: Partial<
                 MemorySettings["cleanupDeepPass"]["relationDiscovery"]

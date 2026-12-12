@@ -118,6 +118,10 @@ export const serviceCoreMessages = {
     captureUnreadable: "서버의 기억 분류 응답을 읽을 수 없습니다.",
     searchUnreadable: "검색 응답을 읽을 수 없습니다.",
     saveResultUnconfirmed: "저장 결과를 확인하지 못했습니다.",
+    /** `/ingest` refused the memo because a very similar memory already exists (409 `DUPLICATE`). Nothing was saved. */
+    duplicateRefused: "비슷한 메모가 이미 있어 저장하지 않았습니다.",
+    /** The same refusal, but its `details` (the similar memory's number, similarity and excerpt) could not be read. */
+    duplicateUnreadable: "비슷한 메모가 이미 있다며 서버가 저장하지 않았지만, 기존 메모 정보를 읽을 수 없습니다. 쓰던 글은 그대로 남아 있어요.",
     /** The HTTP status of a refused request, as the text for its code (`requestJson`). */
     http: {
       rejectedInput: "서버가 입력을 거부했습니다. 내용과 크기를 확인해 주세요.",

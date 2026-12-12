@@ -50,6 +50,10 @@ export interface CleanupDeepPassGateInput {
   lensDraftStageOn: boolean;
   /** 항목·일정 자동 등록 단계 자기 게이트 결과(entityRegister.enabled). */
   entityRegisterStageOn: boolean;
+  /** 충돌 정리 단계 자기 게이트 결과(conflictResolve.enabled, 2026-12-08 단계 F 설계 6.2). */
+  conflictResolveStageOn: boolean;
+  /** 중복 합치기 단계 자기 게이트 결과(duplicateMerge.enabled). */
+  duplicateMergeStageOn: boolean;
   /** 비어 있는 모델 설정 키(없으면 null). 비어 있으면 다른 모델로 바꾸지 않고 기동하지 않는다. */
   cleanupModelKeyMissing: string | null;
 }
@@ -72,7 +76,9 @@ export function shouldRunCleanupDeepPass(input: CleanupDeepPassGateInput): boole
     input.summaryStageOn ||
     input.personLinkStageOn ||
     input.lensDraftStageOn ||
-    input.entityRegisterStageOn;
+    input.entityRegisterStageOn ||
+    input.conflictResolveStageOn ||
+    input.duplicateMergeStageOn;
   return slotReady && anyStageOn;
 }
 
@@ -110,10 +116,12 @@ export function cleanupDeepPassGateReasons(
     !input.summaryStageOn &&
     !input.personLinkStageOn &&
     !input.lensDraftStageOn &&
-    !input.entityRegisterStageOn
+    !input.entityRegisterStageOn &&
+    !input.conflictResolveStageOn &&
+    !input.duplicateMergeStageOn
   ) {
     reasons.push(
-      "켜진 단계 0 (regexStrengthen·summary·personLink·lensDraft·entityRegister 전부 OFF 또는 regexL0 미가용)",
+      "켜진 단계 0 (regexStrengthen·summary·personLink·lensDraft·entityRegister·conflictResolve·duplicateMerge 전부 OFF 또는 regexL0 미가용)",
     );
   }
   return reasons;

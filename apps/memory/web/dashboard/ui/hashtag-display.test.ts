@@ -79,6 +79,26 @@ describe("hashtag-display — 제목·본문 표시 정리", () => {
     expect(displaySnippetWithoutHashtags("#태그\n첫 줄\n둘째 줄")).toBe("첫 줄\n둘째 줄");
   });
 
+  // 단계 B 설계 1.3 — 기억 번호 인용(#82, [#482], (#3))은 태그가 아니라 본문이다(B1 isConceptTagKey 를 화면도 쓴다).
+  test("번호 인용 #82 는 본문에 남고 태그 칸에는 뜨지 않는다", () => {
+    expect(keywordTagLabelsFromText("바라 #82 참고 #회의")).toEqual(["#회의"]);
+    expect(displayTextWithoutHashtags("바라 #82 참고 #회의")).toBe("바라 #82 참고");
+  });
+
+  test("괄호 번호 인용 [#482]·(#3) 도 본문에 남는다", () => {
+    expect(keywordTagLabelsFromText("[#482] 근거로 정했다 #결정")).toEqual(["#결정"]);
+    expect(displayTextWithoutHashtags("[#482] 근거로 정했다 #결정")).toBe("[#482] 근거로 정했다");
+    expect(keywordTagLabelsFromText("(#3) 항목을 다시 봤다 #회의")).toEqual(["#회의"]);
+    expect(displayTextWithoutHashtags("(#3) 항목을 다시 봤다 #회의")).toBe("(#3) 항목을 다시 봤다");
+    expect(keywordTagLabelsFromText("근거 [#482] 와 (#3)")).toEqual([]);
+    expect(displayTextWithoutHashtags("근거 [#482] 와 (#3)")).toBe("근거 [#482] 와 (#3)");
+  });
+
+  test("표시용 snippet 도 번호 인용을 본문에 남긴다", () => {
+    expect(displaySnippetWithoutHashtags("바라 #82·#84 참고 #회의")).toBe("바라 #82·#84 참고");
+    expect(displaySnippetWithoutHashtags("근거 [#482] 와 (#3)")).toBe("근거 [#482] 와 (#3)");
+  });
+
   test("tag label 병합은 순서 보존 + 중복 제거", () => {
     expect(mergeTagLabels(["#a", "#b"], ["#b", "#c"])).toEqual(["#a", "#b", "#c"]);
     expect(mergeTagLabels([], undefined)).toBeUndefined();

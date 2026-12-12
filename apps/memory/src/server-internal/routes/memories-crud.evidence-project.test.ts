@@ -3,6 +3,7 @@
  * (2026-10-21 spec 20, E-T7). MCP 와 같은 검사(checkSharedMemoryInput)를 지나는지 실제 HTTP 로 확인한다.
  * 구성: Bun.serve + createAuthGate + buildMemoryApi + 실제 SQLite + 실제 bge-m3(mock 없음).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -19,6 +20,10 @@ import { SseTokenStore } from "../../federation/sse-tokens.ts";
 import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
 import { buildMemoryApi } from "../../server.ts";
 import { createAuthGate } from "../auth-gate.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+
+/** 저장 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 let embedder: Bgem3Embedder;
 let dir: string;
@@ -35,7 +40,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "bara-rest-evidence-project-"));
   db = openMemoryDatabase(":memory:", { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
   store = new SqliteMemoryStore(db, embedder);
-  const inner = buildMemoryApi({ store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  const inner = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings });
   const sseTokens = new SseTokenStore(join(dir, "tokens.json"));
   token = sseTokens.issueToken("rest-writer", undefined, undefined, "full");
   const outer = new Hono({ strict: false });

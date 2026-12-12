@@ -80,6 +80,7 @@ describe("GET /graph/overview — Phase 8 T3", () => {
 
   test("entity_patch 로 생긴 작품 엔티티는 글 노드 없이 overview 에 보인다", async () => {
     const saved = await saveTextInput(ctx.store, {
+      aiRecordsDecompose: false,
       content: "#작품:데못죽 #장르:판타지",
       source: "dashboard:manual",
     });
@@ -98,10 +99,12 @@ describe("GET /graph/overview — Phase 8 T3", () => {
 
   test("entity_patch 로 생긴 사람·프로젝트도 overview 에 보인다", async () => {
     const personSaved = await saveTextInput(ctx.store, {
+      aiRecordsDecompose: false,
       content: "#사람:홍길동 #직업:2D산골나무꾼",
       source: "dashboard:manual",
     });
     const projectSaved = await saveTextInput(ctx.store, {
+      aiRecordsDecompose: false,
       content: "#프로젝트:바라시스템 #언어:TypeScript",
       source: "dashboard:manual",
     });
@@ -142,6 +145,7 @@ describe("GET /graph/overview — Phase 8 T3", () => {
     ].join("\n");
 
     const saved = await saveTextInput(ctx.store, {
+      aiRecordsDecompose: false,
       content,
       source: "dashboard:manual",
     });
@@ -165,6 +169,7 @@ describe("GET /graph/overview — Phase 8 T3", () => {
     ].join("\n");
 
     const saved = await saveTextInput(ctx.store, {
+      aiRecordsDecompose: false,
       content,
       source: "dashboard:manual",
     });
@@ -445,6 +450,7 @@ describe("POST /graph/search — Phase 8 T4", () => {
 
   test("entity_patch 사람은 글 노드가 없어도 이름 검색으로 subgraph 에 들어온다", async () => {
     const saved = await saveTextInput(ctx.store, {
+      aiRecordsDecompose: false,
       content: "#사람:홍길동 #직업:2D산골나무꾼",
       source: "dashboard:manual",
     });
@@ -476,6 +482,7 @@ describe("POST /graph/search — Phase 8 T4", () => {
   test("entity_patch 이름 완전 일치는 글 히트보다 높은 점수로 정렬된다", async () => {
     await ctx.store.addNode({ content: "홍길동 관련 일반 메모" });
     const saved = await saveTextInput(ctx.store, {
+      aiRecordsDecompose: false,
       content: "#사람:홍길동 #직업:2D산골나무꾼",
       source: "dashboard:manual",
     });
@@ -501,6 +508,7 @@ describe("POST /graph/search — Phase 8 T4", () => {
 
   test("entity_patch 범용 엔티티도 이름 검색으로 subgraph 에 들어온다", async () => {
     const saved = await saveTextInput(ctx.store, {
+      aiRecordsDecompose: false,
       content: "#작품:데못죽 #장르:판타지",
       source: "dashboard:manual",
     });

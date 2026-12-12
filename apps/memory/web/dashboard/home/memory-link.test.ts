@@ -12,5 +12,7 @@ test("review view query wins over an authentication fragment; legacy hashes stil
   expect(pageFromLocation("?view=proposals", "#bara-token=secret")).toBe("proposals");
   expect(pageFromLocation("?view=archive", "#bara-token=secret")).toBe("archive");
   expect(pageFromLocation("", "#proposals")).toBe("proposals");
+  expect(pageFromLocation("", "#conflicts")).toBe("conflicts");
+  expect(pageFromLocation("?view=conflicts", "#bara-token=secret")).toBe("conflicts");
   expect(pageFromLocation("?view=other", "#bara-token=secret")).toBe("main");
 });

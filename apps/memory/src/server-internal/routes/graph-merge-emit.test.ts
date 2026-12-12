@@ -24,6 +24,7 @@
  * 이후로는 같은 kind 게이트에서 400 을 받는다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -59,6 +60,7 @@ beforeEach(() => {
   eventBus = new EventBus(eventRepository);
 
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],

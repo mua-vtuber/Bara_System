@@ -17,10 +17,11 @@
  *        server 가 모델 연동 default(bge-m3 0.85)로 주입한다 —
  *        factory.conflictThresholdsOf().dedupSim 가 단일 출처다. 미주입 시
  *        constants.EXTRACTOR_DUPLICATE_SIM(0.85).
- *      - 그 외 → addNode + 옵션의 conflictChecker 호출.
+ *      - 그 외 → addNode. 새로 만든 노드는 저장 뒤 충돌 검사 대기열(conflictScan)에 넣는다 — 추출 길은 충돌 엣지를
+ *        쓰지 않는다(단계 C 16.10.3, 작업 C-3c). 판정은 대기열·주기 검사 한 길에서만 돈다.
  *   저장은 자식이 붙는 곳(계보 또는 직접 출처, WP-B1-20T 설계 6.2)을 받아야 한다. 계보가 있으면 항목의
- *   본문이 추출 원문과 같거나 유사 흡수 대상이 원문 자신일 때 자식을 만들지 않고 원문으로 충돌 검사만
- *   한다(자기 주장 규칙, 설계 3.6.1).
+ *   본문이 추출 원문과 같거나 유사 흡수 대상이 원문 자신일 때 자식을 만들지 않는다(자기 주장 규칙, 설계
+ *   3.6.1). 원문의 충돌 검사는 저장 때 원본 자기 종류로 한다(단계 C 3.3).
  *
  * G5-a 분해(2026-07-03): 옛 단일 파일이 1213줄로 800줄 하드 상한을 넘겨, 책임
  * 경계로 extractor-internal/ 하위 모듈에 코드를 옮겼다(선례 store.ts →
@@ -34,7 +35,6 @@
  */
 
 import type { Embedder } from "../embedding/types.ts";
-import { distanceToSimilarity } from "../embedding/vector-utils.ts";
 import type { ObservableLlmClient } from "../llm/types.ts";
 import { LLM_CALL_LABELS } from "../llm/call-labels.ts";
 import type { SqliteMemoryStore } from "../db/store.ts";
@@ -42,26 +42,18 @@ import {
   EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT,
   extractorMaxOutputTokensError,
 } from "./extractor-output-limit.ts";
-import { autoLinkMentions } from "./auto-mention.ts";
 import type { AutoCleanupTriggerHandle } from "./auto-cleanup-trigger.ts";
-import { ConflictChecker, highSimilarityRoute } from "./conflict-checker.ts";
-import { linkAuthorPerson } from "./person-link.ts";
-import { applyExtractedMetadata } from "./metadata-apply.ts";
+import type { ConflictScanEnqueuer } from "./conflict-checker.ts";
 import {
   EXTRACTOR_DUPLICATE_SIM,
-  EXTRACTOR_DEDUP_CANDIDATES,
   EXTRACTOR_MIN_IMPORTANCE,
-  MEMORY_LLM_CONFIDENCE,
 } from "./constants.ts";
 import { shouldSkipExtraction } from "./short-text-gate.ts";
 import { normalizeProjectId } from "./project-scope.ts";
-import { isLineageInvalidated, readSharedMemory } from "./shared-memory-contract.ts";
 import { contentHash } from "./content-hash.ts";
 import type { NodeProvenance } from "./node-sources/source-ref.ts";
 import {
-  buildChildMetadata,
   extractedChildProvenance,
-  normalizeExtractedPersonCandidates,
   type ExtractInput,
   type ExtractionAttemptIdentity,
   type ExtractedItem,
@@ -71,10 +63,6 @@ import {
   type ExtractorOptions,
 } from "./extractor-internal/contract.ts";
 import {
-  originAndAncestorsSync,
-  originWholeLineageSync,
-} from "./extractor-internal/origin-lineage.ts";
-import {
   EXTRACTION_RESPONSE_SCHEMA,
   EXTRACTION_RETRY_TEMPERATURE,
   buildExtractionMessages,
@@ -82,7 +70,6 @@ import {
 } from "./extractor-internal/prompt.ts";
 import {
   classifyEmptyResponse,
-  countFilteredOut,
   dedupeWithinResponse,
   filterByImportance,
   filterTrivialSingleExtraction,
@@ -97,9 +84,15 @@ import {
   throwIfTruncated,
   type ExtractionAttempt,
 } from "./extractor-internal/response-errors.ts";
-import { ExtractionVisibility } from "./extraction-visibility.ts";
 import { withMemoryMutationLock } from "./shared-memory-mutation-lock.ts";
-import type { MemoryVisibilitySnapshot } from "./shared-memory-read.ts";
+import {
+  finishExtractionPlan,
+  insertExtractionPlanSync,
+  planExtractionStore,
+  type ExtractionStoreContext,
+  type ExtractionStorePlan,
+  type PlanExtractionStoreOptions,
+} from "./extractor-internal/store-steps.ts";
 
 // ── Public re-exports (호출자가 from "./extractor.ts" 로 가져올 수 있도록) ──
 
@@ -137,6 +130,18 @@ export {
 export type { ParsedExtraction } from "./extractor-internal/parse.ts";
 export type { HashtagWiringResult } from "./extractor-internal/hashtag-wiring.ts";
 export {
+  finishExtractionPlan,
+  insertExtractionPlanSync,
+} from "./extractor-internal/store-steps.ts";
+export type {
+  ExtractionInsertOutcome,
+  ExtractionOriginRef,
+  ExtractionStoreContext,
+  ExtractionStorePlan,
+  PlanExtractionStoreOptions,
+  PlannedNodeSlot,
+} from "./extractor-internal/store-steps.ts";
+export {
   applyHashtagWiring,
   hashtagLlmInputText,
 } from "./extractor-internal/hashtag-wiring.ts";
@@ -146,14 +151,42 @@ interface ExtractionOrigin {
   readonly id: number;
   /** 원문 본문의 정확-중복 키(content-hash.ts, NFC + trim). */
   readonly contentHash: string;
-  /** 원문과 그 계보 조상 — 원문에서 뽑은 자식의 충돌 후보에서 뺀다(origin-lineage.ts). */
-  readonly selfAndAncestors: ReadonlySet<number>;
 }
 
 // ── 클래스 ───────────────────────────────────────────────────────────────
 
+/** MemoryExtractor 생성 인자. conflictScan 은 필수다 — 새로 만든 추출 문장을 저장 뒤 충돌 검사 대기열에 넣는다. */
+export interface MemoryExtractorOptions {
+  /**
+   * 저장 뒤 충돌 검사 대기열(운영은 ConflictScanQueue, 작업 C-3c). 추출이 새로 넣은 노드(같은 본문 흡수로 돌려받은 노드
+   * 제외)를 여기에 넣기만 한다 — 추출 길은 충돌 판정도 엣지 쓰기도 하지 않는다(설계 16.10.3). 대기열이 받지 못해도
+   * (판정기 없음·멈추는 중·예산 소진) 표지가 없는 추출 문장은 주기 검사가 집는다.
+   */
+  conflictScan: ConflictScanEnqueuer;
+  systemPrompt?: string;
+  duplicateSim?: number;
+  minImportance?: number;
+  /**
+   * 2026-06-02 T2 — Ollama 형식 강제 (jsonMode / jsonSchema) 토글.
+   * true 면 옛 동작 (구조화 출력 강제 — 큰 모델 7.8b / 32B / instruct-2507
+   * 용 흐름 B). false 면 자유 형식 — exaone3.5:2.4b 가 형식 강제를 켜면
+   * 빈 결과를 내는 측정 정황 차단. parseExtractionResponse 가 코드펜스
+   * 제거 + 관대 파싱으로 받아낸다. 인스턴스 수명 동안 고정 설정값이라
+   * 생성자 옵션 (duplicateSim / minImportance 와 같은 양식). server.ts
+   * 가 settings.llm.extractor.forceJsonFormat 으로 주입. default false
+   * 는 schema default 와 같은 안전망 (server.ts 가 항상 settings 값 전달).
+   */
+  forceJsonFormat?: boolean;
+  /**
+   * LLM 응답 한 번의 최대 출력 토큰 수. 인스턴스 수명 동안 고정 설정값이라 생성자 옵션.
+   * 생략 시 EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT. 범위 밖이면 키 이름이 든 오류로 던진다.
+   * server.ts 가 settings.llm.extractor.maxOutputTokens 로 주입.
+   */
+  maxOutputTokens?: number;
+}
+
 export class MemoryExtractor {
-  private readonly conflictChecker: ConflictChecker | null;
+  private readonly conflictScan: ConflictScanEnqueuer;
   /**
    * Phase 5.7.3 W3 — 데이터 변동 trigger 주입용 멤버. undefined 면 no-op.
    * W6 부트스트랩이 setter 한 줄 호출 — 가동 라인은 W6 commit 에서 추가한다.
@@ -164,32 +197,9 @@ export class MemoryExtractor {
     private readonly llm: ObservableLlmClient,
     private readonly store: SqliteMemoryStore,
     private readonly embedder: Embedder,
-    options: {
-      conflictChecker?: ConflictChecker;
-      systemPrompt?: string;
-      duplicateSim?: number;
-      minImportance?: number;
-      /**
-       * 2026-06-02 T2 — Ollama 형식 강제 (jsonMode / jsonSchema) 토글.
-       * true 면 옛 동작 (구조화 출력 강제 — 큰 모델 7.8b / 32B / instruct-2507
-       * 용 흐름 B). false 면 자유 형식 — exaone3.5:2.4b 가 형식 강제를 켜면
-       * 빈 결과를 내는 측정 정황 차단. parseExtractionResponse 가 코드펜스
-       * 제거 + 관대 파싱으로 받아낸다. 인스턴스 수명 동안 고정 설정값이라
-       * 생성자 옵션 (duplicateSim / minImportance 와 같은 양식). server.ts
-       * 가 settings.llm.extractor.forceJsonFormat 으로 주입. default false
-       * 는 schema default 와 같은 안전망 (server.ts 가 항상 settings 값 전달).
-       */
-      forceJsonFormat?: boolean;
-      /**
-       * LLM 응답 한 번의 최대 출력 토큰 수. 인스턴스 수명 동안 고정 설정값이라 생성자 옵션.
-       * 생략 시 EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT. 범위 밖이면 키 이름이 든 오류로 던진다.
-       * server.ts 가 settings.llm.extractor.maxOutputTokens 로 주입.
-       */
-      maxOutputTokens?: number;
-    } = {},
+    options: MemoryExtractorOptions,
   ) {
-    this.conflictChecker =
-      options.conflictChecker ?? new ConflictChecker(store);
+    this.conflictScan = options.conflictScan;
     this.duplicateSim = options.duplicateSim ?? EXTRACTOR_DUPLICATE_SIM;
     this.minImportance = options.minImportance ?? EXTRACTOR_MIN_IMPORTANCE;
     // 시스템 프롬프트가 말하는 importance 하한 = 이 추출기가 실제로 버리는 하한.
@@ -365,61 +375,6 @@ export class MemoryExtractor {
   }
 
   /**
-   * dedup 대상 노드를 고른다 — author/project 스코프 반영(M6·2026-06-26 D 단계).
-   *
-   * 옛 동작은 전역 top-1 이 임계 이상이면 무조건 그 노드에 mention 을 올렸다.
-   * 멀티 어댑터에서 *다른 author* 의 거의 같은 글이 top-1 이면, 새 author 의 글이
-   * 남의 맥락 노드로 흡수되는 흠이 있었다. 이제 top-K 후보 중 *같은 author·project*
-   * 인 가장 가까운(임계 이상) 후보만 dedup 대상으로 고른다.
-   *
-   *  - newAuthor 가 빈 문자열/undefined: 스코프할 author 가 없으니 옛 전역 top-1 동작을
-   *    그대로 유지한다(회귀 0 — author 없는 단독 사용 흐름).
-   *  - newAuthor 가 있음: 같은 author 후보만 본다. project 도 둘 다 같아야 한다
-   *    (newProjectId === 후보.projectId — extractor insert 는 projectId=null 이라
-   *    null===null 로 같은 무소속끼리만 묶인다). 같은 author 후보가 임계 미만이거나
-   *    없으면 null → 새 노드 삽입(거짓 흡수 0).
-   *
-   * 임계(duplicateSim)는 안 건드린다. K 후보를
-   * 거리 오름차순(가까운 순)으로 받아 첫 동일 author·project 후보를 고른다.
-   *
-   * 같은 author 판정은 conflict-checker 의 highSimilarityRoute 가 단일 출처다 — 여기서 흡수하지
-   * 않은 다른 author 의 고유사도 쌍은 충돌 검사가 충돌 후보로 표시한다(WP-B1-09R). 한 쌍이
-   * 흡수와 충돌 양쪽에서 처리되지 않는다.
-   *
-   * SL-2 — 계보 무효화로 철회된 파생 기억(원문 편집·철회가 거둔 기억, isLineageInvalidated)은
-   * 흡수 대상이 아니다. 편집 뒤 재추출이 같은 사실을 다시 뽑으면 그 기억에 mention 만 올라가
-   * 새 주장이 기본 조회에 나오지 않기 때문이다. 사용자가 직접 철회·대체한 기억은 계속 흡수해
-   * 거둔 주장을 되살리지 않는다.
-   */
-  private async findDedupTarget(
-    vector: Float32Array,
-    newAuthor: string,
-    newProjectId: string | null,
-  ): Promise<number | null> {
-    const candidates = await this.store.searchByVectorRaw(
-      vector,
-      EXTRACTOR_DEDUP_CANDIDATES,
-    );
-
-    // author 가 있으면 같은 author·project 후보 중 임계 이상 가장 가까운 것. author 가
-    // 없으면 스코프 없이 임계 이상 가장 가까운 것(옛 전역 top-1 동작).
-    // candidates 는 거리 오름차순(가까운 순)이라 처음 맞는 후보가 가장 가깝다.
-    for (const cand of candidates) {
-      if (distanceToSimilarity(cand.distance) < this.duplicateSim) {
-        // 거리 오름차순이라 여기부터는 전부 임계 미만 — 더 볼 필요 없다.
-        break;
-      }
-      const node = await this.store.getNode(cand.nodeId);
-      if (!node || isLineageInvalidated(readSharedMemory(node.metadata))) continue;
-      if (highSimilarityRoute(newAuthor, node.author) === "duplicate" &&
-          (!newAuthor || node.projectId === newProjectId)) {
-        return cand.nodeId;
-      }
-    }
-    return null;
-  }
-
-  /**
    * 추출 + 저장 + dedup + conflict 검출까지 한 번에 — prepareExtraction(LLM, DB 쓰기 없음)과
    * storeExtraction(쓰기 잠금 안 저장)의 합성이다. options 는 LLM 호출 옵션과 저장 옵션(자식이 붙는
    * 곳 — 계보 또는 직접 출처, 설계 6.2)을 함께 받는다. 운영 저장 통로는 LLM 을 잠금 밖에서 준비하고
@@ -462,22 +417,22 @@ export class MemoryExtractor {
   }
 
   /**
-   * 준비한 추출 결과 저장 — 임베딩·중복 판정·노드 추가·충돌 검사. 쓰기 잠금 안에서 실행한다
+   * 준비한 추출 결과 저장 — 임베딩·중복 판정·노드 추가·충돌 검사 대기열 넣기. 쓰기 잠금 안에서 실행한다
    * (호출자가 이미 잠금을 쥐고 있으면 그 잠금을 그대로 쓴다).
    *
    * input.text 는 준비 때와 같아야 한다 — 다른 본문의 추출 결과는 저장하지 않고 오류로 멈춘다.
    * author·metadata·projectId 는 이 호출의 input 을 쓴다(잠금 안에서 다시 읽은 원문 metadata).
    *
-   * 충돌 검사 가시성(SL-8): 추출 한 건 동안 스냅샷 하나(options.visibility 또는 첫 검사 때
-   * 잡은 것)에 이번 추출이 만든 노드를 더한 보기를 모든 검사에 넘긴다(ExtractionVisibility).
+   * 충돌 검사(작업 C-3c): 이 단계는 충돌 판정도 엣지 쓰기도 하지 않는다. 새로 만든 노드를 저장 뒤 충돌 검사 대기열에
+   * 넣기만 하고, 판정·가시성 확인·엣지는 대기열 처리(conflict-sentence-scan.ts)가 한다(설계 16.10.3).
    *
    * 자식이 붙는 곳(WP-B1-20T 설계 6.2) — options 에 lineage 와 childSource 중 정확히 하나가 있어야 한다.
    * 없거나 둘 다면 아무것도 쓰지 않고 멈춘다.
    *   - lineage: 새 자식은 parentId 로 가는 계보 엣지를, 유사·같은 본문 흡수는 흡수한 노드 → parentId
    *     엣지를 저장소 규칙(node-absorption.ts)으로 받는다. 추출 원문(extractionOriginId)은 흡수 대상이
    *     아니다. 항목의 본문 해시가 원문과 같거나 유사 흡수 대상이 원문 자신이면 자기 주장이다(설계
-   *     3.6.1): 자식·엣지·언급·출처를 만들지 않고 원문을 새 주장으로 충돌 검사만 한 뒤
-   *     selfClaimNodeIds 에 담는다.
+   *     3.6.1): 자식·엣지·언급·출처를 만들지 않고 충돌 검사도 하지 않으며
+   *     selfClaimNodeIds 에만 담는다(단계 C 3.3).
    *   - childSource: 부모 없는 추출(from-text preserveRaw 없음) — 자식마다 이 입력 출처 행이 남는다.
    */
   async storeExtraction(
@@ -511,7 +466,6 @@ export class MemoryExtractor {
     return {
       id: origin.id,
       contentHash: contentHash(origin.content),
-      selfAndAncestors: originAndAncestorsSync(this.store.db, origin.id),
     };
   }
 
@@ -521,20 +475,18 @@ export class MemoryExtractor {
     options: StoreExtractionOptions,
     childProvenance: NodeProvenance,
   ): Promise<ExtractionStoreResult> {
-    const { now, items: parsedItems, rawResponse } = prepared;
     const origin = await this.extractionOriginOf(options.lineage);
     const normalizedProjectId = normalizeProjectId(input.projectId);
     const scopedInput: ExtractInput = {
       ...input,
       projectId: normalizedProjectId,
     };
-    const visibility = new ExtractionVisibility(this.store, options.visibility ?? null);
     // Phase 5.6 W5 (2026-05-20) — input.skipHashtagWiring=true 갈래는 hashtag
     // 단계 자체를 건너뛴다. 옛 raw 노드는 봇 captureRaw 시점에 이미 wiring
     // 거쳤으니 백필 cron 사이클에서 또 부를 이유 0 — A1 DB 22~24 회 누적 bug
     // 차단. skipHashtagWiring=false (default) = W2 옛 흐름 그대로.
     if (!scopedInput.skipHashtagWiring) {
-      const hashtag = await applyHashtagWiring(this.store, scopedInput.text, {
+      await applyHashtagWiring(this.store, scopedInput.text, {
         author: scopedInput.author,
         platform: scopedInput.platform,
         metadata: scopedInput.metadata,
@@ -543,146 +495,52 @@ export class MemoryExtractor {
         // Phase 5.7.3 W3 — hashtag 본문 노드 신규 작성 신호 통로 전달.
         trigger: this.autoCleanupTrigger,
       });
-      if (hashtag.bodyNodeId !== null) visibility.admit(hashtag.bodyNodeId);
     }
-    // metadata 적용 잠금·차단 이름은 LLM 이 본 입력과 같은 context 에서 읽는다.
-    const llmInput = llmInputOf(scopedInput);
+    // 준비(쓰지 않음) → 넣기(한 트랜잭션) → 뒷일. 세 단계 본체는 store-steps.ts(단계 F 설계 3.4)이고, 파생물 다시 만들기도
+    // 같은 세 함수를 지난다. metadata 적용 잠금·차단 이름은 LLM 이 본 입력과 같은 context 에서 읽는다.
+    const plan = await planExtractionStore(this.storeContext, prepared, scopedInput, llmInputOf(scopedInput), { origin });
+    const outcome = this.store.getRawDb().transaction(() =>
+      insertExtractionPlanSync(this.store, plan, { childProvenance, originId: origin?.id ?? null }),
+    )();
+    // 커밋 뒤 새 노드 1개당 1회 — 롤백된 삽입에 신호가 나가지 않는다(addNodeIdempotent 와 같은 횟수).
+    for (const _id of outcome.insertedNodeIds) this.store.nodeRepo.emitRawMemoryAdded();
+    return finishExtractionPlan(this.storeContext, plan, outcome);
+  }
 
-    const filteredOutCount = countFilteredOut(rawResponse, parsedItems);
-
-    const storedNodeIds: number[] = [];
-    const bumpedNodeIds: number[] = [];
-    const selfClaimNodeIds = new Set<number>();
-    let conflictsDetected = 0;
-
-    for (const item of parsedItems) {
-      const vector = await this.embedder.embed(item.content);
-
-      // Dedup: 같은 author·project 후보 중 임계 이상 가장 가까운 노드에만 mention 을
-      // 올린다(M6 — 전역 top-1 흡수 차단). 새 extractor 노드는 projectId 미설정(null)이라
-      // 같은 무소속끼리 묶인다. dedup 대상이 없으면 새 노드를 삽입한다. 추출 원문과 같은
-      // 본문은 유사도를 볼 것 없이 원문이 대상이다.
-      const dedupTarget = origin !== null && contentHash(item.content) === origin.contentHash
-        ? origin.id
-        : await this.findDedupTarget(vector, scopedInput.author ?? "", normalizedProjectId);
-
-      // 자기 주장 규칙(설계 3.6.1) — 대상이 추출 원문 자신이면 원문의 주장이다. 원문에 흡수하지 않고
-      // (자식·엣지·언급·출처 모두 그대로) 원문을 새 주장으로 충돌 검사만 한다. 원문의 계보(조상·
-      // 자손)는 같은 글이라 후보에서 뺀다.
-      if (origin !== null && dedupTarget === origin.id) {
-        selfClaimNodeIds.add(origin.id);
-        if (this.conflictChecker && scopedInput.author) {
-          conflictsDetected += await this.conflictChecker.check({
-            newNodeId: origin.id,
-            content: item.content,
-            author: scopedInput.author,
-            memoryType: item.memoryType,
-            newVector: vector,
-            projectId: normalizedProjectId,
-            excludeNodeIds: originWholeLineageSync(this.store.db, origin.id),
-            visibility,
-          });
-        }
-        continue;
-      }
-
-      if (dedupTarget !== null) {
-        // 추출 자식의 흡수 — 계보면 언급 +1 과 흡수한 노드 → 계보 부모 엣지, 직접 출처면 그 출처 행
-        // (같은 메시지 재전송이면 아무것도 안 바뀜). 규칙 본체는 node-absorption.ts(설계 3.6).
-        await this.store.absorbInput(dedupTarget, childProvenance);
-        bumpedNodeIds.push(dedupTarget);
-        continue;
-      }
-
-      // 새 노드 삽입. 임베딩은 이미 계산했으므로 재사용.
-      // buildChildMetadata가 패스스루 + extractor 고유 키(source/llm/platform/
-      // protectUntil)를 합산.
-      const metadata = buildChildMetadata(item, scopedInput, this.llm.name);
-      const personCandidates = normalizeExtractedPersonCandidates(item.person);
-      if (personCandidates.length > 0) {
-        metadata.personCandidates = personCandidates;
-      }
-
-      // reused = 정규화 후 같은 본문의 기존 노드로 흡수됨(content_hash, 작성 AI 무관). 계보 엣지·출처
-      // 행은 저장소가 노드 쓰기와 같은 트랜잭션에서 남긴다 — 호출자가 따로 엣지를 붙이지 않는다.
-      const { id: nodeId, reused } = await this.store.addNodeIdempotent({
-        content: item.content,
-        memoryType: item.memoryType,
-        sourceType: "llm_extract",
-        importance: item.importance,
-        confidence: MEMORY_LLM_CONFIDENCE,
-        platform: scopedInput.platform ?? "",
-        author: scopedInput.author ?? "",
-        metadata,
-        embedding: vector,
-        project_id: normalizedProjectId,
-        provenance: childProvenance,
-      });
-      storedNodeIds.push(nodeId);
-      visibility.admit(nodeId);
-
-      // 자동 mentions — 본문이 기존 개념 노드를 언급하면 즉시 엣지.
-      // evolver 24h 사이클 안 기다림 (spec 4.2 + auto-mention.ts).
-      await autoLinkMentions(this.store, { id: nodeId, content: item.content });
-      // 작성자 사람 개념 upsert + mentions (spec 4.6 + person-link.ts).
-      // input.author + metadata.user_id 둘 다 있을 때만 동작.
-      await linkAuthorPerson(this.store, {
-        nodeId,
-        author: scopedInput.author,
-        platform: scopedInput.platform || (
-          typeof scopedInput.metadata?.source === "string"
-            ? scopedInput.metadata.source
-            : undefined
-        ),
-        metadata,
-      });
-
-      // Phase 7 Task 4 — 명시 메타 자동 적용(장소 분류 태그 / 언급 사람
-      // mentions 엣지 / 이벤트 날짜 event_at). 내부에서 분기별 try/catch 로
-      // 격리 — 한 항목 실패가 노드 저장·다른 메타를 막지 않는다.
-      await applyExtractedMetadata(this.store, {
-        nodeId,
-        item,
-        now,
-        locks: llmInput.context?.lockedFields,
-        blockedPersonNames: llmInput.context?.blockedPersonNames,
-        explicitPersonNames: llmInput.context?.explicitMetadata.persons,
-      });
-
-      // Conflict 검출 (필요한 memoryType만 — checker 내부에서 게이트). 같은 본문 흡수로 기존
-      // 노드를 돌려받았으면(reused) 새 주장이 아니다 — 흡수된 쌍을 충돌 검사가 다시 처리하지
-      // 않는다(WP-B1-09R). 추출 원문과 그 계보 조상은 자식이 나온 글이라 후보에서 뺀다 — 원문이
-      // 먼저 저장되므로(설계 5.9) 빼지 않으면 자식이 자기 원문과 충돌 후보로 이어진다.
-      if (this.conflictChecker && scopedInput.author && !reused) {
-        const superseded = await this.conflictChecker.check({
-          newNodeId: nodeId,
-          content: item.content,
-          author: scopedInput.author,
-          memoryType: item.memoryType,
-          newVector: vector,
-          projectId: normalizedProjectId,
-          ...(origin !== null ? { excludeNodeIds: origin.selfAndAncestors } : {}),
-          visibility,
-        });
-        conflictsDetected += superseded;
-      }
-    }
-
-    // Phase 5.7.3 W3 — atomic 메모리 작성 신호. 신규 노드 0건이면 송출 X
-    // (bump 만 일어난 경우 = 데이터 변동 0). trigger 미주입 시 no-op.
-    if (storedNodeIds.length > 0) {
-      this.autoCleanupTrigger?.emit("atomic-memory-added");
-    }
-
+  /**
+   * 저장 세 단계(store-steps.ts)가 쓰는 이 추출기의 부품. 파생물 다시 만들기(memory/derived-rebuild/)가 같은 단계를 직접
+   * 부를 때 쓴다 — 흡수 임계·LLM 이름·충돌 검사 대기열·자동 정리 신호가 지금 추출 경로와 같다.
+   */
+  get storeContext(): ExtractionStoreContext {
     return {
-      storedNodeIds,
-      bumpedNodeIds,
-      selfClaimNodeIds: [...selfClaimNodeIds],
-      filteredOutCount,
-      conflictsDetected,
-      llmRawResponse: rawResponse.slice(0, 4000),
-      items: parsedItems,
+      store: this.store,
+      embedder: this.embedder,
+      duplicateSim: this.duplicateSim,
+      llmName: this.llm.name,
+      conflictScan: this.conflictScan,
+      autoCleanupTrigger: this.autoCleanupTrigger,
     };
+  }
+
+  /**
+   * 준비 단계만(쓰지 않음) — 파생물 다시 만들기가 잠금 밖에서 부른다. 태그 연결(applyHashtagWiring)은 쓰기라 하지 않으므로
+   * input.skipHashtagWiring 이 true 여야 한다(백필과 같은 입력). 아니면 태그 연결이 빠진 채 저장하지 않도록 멈춘다.
+   */
+  async planStore(
+    prepared: PreparedExtraction,
+    input: ExtractInput,
+    options: PlanExtractionStoreOptions,
+  ): Promise<ExtractionStorePlan> {
+    if (input.skipHashtagWiring !== true) {
+      throw new Error("planStore: 태그 연결을 건너뛴 입력(skipHashtagWiring=true)만 준비한다 — 태그 연결은 쓰기라 준비 단계에서 하지 않는다");
+    }
+    if (input.text !== prepared.sourceText) {
+      throw new Error(
+        `planStore: 준비한 본문(${prepared.sourceText.length}자)과 저장할 본문(${input.text.length}자)이 다릅니다.`,
+      );
+    }
+    const scopedInput: ExtractInput = { ...input, projectId: normalizeProjectId(input.projectId) };
+    return planExtractionStore(this.storeContext, prepared, scopedInput, llmInputOf(scopedInput), options);
   }
 }
 
@@ -698,14 +556,8 @@ export interface PreparedExtraction {
   readonly rawResponse: string;
 }
 
-/** storeExtraction 옵션 — 자식이 붙는 곳(계보 또는 직접 출처, 설계 6.2)과 가시성 스냅샷. */
-export type StoreExtractionOptions = ExtractionPlacement & {
-  /**
-   * 호출자가 같은 쓰기 잠금 안에서 이미 잡은 가시성 스냅샷(백필이 후보를 재확인할 때 잡은 것).
-   * 없으면 첫 충돌 검사 때 잡는다.
-   */
-  visibility?: MemoryVisibilitySnapshot;
-};
+/** storeExtraction 옵션 — 자식이 붙는 곳(계보 또는 직접 출처, 설계 6.2). */
+export type StoreExtractionOptions = ExtractionPlacement;
 
 /** LLM 이 볼 입력 — 태그를 뺀 본문과 그 본문을 analysisText 로 둔 context. */
 function llmInputOf(input: ExtractInput): ExtractInput {

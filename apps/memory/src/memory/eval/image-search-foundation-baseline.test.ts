@@ -41,6 +41,13 @@ import type { RetrievalResult } from "../retriever.ts";
 import { runHarness, loadCorpus, SWEEP_VARIANTS } from "./harness.ts";
 import { EVAL_QUERIES } from "./answer-map.ts";
 
+/**
+ * 검색 기준 시각(RetrieveOptions.now, D2). 모든 저장 시각보다 앞선 고정 시각이라 최근성은 1, 유효 중요도는
+ * 감쇠 없이 그대로다 — 언제 저장·검색했는지와 무관하게 같은 입력의 두 검색 점수가 같다(D2 부터 최근성은
+ * 실제 시각을 따라 두 검색 사이 몇 ms 에도 마지막 자릿수가 바뀐다).
+ */
+const SEARCH_NOW = new Date("2000-01-01T00:00:00Z");
+
 /** flat 글 코퍼스 — 운영 default(full-rrf) 검색을 재는 텍스트 자산(11e 정합). */
 const FLAT_CORPUS_PATH = join(
   import.meta.dir,
@@ -337,6 +344,7 @@ describe("T6 C0 — 이미지 0건 글-only 검색 snapshot (C1 byte 동일 비�
         for (const q of EVAL_QUERIES) {
           const results = await a.retriever.retrieve(q.query, {
             limit: FLAT_LIMIT,
+            now: SEARCH_NOW,
           });
           // 글만 적재했으니 어떤 결과도 image_asset/image_caption 이 아니다.
           imageContaminated.push(
@@ -369,6 +377,7 @@ describe("T6 C0 — 이미지 0건 글-only 검색 snapshot (C1 byte 동일 비�
         for (const q of EVAL_QUERIES) {
           const results = await b.retriever.retrieve(q.query, {
             limit: FLAT_LIMIT,
+            now: SEARCH_NOW,
           });
           lines.push(`### ${q.id} ${q.query}`);
           lines.push(serializeRanking(results));

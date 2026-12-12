@@ -36,7 +36,10 @@ export function registerProfileTools(server: McpServer, ctx: McpToolContext): vo
     async (args) => {
       if (!canUseMcpTool(ctx.scope, "get_profile")) return toolError("FORBIDDEN", "Token scope does not permit get_profile");
       try {
-        return toolJson(await getProfileForRequest(deps, args));
+        const profile = await getProfileForRequest(deps, args);
+        // 결과 건수 = 돌려준 선호·지침 항목 수(facet 마다의 목록 길이의 합).
+        const entryCount = Object.values(profile.facets).reduce((sum, entries) => sum + (entries?.length ?? 0), 0);
+        return toolJson(profile, entryCount);
       } catch (e) {
         if (e instanceof ProjectScopeError) {
           const payload = e.toPayload();

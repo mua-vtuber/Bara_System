@@ -13,7 +13,7 @@ import { elapsedText, entryLine, lastRestoreText, RESTORE_UNSTOPPABLE_STAGES, re
 import { renderLicenses } from "./licenses.ts";
 import { renderRemoteRestorePick } from "./remote-restore-pick.ts";
 import { downloadBar, downloadText } from "./progress-text.ts";
-import { confirmConnection, connectionCredential, enrollmentConnected, leaveSetup, readServerUpdate, serverUpdateReadNotice, serverUpdateText, stopSetup, tunnelPortText, updateNoticeText,
+import { confirmConnection, connectionCredential, enrollmentConnected, leaveSetup, offsiteStatusLines, readServerUpdate, serverUpdateReadNotice, serverUpdateText, stopSetup, tunnelPortText, updateNoticeText,
   type SetupCancellers } from "./settings-helpers.ts";
 
 /** Where memories are kept: this PC, a new external server, or an existing Bara. `done` runs once the chosen
@@ -330,7 +330,9 @@ export function renderBackup(notice: Notice): BackupView {
   panel.append(last, choices, panelActions);
   const help = element("details", "backup-help");
   help.append(element("summary", "", messages.backup.help), element("p", "hint", messages.backup.description));
-  root.append(heading, blocked, actions, help, panel, status, elapsed);
+  // The remote server's copies on this PC (`backup.status` `offsite`), read when the screen opens.
+  const offsite = element("div", "offsite-copy"); offsite.hidden = true;
+  root.append(heading, blocked, actions, help, panel, status, elapsed, offsite);
   function show(text: string, kind?: "error" | "success") {
     status.textContent = text;
     if (kind) status.dataset.kind = kind; else delete status.dataset.kind;
@@ -479,6 +481,11 @@ export function renderBackup(notice: Notice): BackupView {
   // waited shows how it ended.
   if (native) void request("backup.status", {}).then(jobs => {
     if (!live) return;
+    const lines = offsiteStatusLines(jobs.offsite);
+    offsite.replaceChildren(element("h3", "", messages.offsite.heading), ...lines.map(line => {
+      const paragraph = element("p", "action-status", line.text); if (line.error) paragraph.dataset.kind = "error"; return paragraph;
+    }));
+    offsite.hidden = lines.length === 0;
     for (const kind of attachOrder(jobs)) {
       if (kind === "restore" && jobs.restore?.state === "running") { panel.hidden = false; void loadList(); }
       void (kind === "export" ? exporting.attach(jobs.export) : restoring.attach(jobs.restore));

@@ -44,6 +44,11 @@ import { wireEntityPlacementSafe } from "../memory/entity-placement-wiring.ts";
 import { wireHashtagEntitiesSafe } from "../memory/hashtag-entity-wiring.ts";
 import { applyWriteGuard } from "./write-guard/write-guard.ts";
 import { runDuplicateGate } from "./save-input-duplicate-gate.ts";
+import {
+  resolveWriteProject,
+  writeProjectBindingKey,
+  type ResolvedWriteProject,
+} from "./save-input-project.ts";
 import type { NodeSourceRef } from "../memory/node-sources/source-ref.ts";
 import {
   buildOriginMetadata,
@@ -54,6 +59,7 @@ import {
 import {
   extractRegexCandidates,
   linkRegexAtomicsSafe,
+  skipsAiRecordDecompose,
 } from "./save-input-regex.ts";
 import type {
   PreparedImmediateExtraction,
@@ -91,10 +97,18 @@ export function scopeSaveTextArgs(args: SaveTextInputArgs): SaveTextInputArgs {
  * 즉시 추출 갈래 판정 — 짧은 글 + extractor 가용 + 슬롯 enabled·mode='immediate'. 저장과 잠금
  * 밖 준비가 같은 판정을 쓴다. memories.ts wantsImmediate 방어 패턴 정합 — 슬롯 자체가
  * undefined·부분 슬롯이어도 안전(Task 2 관측: 미지정 형제 칸이 false 로 복원되는 병합 동작 대비).
+ *
+ * skipDecompose — AI 가 쓴 기록을 다시 쪼개지 않는 입력(skipsAiRecordDecompose, 계획서 P1)이면 참.
+ * 참이면 즉시 추출하지 않는다(원본만 저장하는 plain 갈래).
  */
-export function wantsImmediateExtraction(scopedArgs: SaveTextInputArgs, isLong: boolean): boolean {
+export function wantsImmediateExtraction(
+  scopedArgs: SaveTextInputArgs,
+  isLong: boolean,
+  skipDecompose: boolean,
+): boolean {
   const slot = scopedArgs.extractorSettings;
   return (
+    !skipDecompose &&
     !isLong &&
     scopedArgs.extractor !== undefined &&
     slot !== undefined &&
@@ -114,7 +128,7 @@ export function immediateExtractionArgs(args: SaveTextInputArgs): SaveTextInputA
   const scoped = scopeSaveTextArgs(args);
   if (planEntityInput(scoped.content).mode !== "memory_text") return null;
   const isLong = exceedsChunkTokenCap(scoped.content, scoped.chunking);
-  return wantsImmediateExtraction(scoped, isLong) ? scoped : null;
+  return wantsImmediateExtraction(scoped, isLong, skipsAiRecordDecompose(scoped)) ? scoped : null;
 }
 
 /**
@@ -122,8 +136,10 @@ export function immediateExtractionArgs(args: SaveTextInputArgs): SaveTextInputA
  *
  * saveTextInput 과 같은 순서로 싼 검사를 먼저 한다: 쓰기 관문 → 같은 본문 원본 확인(있으면 LLM
  * 생략) → 유사-중복 관문(걸리면 DuplicateMemoryError, LLM 을 부르기 전) → 태그만 입력 확인 →
- * 추출 context → extractor.prepareExtraction(LLM). 결과는 정규화한 본문의 해시·projectId 에
- * 묶여, 잠금 안 saveTextInput 이 다른 본문이면 PreparedExtractionMismatchError 로 멈춘다.
+ * 추출 context → extractor.prepareExtraction(LLM). 결과는 정규화한 본문의 해시와 저장될 프로젝트
+ * (writeProjectBindingKey — 사슬이 새 프로젝트를 만들 계획이면 `new:<이름>`)에 묶여, 잠금 안
+ * saveTextInput 이 다른 본문·프로젝트면 PreparedExtractionMismatchError 로 멈춘다. 같은 본문 확인과
+ * 유사-중복 관문은 저장과 같은 프로젝트 묶음(resolveWriteProject 예측)을 본다(2026-12-08 단계 B 설계 3.4).
  *
  * 즉시 추출 갈래가 아닌 입력이면 undefined(할 일 없음). 추출 context·LLM 실패는 던지지 않고
  * failed 로 돌려준다 — 저장이 옛 흐름과 같이 원본만 남기고 실패 사유를 경고한다.
@@ -134,15 +150,16 @@ export async function prepareImmediateExtraction(
 ): Promise<PreparedImmediateExtraction | undefined> {
   const scoped = immediateExtractionArgs(args);
   if (scoped === null) return undefined;
+  const resolved = await resolveWriteProject(store, scoped);
   const binding = {
     contentHash: preparedContentHash(scoped.content),
-    projectId: scoped.projectId ?? null,
+    projectId: writeProjectBindingKey(resolved),
   };
-  if (await store.findNodeIdByContentHash(scoped.content, binding.projectId) !== null) {
+  const gate = await runDuplicateGate(store, scoped, resolved.comparisonProjectIds);
+  if (gate.absorbingOriginId !== null) {
     return { ...binding, duplicateEmbedding: undefined, outcome: { kind: "existing_origin" } };
   }
-  const duplicateEmbedding = await runDuplicateGate(store, scoped, false);
-  return { ...binding, duplicateEmbedding, outcome: await prepareOutcome(store, scoped) };
+  return { ...binding, duplicateEmbedding: gate.embedding, outcome: await prepareOutcome(store, scoped) };
 }
 
 async function prepareOutcome(
@@ -168,11 +185,14 @@ async function prepareOutcome(
 
 /**
  * 잠금 안 saveTextInput 이 받은 준비 결과가 이 입력의 것인지 확인한다. 본문 비교는 쓰기 관문을
- * 거친 문자열 그대로의 해시다 — NFC·공백 같은 정규화 차이도 다른 본문으로 본다.
+ * 거친 문자열 그대로의 해시다 — NFC·공백 같은 정규화 차이도 다른 본문으로 본다. 프로젝트 비교는 잠금 안에서
+ * 다시 정한 저장 프로젝트(writeProjectBindingKey)다 — 준비와 저장 사이에 사슬의 새 프로젝트가 생겼으면
+ * 다르게 보고 멈춘다(다시 보내면 새 준비가 맞는 프로젝트로 묶는다).
  */
 export function assertPreparedExtractionFor(
   prepared: PreparedImmediateExtraction,
   scopedArgs: SaveTextInputArgs,
+  resolved: ResolvedWriteProject,
 ): void {
   if (prepared.contentHash !== preparedContentHash(scopedArgs.content)) {
     throw new PreparedExtractionMismatchError(
@@ -180,7 +200,7 @@ export function assertPreparedExtractionFor(
         "다른 본문의 추출 결과는 저장하지 않습니다.",
     );
   }
-  const projectId = scopedArgs.projectId ?? null;
+  const projectId = writeProjectBindingKey(resolved);
   if (prepared.projectId !== projectId) {
     throw new PreparedExtractionMismatchError(
       `준비한 즉시 추출 결과의 프로젝트(${prepared.projectId ?? "공통"})와 저장할 프로젝트` +
@@ -228,7 +248,7 @@ type ExtractedOutcome = Extract<PreparedImmediateOutcome, { kind: "extracted" }>
  * 같은 본문 원문을 흡수한 결과 — 첫 저장 때 추출·wiring 이 이미 됐으므로 흡수(언급·출처 기록)만 하고
  * 그 원문을 돌려준다(P0-A 재사용 경로, cacheHit=true).
  */
-function reusedOriginResult(originNodeId: number, title: string): SaveTextInputResult {
+export function reusedOriginResult(originNodeId: number, title: string): SaveTextInputResult {
   return {
     kind: "memory",
     originNodeId,
@@ -262,19 +282,23 @@ function reusedOriginResult(originNodeId: number, title: string): SaveTextInputR
  *
  * inputSource — 원문의 직접 저장 출처(WP-B1-20T). 재입력 흡수·새 원문 저장·plain fallback 모두 이
  * 출처를 원문 노드에 남긴다.
+ *
+ * args.projectId 는 저장 값(resolveWriteProject → materializeWriteProject)이다 — 원문·추출 자식·regex 원자가
+ * 모두 이 값을 쓴다. comparisonProjectIds 는 같은 본문 확인에 쓰는 같은 프로젝트 값 묶음이다(설계 3.4).
  */
 export async function saveShortWithImmediateExtract(
   store: SqliteMemoryStore,
   args: SaveTextInputArgs,
   title: string,
   inputSource: NodeSourceRef,
+  comparisonProjectIds: readonly string[] | null,
   originEmbedding?: Float32Array,
 ): Promise<SaveTextInputResult> {
-  // (1) P0-A 입력 멱등성 프리체크 — 같은 원문(정규화 content_hash)이 이미 있으면 LLM 추출·원문
-  // 저장·자식 생성을 통째로 건너뛴다(spec §3.3 — 재사용 시 임베더 호출도 skip).
-  const existingOriginId = await store.findNodeIdByContentHash(
+  // (1) P0-A 입력 멱등성 프리체크 — 같은 프로젝트 묶음에 같은 원문(정규화 content_hash)이 이미 있으면 LLM
+  // 추출·원문 저장·자식 생성을 통째로 건너뛴다(spec §3.3 — 재사용 시 임베더 호출도 skip).
+  const existingOriginId = store.nodeRepo.findAbsorbingOriginIdInProjects(
     args.content,
-    args.projectId ?? null,
+    comparisonProjectIds,
   );
   if (existingOriginId !== null) {
     await store.absorbInput(existingOriginId, { kind: "source", source: inputSource });
@@ -422,7 +446,7 @@ async function saveOriginThenExtraction(
     store,
     originNodeId,
     extractRegexCandidates(args),
-    args.memoryType,
+    args.inputKind,
     args.projectId ?? null,
   );
 

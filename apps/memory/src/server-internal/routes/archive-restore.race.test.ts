@@ -16,6 +16,7 @@
  * 보관 시각만 바꾸는 한 경우는 실제 보관 행 칸을 SQL 로 고치는 데이터 픽스처다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -30,6 +31,11 @@ import { outsideMemoryMutationContext, withMemoryMutationLock } from "../../memo
 import { sourceKeyOf } from "../../memory/node-sources/source-ref.ts";
 import { buildMemoryApi } from "../../server.ts";
 import { lineageOrphans } from "../../test-utils/lineage-invariant.ts";
+import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 const OWNER = "owner";
 const PLATFORM = "discord";
@@ -62,10 +68,12 @@ function makeHarness(): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
     searchCache: new SearchCache(),
+    getSettings: () => settings,
   });
   const h = { app, db, store };
   harnesses.push(h);

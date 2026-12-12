@@ -79,6 +79,7 @@ describe("person-relation-hierarchy E2E — 동작 시나리오 표 7행", () =>
    */
   async function ingestThroughPipeline(content: string): Promise<number> {
     const saved = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content,
       source: "dashboard:manual",
     });

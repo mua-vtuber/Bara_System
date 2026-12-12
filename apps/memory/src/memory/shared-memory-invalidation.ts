@@ -1,13 +1,46 @@
 import type { Database } from "bun:sqlite";
 import type { MemoryNode } from "./types.ts";
 import {
-  readSharedMemory, readSharedMemoryForNode, isCurrentMemory, isDerivedSourceType, REGEX_ATOM_SOURCE,
+  readSharedMemory, readSharedMemoryForNode, isCurrentMemory,
   REGEX_EDGE_PROVENANCE, SHARED_MEMORY_DERIVED_SOURCE_TYPES, SHARED_MEMORY_LINEAGE_RELATIONS,
 } from "./shared-memory-contract.ts";
 import { createOwnSourceProbe } from "./lineage-removal.ts";
+import { derivedKindOf } from "./derived-node.ts";
+import { CONFLICT_RECONCILE_ACTORS, conflictCounterpartIdsSync, reconcileDisputedSync } from "./conflict-status.ts";
+import type { SharedMemoryChangeRecorder } from "./shared-memory-change-set.ts";
 import type { KnowledgeNodeRow } from "../db/store-internal/row-types.ts";
 import { rowToNode, nowKst } from "../db/store-internal/helpers.ts";
 import { inIdBatches, sqlPlaceholders } from "../db/store-internal/id-batches.ts";
+
+/** invalidateSharedMemoryDerivatives 의 선택 칸. */
+export interface SharedMemoryInvalidationOptions {
+  /**
+   * 끝의 충돌 재판정이 수정 이력에 남길 행위자. 주지 않으면 revisionId 이력 행의 편집자를, 그것도 비었으면
+   * CONFLICT_RECONCILE_ACTORS.lineageInvalidation 을 쓴다(편집 통로는 이 칸을 넘기지 않는다).
+   */
+  actor?: string;
+  /** 바뀐 것 기록 수집기(단계 F 되돌리기용). 주지 않으면 아무것도 모으지 않는다. */
+  recorder?: SharedMemoryChangeRecorder;
+}
+
+/**
+ * 보존 판단을 받는 의존 기억인가(단계 C 설계 5.3 T-a). 상태가 active 또는 disputed 면 유효기간과 무관하게 받는다 —
+ * 옛 규칙(isCurrentMemory)은 disputed·기간이 끝난 의존 기억을 빼서, 다른 살아 있는 근거가 있어도 철회했다.
+ * 이미 retracted·superseded 인 노드는 아래 철회 루프가 건너뛴다.
+ */
+function isPreservationCandidate(node: MemoryNode): boolean {
+  const { status } = readSharedMemory(node.metadata);
+  return status === "active" || status === "disputed";
+}
+
+function reconcileActor(db: Database, revisionId: number | undefined, explicit: string | undefined): string {
+  if (explicit !== undefined) return explicit;
+  if (revisionId !== undefined) {
+    const row = db.query("SELECT editor FROM memory_revisions WHERE id = ?").get(revisionId) as { editor: string | null } | null;
+    if (row?.editor) return row.editor;
+  }
+  return CONFLICT_RECONCILE_ACTORS.lineageInvalidation;
+}
 
 // Derived nodes are reached through lineage only; a copied evidenceRefs entry never links them.
 const DERIVED_TYPE_PLACEHOLDERS = SHARED_MEMORY_DERIVED_SOURCE_TYPES.map(() => "?").join(", ");
@@ -38,13 +71,25 @@ const LINEAGE_PLACEHOLDERS = SHARED_MEMORY_LINEAGE_RELATIONS.map(() => "?").join
  * it first). Each node retracted here records it as sharedMemory.invalidatedByRevision next to
  * invalidatedBy, so a message delete can find the retracted derivatives of that message's sync edits
  * (WP-B1-20U design 17.7). A node already retracted or superseded keeps its earlier record.
+ *
+ * Preservation (2026-12-08 stage C design 5.3, T-a): a dependent memory whose status is active or disputed is
+ * judged for independent support whatever its validity period; only its sources must be current.
+ * At the end the disputed counterparts of the nodes retracted here are re-judged (conflict-status.ts) in the
+ * same transaction. options.recorder collects every row this call writes (stage F undo record).
  */
-export function invalidateSharedMemoryDerivatives(db: Database, origin: MemoryNode, revisionId?: number): number[] {
+export function invalidateSharedMemoryDerivatives(
+  db: Database,
+  origin: MemoryNode,
+  revisionId?: number,
+  options: SharedMemoryInvalidationOptions = {},
+): number[] {
+  const { recorder } = options;
   const holdsOwnSource = createOwnSourceProbe(db);
   const selectOwnLineage = db.query(
     `SELECT target_id FROM knowledge_edges WHERE source_id = ? AND relation IN (${LINEAGE_PLACEHOLDERS})`,
   );
   const reachable = new Map<number, MemoryNode>([[origin.id, origin]]);
+  const reachableRows = new Map<number, KnowledgeNodeRow>();
   const supports = new Map<number, Set<number>>();
   const detached = new Set<number>();
   const pending = [origin];
@@ -71,14 +116,16 @@ export function invalidateSharedMemoryDerivatives(db: Database, origin: MemoryNo
       const child = rowToNode(row);
       const lineageParents = new Set((selectOwnLineage.all(id, ...SHARED_MEMORY_LINEAGE_RELATIONS) as Array<{ target_id: number }>)
         .map((r) => r.target_id));
-      const derived = isDerivedSourceType(child.sourceType) ||
-        (child.metadata.source === REGEX_ATOM_SOURCE && regexIds.has(id));
+      // A regex fragment counts as derived only when it hangs from this parent by a regex edge.
+      const derivedKind = derivedKindOf(child);
+      const derived = derivedKind !== null && (derivedKind !== "regex_fragment" || regexIds.has(id));
       const judgedAsEvidence = !derived && referenceIds.has(id);
       if (!judgedAsEvidence && holdsOwnSource(id)) {
         detached.add(id);
         continue;
       }
       reachable.set(id, child);
+      reachableRows.set(id, row);
       pending.push(child);
       const sourceIds = lineageParents;
       // Only a non-derived child's own evidenceRefs are independent support.
@@ -94,7 +141,7 @@ export function invalidateSharedMemoryDerivatives(db: Database, origin: MemoryNo
   while (changed) {
     changed = false;
     for (const [id, node] of reachable) {
-      if (id === origin.id || preserved.has(id) || !isCurrentMemory(node.metadata)) continue;
+      if (id === origin.id || preserved.has(id) || !isPreservationCandidate(node)) continue;
       const independent = [...(supports.get(id) ?? [])].some((sourceId) => {
         if (preserved.has(sourceId)) return true;
         if (reachable.has(sourceId)) return false;
@@ -116,15 +163,18 @@ export function invalidateSharedMemoryDerivatives(db: Database, origin: MemoryNo
       ...state, status: "retracted", revision: state.revision + 1, invalidatedBy: origin.id,
       ...(revisionId === undefined ? {} : { invalidatedByRevision: revisionId }),
     } };
+    const row = reachableRows.get(id)!;
+    recorder?.noteNodeBefore(id, { metadataJson: row.metadata_json, updatedAt: row.updated_at ?? null });
     db.query("UPDATE knowledge_nodes SET metadata_json = ?, updated_at = ? WHERE id = ?")
       .run(JSON.stringify(metadata), nowKst(), id);
     affected.push(id);
   }
-  detachFromWithdrawnLineage(db, detached, withdrawn);
+  detachFromWithdrawnLineage(db, detached, withdrawn, recorder);
   // Summary vectors are removed by the existing deletion triggers. A changed chunk
   // invalidates document-wide relation summaries, whose dependency is the document.
   const documents = new Set<string>();
   for (const node of sourceNodes) {
+    recorder?.captureDeletedSummaries(db, "chunk_summaries", "parent_chunk_id = ?", [node.id]);
     db.query("DELETE FROM chunk_summaries WHERE parent_chunk_id = ?").run(node.id);
     const documentId = node.metadata.documentId ?? (node.sourceType === "document_chunk" ? node.metadata.parentId : undefined);
     if (typeof documentId === "string") documents.add(documentId);
@@ -132,19 +182,36 @@ export function invalidateSharedMemoryDerivatives(db: Database, origin: MemoryNo
   for (const documentId of documents) {
     const pairs = db.query("SELECT from_concept_id, to_concept_id FROM relation_summaries WHERE source_document_id = ?")
       .all(documentId) as Array<{ from_concept_id: string; to_concept_id: string }>;
+    if (recorder) {
+      recorder.captureDeletedSummaries(db, "chunk_summaries", "parent_document_id = ?", [documentId]);
+      recorder.captureDeletedSummaries(db, "relation_summaries", "source_document_id = ?", [documentId]);
+      const document = db.query("SELECT has_summary FROM documents WHERE document_id = ?").get(documentId) as { has_summary: number } | null;
+      if (document !== null && document.has_summary !== 0) {
+        recorder.noteUpdatedRow("documents", { document_id: documentId }, { has_summary: document.has_summary }, { has_summary: 0 });
+      }
+    }
     db.query("DELETE FROM chunk_summaries WHERE parent_document_id = ?").run(documentId);
     db.query("DELETE FROM relation_summaries WHERE source_document_id = ?").run(documentId);
     db.query("UPDATE documents SET has_summary = 0 WHERE document_id = ?").run(documentId);
     for (const pair of pairs) {
       if (db.query("SELECT 1 FROM relation_summaries WHERE from_concept_id = ? AND to_concept_id = ? LIMIT 1")
         .get(pair.from_concept_id, pair.to_concept_id)) continue;
-      db.query(`DELETE FROM concept_edges WHERE source_concept_id = ? AND target_concept_id = ?
-        AND relation = 'llm_relation' AND provenance = 'llm_extract' AND source_node_id IS NULL`)
-        .run(pair.from_concept_id, pair.to_concept_id);
+      recorder?.captureDeletedRows(db, "concept_edges", LLM_RELATION_EDGE_WHERE, [pair.from_concept_id, pair.to_concept_id]);
+      db.query(`DELETE FROM concept_edges WHERE ${LLM_RELATION_EDGE_WHERE}`).run(pair.from_concept_id, pair.to_concept_id);
+    }
+  }
+  if (affected.length > 0) {
+    const counterparts = conflictCounterpartIdsSync(db, affected);
+    if (counterparts.length > 0) {
+      reconcileDisputedSync(db, counterparts, reconcileActor(db, revisionId, options.actor), undefined, recorder);
     }
   }
   return affected;
 }
+
+/** 문서 요약이 만든 개념 관계 엣지 — 같은 개념 쌍을 뒷받침하는 관계 요약이 더는 없으면 지운다. */
+const LLM_RELATION_EDGE_WHERE = `source_concept_id = ? AND target_concept_id = ?
+  AND relation = 'llm_relation' AND provenance = 'llm_extract' AND source_node_id IS NULL`;
 
 /**
  * Cuts kept nodes loose from the withdrawn lineage (the origin and every reachable node that was not
@@ -156,16 +223,17 @@ function detachFromWithdrawnLineage(
   db: Database,
   detached: ReadonlySet<number>,
   withdrawn: ReadonlySet<number>,
+  recorder: SharedMemoryChangeRecorder | undefined,
 ): void {
   if (detached.size === 0) return;
   const withdrawnIds = [...withdrawn];
   for (const id of detached) {
     for (const batch of inIdBatches(withdrawnIds)) {
+      const where = `source_id = ? AND relation IN (${LINEAGE_PLACEHOLDERS}) AND target_id IN (${sqlPlaceholders(batch.length)})`;
+      const params = [id, ...SHARED_MEMORY_LINEAGE_RELATIONS, ...batch];
+      recorder?.captureDeletedRows(db, "knowledge_edges", where, params);
       // dynamic SQL: placeholder count varies, keep prepare()
-      db.prepare(
-        `DELETE FROM knowledge_edges WHERE source_id = ? AND relation IN (${LINEAGE_PLACEHOLDERS})
-          AND target_id IN (${sqlPlaceholders(batch.length)})`,
-      ).run(id, ...SHARED_MEMORY_LINEAGE_RELATIONS, ...batch);
+      db.prepare(`DELETE FROM knowledge_edges WHERE ${where}`).run(...params);
     }
   }
   const selectNode = db.query("SELECT * FROM knowledge_nodes WHERE id = ?");
@@ -178,6 +246,7 @@ function detachFromWithdrawnLineage(
     if (!Array.isArray(list)) continue;
     const kept = list.filter((childId) => !(typeof childId === "number" && detached.has(childId)));
     if (kept.length === list.length) continue;
+    recorder?.noteNodeBefore(parentId, { metadataJson: row.metadata_json, updatedAt: row.updated_at ?? null });
     updateMetadata.run(JSON.stringify({ ...metadata, extractedTo: kept }), parentId);
   }
 }

@@ -12,6 +12,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { SearchBody } from "../server-internal/types.ts";
 import {
+  INDEX_MODE_LIMIT_MAX,
   runSearchPipeline,
   SearchInputError,
 } from "../server-internal/routes/search-service.ts";
@@ -21,17 +22,24 @@ import {
   batchGetMemories,
   BATCH_GET_IDS_MAX,
 } from "../server-internal/routes/memories-crud.ts";
-import { saveSharedMemoryInput, memoryEvidenceSchema, MemoryEvidenceError, listMemoryEvidence } from "../server-internal/shared-memory-write.ts";
-import { memoryReadScopeSchema, readSharedMemoryForNode } from "../memory/shared-memory-contract.ts";
-import { rowToNode } from "../db/store-internal/helpers.ts";
-import type { KnowledgeNodeRow } from "../db/store-internal/row-types.ts";
+import { saveSharedMemoryInput, memoryEvidenceSchema, MemoryEvidenceError, SourceEventBodyMismatchError, listMemoryEvidence } from "../server-internal/shared-memory-write.ts";
+import { memoryReadScopeSchema, readSharedMemoryForNode, SHARED_MEMORY_STATUSES } from "../memory/shared-memory-contract.ts";
+import { selectRecentMemories } from "./list-recent.ts";
 import { canUseMcpTool } from "./access.ts";
+import {
+  MEMORY_REVISION_SUMMARY_LIMIT, REVISION_TEXT_EXCERPT_MAX_CHARS,
+  shapeMemoryForMcp, shapeSearchResponseForMcp, shapeStoreResultForMcp,
+} from "./response-shape.ts";
+import { INPUT_KINDS, readInputKind } from "../memory/input-kind.ts";
 import { readMemoryVisibility } from "../memory/shared-memory-read.ts";
 import { ProjectScopeError, resolveMemoryReadScope } from "../memory/project-scope-resolver.ts";
 import { listOpenConflicts, listOriginMarks } from "../memory/open-conflicts.ts";
 import { applyWriteGuard, SecretDetectedError } from "../server-internal/write-guard/write-guard.ts";
 import { PreparedExtractionMismatchError } from "../server-internal/save-input.ts";
+import { saveResponseConflictReport } from "../server-internal/save-input-conflicts.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING, requireLiveSettings, SettingsWiringMissingError } from "../server-internal/settings-wiring.ts";
 import { messageSourceInputProblem } from "../memory/node-sources/source-ref.ts";
+import { PROFILE_EXCLUDED_PREFERENCE_WARNING } from "../server-internal/profile.ts";
 import { DuplicateMemoryError } from "../server-internal/write-guard/duplicate-check.ts";
 import { notifyMemoSaved } from "../server-internal/memo-saved-cleanup.ts";
 import { EVENT_TYPES } from "../server-internal/event-bus.ts";
@@ -52,6 +60,9 @@ import {
 /** 허용값은 memory/types.ts 의 단일 출처(MEMORY_TYPES·POLARITIES)를 그대로 쓴다. */
 const MEMORY_TYPE_ENUM = z.enum(MEMORY_TYPES);
 const POLARITY_ENUM = z.enum(POLARITIES);
+/** 저장 종류·상태 한정 인자(search_memory·list_recent 공통). 허용 값은 상수 한 곳(INPUT_KINDS·SHARED_MEMORY_STATUSES). */
+const INPUT_KIND_FILTER = z.array(z.enum(INPUT_KINDS)).min(1).max(INPUT_KINDS.length);
+const STATUS_FILTER = z.array(z.enum(SHARED_MEMORY_STATUSES)).min(1).max(SHARED_MEMORY_STATUSES.length);
 
 /**
  * spec 5.1 칸 목록 그대로 — 전부 선택, memoryType 은 camelCase 한 칸만(별칭 이중 칸 금지).
@@ -67,19 +78,22 @@ const SEARCH_MEMORY_SHAPE = {
   query: z.string(),
   limit: z.number().optional(),
   contextBudget: z.number().optional().describe("> 0 adds an assembled context block; ignored when responseMode is index."),
-  project: z.string().optional(),
+  project: z.string().optional().describe("Project name whose vocabulary expands the query. On its own it does not limit results to that project; use scope.projectId for that."),
   scope: memoryReadScopeSchema.optional(),
   includeInactive: z.boolean().optional(),
   polarity: POLARITY_ENUM.optional().describe("Keep only memories with this polarity."),
   filter: z.record(z.string(), z.string()).optional(),
   since: z.string().optional().describe(
     "YYYY-MM-DD, inclusive. Set with until whenever the question names or implies a time, in any language. " +
-      "Keeps only memories whose event date (saved date when none) overlaps the range and drops the rest, " +
-      "so widen it when the time is vague. Overrides time words read from the query; " +
+      "Keeps only memories whose event range overlaps, or whose saved date falls in, the range and drops the rest, " +
+      "so widen it when the time is vague. appliedFilters.dateRange.savedOnlyIds lists results kept only by their saved date. Overrides time words read from the query; " +
       "without since/until, only Korean time words in the query are read. " +
       "Used only together with a valid until; otherwise dropped (see appliedFilters.dateRange).",
   ),
   until: z.string().optional().describe("YYYY-MM-DD, inclusive. Used only together with a valid since; otherwise dropped (see appliedFilters.dateRange)."),
+  autoDateRange: z.boolean().optional().describe("false stops date words in the query from becoming a date filter; explicit since/until still apply."),
+  inputKind: INPUT_KIND_FILTER.optional().describe("Keep only memories saved through these kinds; derived parts count by their source memory. Memories saved before kinds were recorded match none."),
+  status: STATUS_FILTER.optional().describe("Keep only memories in these states; conflict candidates usually stay active and show in `conflicts`; disputed appears only in hide mode or older data. A non-active value widens the view like includeInactive."),
   place: z.string().optional(),
   withSummaries: z.boolean().optional(),
   memoryType: MEMORY_TYPE_ENUM.optional().describe("Keep only this memory type."),
@@ -105,10 +119,12 @@ const SEARCH_MEMORY_SHAPE = {
     .enum(["full", "index"])
     .optional()
     .describe(
-      "full (default) returns complete memory content. index returns only " +
-        "{id, memoryType, oneLine, entities, date, score} plus a pointer sentence — " +
+      "full (default) returns complete memory content. index returns one row per distinct memory, " +
+        "{id, memoryType, inputKind, oneLine, entities, savedDate} plus score, eventDate, status, conflicts " +
+        "and matchedVia (derived parts that matched, folded into their source) when present, and a pointer sentence — " +
         "use it to survey what exists, then call get_memory with the ids you need. " +
-        "index skips heavy post-processing and allows a higher limit (max 100).",
+        "score orders rows within this response and is not a confidence; rows with rerankScored false or positionPreserved have no score. " +
+        `index skips heavy post-processing and allows a higher limit (max ${INDEX_MODE_LIMIT_MAX}), counted in distinct memories.`,
     ),
 };
 
@@ -137,7 +153,9 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
           // afterFiltering 이 "있었지만 관련 있는 게 없음"을 구분해 보여준다.
           { applyResultFloor: true },
         );
-        return toolJson(response);
+        // 결과 건수 = 돌려준 results 줄 수(index·full 모두). 하한선에 전부 걸려 0건이면 0 이다.
+        if (!Array.isArray(response.results)) throw new Error("search 응답에 results 배열이 없음 — 결과 건수를 셀 수 없다");
+        return toolJson(shapeSearchResponseForMcp(response), response.results.length);
       } catch (e) {
         if (e instanceof SearchInputError) return toolError("INVALID_INPUT", e.message);
         if (e instanceof ProjectScopeError) {
@@ -193,21 +211,24 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
         const openConflicts = listOpenConflicts(deps.store.getRawDb(), idNumbers);
         // WP-B1-10R — 원문(auto_capture 등)에 자식 계보 표시를 함께 싣는다(같은 일괄 질의 원칙).
         const originMarks = listOriginMarks(deps.store.getRawDb(), idNumbers);
+        // 개정 이력 요약은 기억마다 묻지 않고 전체를 한 번에 읽는다.
+        const revisions = deps.store.getRevisionSummariesForNodes(idNumbers, MEMORY_REVISION_SUMMARY_LIMIT, REVISION_TEXT_EXCERPT_MAX_CHARS);
         return toolJson({ ...result, memories: result.memories.map((node) => {
           const { records, omitted } = listMemoryEvidence(deps.store, Number(node.id));
           const omittedCount = omitted.malformed + omitted.unsafe;
           const marks = originMarks.get(Number(node.id));
-          return {
-            ...node, sharedMemory: readSharedMemoryForNode({
+          return shapeMemoryForMcp({
+            ...node, metadata: node.metadata as Record<string, unknown>, sharedMemory: readSharedMemoryForNode({
               sourceType: node.sourceType as string, metadata: node.metadata as Record<string, unknown>,
             }),
+            revisions: revisions.get(Number(node.id))!,
             evidence: records,
             ...(omittedCount > 0 ? { evidenceOmitted: omitted } : {}),
             current: visible === undefined || visible.has(Number(node.id)),
             conflicts: openConflicts.get(Number(node.id)) ?? [],
             ...(marks ? { originMarks: marks } : {}),
-          };
-        }) });
+          });
+        }) }, result.memories.length);
       }
 
       const node = await deps.store.getNode(args.id!);
@@ -218,17 +239,19 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
       const openConflicts = listOpenConflicts(deps.store.getRawDb(), [node.id]);
       // WP-B1-10R — 원문(auto_capture 등)에 자식 계보 표시를 함께 싣는다.
       const originMarks = listOriginMarks(deps.store.getRawDb(), [node.id]).get(node.id);
+      const revisions = deps.store.getRevisionSummariesForNodes([node.id], MEMORY_REVISION_SUMMARY_LIMIT, REVISION_TEXT_EXCERPT_MAX_CHARS).get(node.id)!;
       return toolJson({
-        memory: {
+        memory: shapeMemoryForMcp({
           ...node, sharedMemory: readSharedMemoryForNode(node),
+          revisions,
           current: visible === undefined || visible.has(node.id),
           evidence: records,
           ...(omittedCount > 0 ? { evidenceOmitted: omitted } : {}),
           imageAttachments: listImageAttachments(deps.store, args.id!),
           conflicts: openConflicts.get(node.id) ?? [],
           ...(originMarks ? { originMarks } : {}),
-        },
-      });
+        }),
+      }, 1);
     },
   );
 
@@ -241,6 +264,9 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
         limit: z.number().int().min(1).max(100).optional(),
         scope: memoryReadScopeSchema.optional(),
         includeInactive: z.boolean().optional(),
+        inputKind: INPUT_KIND_FILTER.optional().describe("Keep only memories saved through these kinds. Memories saved before kinds were recorded match none."),
+        status: STATUS_FILTER.optional().describe("Keep only memories in these states; conflict candidates usually stay active and show in `conflicts`; disputed appears only in hide mode or older data. A non-active value widens the view like includeInactive."),
+        openConflicts: z.boolean().optional().describe("true lists memories in unresolved conflict pairs instead of the newest ones, each with `conflicts`."),
       },
     },
     async (args) => {
@@ -256,23 +282,19 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
         }
         throw e;
       }
-      const visible = readMemoryVisibility(deps.store, scope, args.includeInactive).allowedIds;
-      const rows = deps.store.getRawDb().query(`SELECT * FROM knowledge_nodes
-        WHERE source_type NOT IN ('document_chunk', 'llm_extract', 'image_caption')
-        ORDER BY created_at DESC, id DESC`)
-        .iterate() as Iterable<KnowledgeNodeRow>;
-      const memories = [];
-      for (const row of rows) {
-        const node = rowToNode(row);
-        if (visible !== undefined && !visible.has(node.id)) continue;
-        memories.push(node);
-        if (memories.length >= (args.limit ?? 10)) break;
-      }
+      // 고르는 규칙(원본만·보기·종류·상태·열린 충돌)은 list-recent.ts 한 곳에 있다.
+      const selected = selectRecentMemories(deps.store, {
+        limit: args.limit ?? 10, scope, includeInactive: args.includeInactive,
+        inputKinds: args.inputKind, statuses: args.status, openConflicts: args.openConflicts === true,
+      });
+      const memories = selected.memories;
       const payload = toRecentListPayload(memories);
       return toolJson({ ...payload, ...(scope ? { scope } : {}), memories: memories.map((node, i) => ({
         ...(payload.memories[i] as Record<string, unknown>), projectId: node.projectId,
+        inputKind: readInputKind(node.metadata),
         sharedMemory: readSharedMemoryForNode(node),
-      })) });
+        ...(selected.conflicts ? { conflicts: selected.conflicts.get(node.id) ?? [] } : {}),
+      })) }, memories.length);
     },
   );
 
@@ -300,9 +322,10 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
         // 출처 키 구분자(설계 17.18 설계 7) — REST 저장 경계와 같은 문구의 도구 오류.
         const keyProblem = messageSourceInputProblem({ source: MCP_SOURCE, author: adapterId, metadata: args.metadata });
         if (keyProblem !== null) return toolError("INVALID_INPUT", keyProblem);
-        const settings = deps.getSettings?.();
+        // 배선이 없으면 extractor.aiRecords.decompose 를 모르므로 아무것도 쓰기 전에 DISABLED(Bx1).
+        const settings = requireLiveSettings(deps.getSettings, AI_RECORDS_DECOMPOSE_SETTING);
         // 해시태그 경고는 저장 경로와 같은 관문을 지난 글로 본다(비밀값이면 저장과 같은 오류로 끝난다).
-        const hashtagCheck = await prepareHashtagCheck(deps.store, applyWriteGuard(args.content, settings?.writeGuard), args.project);
+        const hashtagCheck = await prepareHashtagCheck(deps.store, applyWriteGuard(args.content, settings.writeGuard), args.project);
         const saved = await saveSharedMemoryInput(deps.store, {
           content: args.content,
           source: MCP_SOURCE,
@@ -313,22 +336,24 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
           importance: args.importance,
           extraMetadata: args.metadata,
           projectId: args.project ?? null,
-          chunking: settings?.chunking
-            ? {
-                tokenCap: settings.chunking.tokenCap,
-                minChunkTokens: settings.chunking.minChunkTokens,
-              }
-            : undefined,
+          chunking: {
+            tokenCap: settings.chunking.tokenCap,
+            minChunkTokens: settings.chunking.minChunkTokens,
+          },
           extractor: deps.extractor,
-          extractorSettings: settings?.llm.extractor,
+          extractorSettings: settings.llm.extractor,
           regexL0: deps.regexL0,
-          regexEnabled: settings?.extractor?.regex?.enabled === true,
+          regexEnabled: settings.extractor.regex.enabled === true,
+          aiRecordsDecompose: settings.extractor.aiRecords.decompose === true,
+          inputKind: "general",
           trigger: deps.autoCleanupTrigger,
-          // T15(결정 D-C) — 저장 관문 토글. 미주입이면 관문이 가동(fail-safe).
-          writeGuard: settings?.writeGuard,
+          // T15(결정 D-C) — 저장 관문 토글.
+          writeGuard: settings.writeGuard,
           // T16(결정 D-A) — 유사-중복 검사 설정 + 우회 플래그.
-          duplicateCheck: settings?.writeGuard?.duplicateCheck,
+          duplicateCheck: settings.writeGuard.duplicateCheck,
           force: args.force === true,
+          // 단계 C 16.7.5·16.9.5 (C-3b) — 저장 뒤 충돌 검사 대기열(호출 시점에 읽는다, 구조분해 금지).
+          conflictScan: deps.conflictScan,
         }, args.evidence, projectPlanForSave(hashtagCheck));
         // memories-crud.ts:233 과 같은 위치·같은 조건 — kind 분기 앞에서 무조건 emit
         // 한다(entity_patch 포함, REST 동형 계약, review Fix 2). deps.autoCleanupTrigger
@@ -341,7 +366,7 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
           // memories-crud.ts:236 과 같은 조건·같은 이벤트 — MCP 저장도 REST 저장과
           // 똑같이 대시보드 라이브 그래프를 갱신시킨다(review Fix 1).
           deps.eventBus?.emit(EVENT_TYPES.GRAPH_CHANGED, { reason: "entity-patched" });
-          return toolJson({
+          return toolJson(shapeStoreResultForMcp({
             type: "entity_patch",
             id: null,
             originNodeId: null,
@@ -349,7 +374,7 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
             entities: saved.entities,
             warnings: saved.warnings,
             ...hashtagWarningFields(hashtagCheck, "entity_patch"),
-          });
+          }));
         }
         if (saved.originNodeId === null) {
           return toolError("INTERNAL", "Memory save failed: origin node id missing", hashtagWarningDetails(hashtagCheck, "memory"));
@@ -357,25 +382,38 @@ export function registerMemoryTools(server: McpServer, ctx: McpToolContext): voi
         // memories-crud.ts:259 와 같은 조건·같은 이벤트(review Fix 1) — 저장 성공
         // 시점에서만 발행(에러 응답 경로는 여기 못 온다). eventBus 미주입이면 no-op.
         deps.eventBus?.emit(EVENT_TYPES.GRAPH_CHANGED, { reason: "memory-added" });
-        // REST POST /memories 성공 응답과 같은 칸(review Fix 2) — MCP 도구도
-        // { type, id, originNodeId, cacheHit, node } 전 칸을 그대로 회신한다.
+        // REST POST /memories 는 { type, id, originNodeId, cacheHit, node } 전 칸을 회신한다. MCP 는
+        // shapeStoreResultForMcp 로 originNodeId·node 를 빼고(호출자가 방금 보낸 본문 중복), 서버가 정한
+        // projectId·memoryType·createdAt 을 대신 싣는다.
         const node = await deps.store.getNode(saved.originNodeId);
+        if (node === null) return toolError("INTERNAL", `Memory save failed: saved memory ${saved.originNodeId} not found`, hashtagWarningDetails(hashtagCheck, "memory"));
         const visible = readMemoryVisibility(deps.store).allowedIds;
         const { records, omitted } = listMemoryEvidence(deps.store, saved.originNodeId);
         const omittedCount = omitted.malformed + omitted.unsafe;
-        return toolJson({
+        return toolJson(shapeStoreResultForMcp({
           type: "memory",
           id: saved.originNodeId,
           originNodeId: saved.originNodeId,
           cacheHit: saved.cacheHit,
           node,
+          // 본문은 되돌려 주지 않는다(호출자가 방금 보냈다). 서버가 정한 값만 싣는다.
+          projectId: node.projectId,
+          memoryType: node.memoryType,
+          createdAt: node.createdAt,
           current: visible === undefined || visible.has(saved.originNodeId),
           evidence: records,
           ...(omittedCount > 0 ? { evidenceOmitted: omitted } : {}),
           ...hashtagWarningFields(hashtagCheck, "memory"),
-        });
+          // 단계 C 4.5 — 저장 경고(충돌 검사 실패 conflict check failed 등)가 있을 때만 싣는다. 단계 E 7.2 —
+          // preference 로 저장된 store_memory 기록은 get_profile 에 들지 않으므로 그 사실을 함께 알린다.
+          ...(saved.warnings.length > 0 || node.memoryType === "preference" ? { warnings: [...saved.warnings, ...(node.memoryType === "preference" ? [PROFILE_EXCLUDED_PREFERENCE_WARNING] : [])] } : {}),
+          ...saveResponseConflictReport(deps.store, saved, saved.originNodeId),
+        }));
       } catch (e) {
+        if (e instanceof SettingsWiringMissingError) return toolError("DISABLED", e.message);
         if (e instanceof MemoryEvidenceError) return toolError(e.code, e.message, e.details);
+        // 2026-12-08 단계 B 설계 5.2 — 같은 sourceEventId 로 다른 본문을 보낸 재전송(아무것도 저장 안 함).
+        if (e instanceof SourceEventBodyMismatchError) return toolError(e.code, e.message, e.details());
         // WP-B1-08 — 준비한 즉시 추출 결과를 쓸 수 없게 된 요청(아무것도 저장 안 함) — REST 409 와 같은
         // CONFLICT code 와 재전송 안내 메시지.
         if (e instanceof PreparedExtractionMismatchError) return toolError(e.code, e.message);

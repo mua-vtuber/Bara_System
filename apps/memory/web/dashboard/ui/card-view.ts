@@ -33,7 +33,8 @@ export interface ApiSearchResult {
   confidence?: number;
   createdAt?: string;
   sourceType?: string;
-  score: number;
+  /** 그 줄의 순서를 정한 값. 리랭커가 자리만 지킨 이미지 줄에는 없다 — 없으면 CardView.score 도 비운다(가짜 0 금지). */
+  score?: number;
   sources: string[];
   components: Record<string, number>;
   taggedWith?: Array<{ category: string; value: string }>;

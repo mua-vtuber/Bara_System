@@ -60,6 +60,9 @@ import { listRelationEdges } from "../relation-reader.ts";
 import type { MemoryType } from "../types.ts";
 import { splitIntoMicrobatches } from "./input-estimate.ts";
 import { cleanupEligibleNodeSql } from "./cleanup-eligibility.ts";
+import { collectCandidatesKeyset, type ScanCursor } from "./candidate-scan.ts";
+import { summaryFingerprint } from "./stage-fingerprint.ts";
+import { filterCandidatesByLedger } from "./stage-results-ledger.ts";
 
 /**
  * 선호 트랙 배제 값(spec H 후반 / openhuman memory_protocol.rs:81-90 선례) —
@@ -115,6 +118,10 @@ export interface SummaryCallGroup {
 }
 
 interface ChunkRow {
+  /** 훑기 커서용 — chunk_id 와 같은 값. */
+  id: number;
+  /** 훑기 커서용 정렬 값(ACCESS_ORDER_EXPR). */
+  sortValue: number;
   chunk_id: number;
   content: string;
   parent_id: string;
@@ -136,6 +143,12 @@ interface AtomicRow {
  * 자식 수 ≥ atomicThreshold 이고 (b) chunk_summaries 에 그 청크 행이 아직 없는 것.
  * batchSize 로 한 패스 처리량을 제한한다.
  *
+ * ledger 를 주면 결과 원장(summary stage)이 제외하라는 청크(완료·무산출·terminal·재시도 대기)도
+ * 뺀다. 자르기 전에 거른다: SQL 은 정렬 순서대로 쪽 단위(candidate-scan.ts)로 읽고 쪽마다 원장을
+ * 건 뒤 batchSize 개가 차면 멈춘다 — 앞쪽 청크가 매번 걸러져도 뒤쪽 청크가 자리를 얻는다. 정렬 값
+ * (ACCESS_ORDER_EXPR)은 접근 기록으로 바뀔 수 있어 이 함수는 동기라 훑기 전체가 한 실행 안에서
+ * 끝난다. ledger 를 안 주면(LLM 없는 첫 문단 fallback 경로) 원장 없이 줍는다.
+ *
  * 정렬(spec 5-5): ACCESS_ORDER_EXPR ASC, kn.id ASC — 문서 유입량이 batchSize 를 넘길
  * 수 있는 stage 라 ordering 이 실제로 "이번 패스에 뭐가 들어가는가" 를 가른다. 오래
  * 안 열어본 청크부터 요약 대상으로 우선 처리한다.
@@ -146,12 +159,57 @@ interface AtomicRow {
  * @param db              실 SQLite 핸들(store.getRawDb()).
  * @param atomicThreshold 청크요약 대상이 되는 최소 atomic 수(설정값 — 하드코딩 0).
  * @param batchSize       한 패스 후보 최대 수(설정값 — 하드코딩 0).
+ * @param ledger          주면 결과 원장 거르기를 건다(stageVersion = summary 단계 버전).
  */
 export function findChunkSummaryCandidates(
   db: Database,
   atomicThreshold: number,
   batchSize: number,
+  ledger?: { stageVersion: number },
 ): ChunkSummaryCandidate[] {
+  return collectCandidatesKeyset({
+    sortKind: "mutable",
+    limit: batchSize,
+    fetchPage: (cursor, pageSize) =>
+      queryChunkSummaryPage(db, atomicThreshold, cursor, pageSize),
+    accept: (rows) => {
+      const picked: ChunkSummaryCandidate[] = rows.map((r) => ({
+        chunkId: r.chunk_id,
+        content: r.content,
+        parentId: r.parent_id,
+        chunkIndex: r.chunk_index,
+        atomics: readAtomics(db, r.chunk_id),
+      }));
+      if (ledger === undefined) return picked;
+      return filterCandidatesByLedger(
+        db,
+        "summary",
+        picked.map((c) => ({
+          ...c,
+          targetKey: String(c.chunkId),
+          inputFingerprint: summaryFingerprint({ chunkContent: c.content, atomics: c.atomics }),
+          stageVersion: ledger.stageVersion,
+        })),
+      ).map(
+        ({ chunkId, content, parentId, chunkIndex, atomics }): ChunkSummaryCandidate => ({
+          chunkId,
+          content,
+          parentId,
+          chunkIndex,
+          atomics,
+        }),
+      );
+    },
+  });
+}
+
+/** 1차 SQL 한 쪽 — 정렬 (ACCESS_ORDER_EXPR, id) 오름차순, 커서가 있으면 그 뒤 행만. */
+function queryChunkSummaryPage(
+  db: Database,
+  atomicThreshold: number,
+  cursor: ScanCursor | null,
+  pageSize: number,
+): ChunkRow[] {
   // document_chunk 노드 중 atomic(merged_into llm_extract 자식) 수가 임계 이상이고
   // chunk_summaries 행이 아직 없는 것. atomic 수는 상관 서브쿼리 COUNT 로 센다 — 엣지
   // 방향은 scheduler addEdge 정합(child 가 source_id, 청크가 target_id).
@@ -160,12 +218,19 @@ export function findChunkSummaryCandidates(
   // 멱등 NOT EXISTS = chunk_summaries.parent_chunk_id 행 존재로 판정(candidate-query.ts
   // 행 존재 판정 양식 정합). parentId·chunkIndex 는 metadata_json->> 로 뽑아 NULL(부재)
   // 청크는 WHERE 에서 제외한다.
+  const cursorFilter =
+    cursor !== null
+      ? `AND (${ACCESS_ORDER_EXPR} > ? OR (${ACCESS_ORDER_EXPR} = ? AND kn.id > ?))`
+      : "";
+  const cursorArgs =
+    cursor !== null ? [Number(cursor.sortValue), Number(cursor.sortValue), cursor.id] : [];
   const rows = db
     .prepare(
       `SELECT kn.id AS chunk_id,
               kn.content AS content,
               kn.metadata_json ->> '$.parentId' AS parent_id,
-              kn.metadata_json ->> '$.chunkIndex' AS chunk_index
+              kn.metadata_json ->> '$.chunkIndex' AS chunk_index,
+              (${ACCESS_ORDER_EXPR}) AS sort_value
        FROM knowledge_nodes kn
        WHERE kn.source_type = 'document_chunk'
          AND ${cleanupEligibleNodeSql("kn.id")}
@@ -189,18 +254,25 @@ export function findChunkSummaryCandidates(
            SELECT 1 FROM chunk_summaries cs
            WHERE cs.parent_chunk_id = kn.id
          )
+         ${cursorFilter}
        ORDER BY ${ACCESS_ORDER_EXPR} ASC, kn.id ASC
        LIMIT ?`,
     )
-    .all(EXCLUDED_MEMORY_TYPE, atomicThreshold, batchSize) as ChunkRow[];
-
-  return rows.map((r) => ({
-    chunkId: r.chunk_id,
-    content: r.content,
-    parentId: r.parent_id,
-    chunkIndex: r.chunk_index,
-    atomics: readAtomics(db, r.chunk_id),
-  }));
+    .all(EXCLUDED_MEMORY_TYPE, atomicThreshold, ...cursorArgs, pageSize) as Array<{
+    chunk_id: number;
+    content: string;
+    parent_id: string;
+    chunk_index: number;
+    sort_value: number | null;
+  }>;
+  return rows.map((r) => {
+    if (r.sort_value === null) {
+      throw new Error(
+        `청크요약 후보: knowledge_nodes.id=${r.chunk_id} 의 접근 시각(last_accessed_at·created_at)을 읽을 수 없어 정렬 값을 만들 수 없음`,
+      );
+    }
+    return { ...r, id: r.chunk_id, sortValue: r.sort_value };
+  });
 }
 
 /**

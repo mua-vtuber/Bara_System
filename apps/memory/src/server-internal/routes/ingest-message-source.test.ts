@@ -11,6 +11,7 @@
  * OllamaVisionProvider 가 부른다. mock 0. 모든 메시지 삭제 뒤 계보 불변식 도우미를 부른다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -101,6 +102,7 @@ function makeHarness(opts: { caption?: boolean } = {}): Harness {
     };
   }
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
     assetStore: new AssetStore(dir), imageEmbedder, getSettings: () => settings,
   });

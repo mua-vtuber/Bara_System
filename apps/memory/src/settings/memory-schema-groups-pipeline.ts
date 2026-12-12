@@ -19,7 +19,17 @@ import { BACKFILL_RETRY_REQUIRED, extractorBackfillRetryProperties, visionBackfi
 import { EXTRACTOR_OUTPUT_LIMIT_REQUIRED, extractorOutputLimitProperties } from "./memory-schema-groups-extractor-output.ts";
 import { METADATA_INFER_OUTPUT_LIMIT_REQUIRED, metadataInferOutputLimitProperties } from "./memory-schema-groups-metadata-infer-output.ts";
 import { llmApiProviderFields } from "./memory-schema-groups-llm-providers.ts";
+import { aiRecordsProperties } from "./memory-schema-groups-ai-records.ts";
+import { conflictMergeAllocationProperties, conflictMergeStageProperties } from "./memory-schema-groups-conflict-merge.ts";
+import { MEMORY_DEFAULTS } from "./memory-defaults.ts";
+
+/** 배분 기본값 단일 출처(memory-defaults.ts) — 스키마는 숫자를 따로 적지 않는다. */
+const STAGE_ALLOCATION_DEFAULTS = MEMORY_DEFAULTS.cleanupDeepPass.budget.stageAllocation;
 import { LLM_PROVIDERS } from "../llm/provider-registry.ts";
+import { CONFLICT_JUDGE_AI_RECORDS_MODES } from "./memory-settings-slots.ts";
+
+/** 추출 공급자·모델 칸 설명 끝에 붙이는 문장 — 충돌 판정이 같은 슬롯을 쓴다(2026-12-08 단계 C 설계 16.10.8). */
+const CONFLICT_JUDGE_SLOT_NOTE = " 저장 뒤 충돌 판정도 이 설정(공급자·모델)을 쓰며, 바꾸면 서버를 다시 시작한 뒤 반영된다.";
 
 export const dbGroup = {
   type: "object",
@@ -85,7 +95,8 @@ export const llmGroup = {
           type: "string",
           title: "처리 방법",
           description:
-            "글 의미 추출에 사용할 실행 경로. 실행 가능: 서버 Ollama, LM Studio 같은 OpenAI-compatible 서버, Anthropic Claude·OpenAI GPT·Google Gemini API.",
+            "글 의미 추출에 사용할 실행 경로. 실행 가능: 서버 Ollama, LM Studio 같은 OpenAI-compatible 서버, Anthropic Claude·OpenAI GPT·Google Gemini API." +
+            CONFLICT_JUDGE_SLOT_NOTE,
           // graceful-degradation 정합 — 로컬 우선 default (사용자 결정 2026-06-01).
           // 사용자가 settings 파일에 저장한 provider 값은 deep merge 가 그대로 보존.
           default: "ollama",
@@ -103,7 +114,8 @@ export const llmGroup = {
           type: "string",
           title: "Ollama 모델",
           description:
-            "Ollama 로 호출할 모델 태그. 모듈이 설치된 모델 목록을 list-ollama-models 액션으로 자동 제안. default qwen3:4b-instruct (Apache 2.0·상업 안전·non-thinking). 옛 exaone3.5 가족은 NC(비상업) 라이선스라 외부 배포 default 에서 제거. thinking 변형 qwen3:4b (instruct 아님) 은 빈 응답 함정이라 쓰지 않는다.",
+            "Ollama 로 호출할 모델 태그. 모듈이 설치된 모델 목록을 list-ollama-models 액션으로 자동 제안. default qwen3:4b-instruct (Apache 2.0·상업 안전·non-thinking). 옛 exaone3.5 가족은 NC(비상업) 라이선스라 외부 배포 default 에서 제거. thinking 변형 qwen3:4b (instruct 아님) 은 빈 응답 함정이라 쓰지 않는다." +
+            CONFLICT_JUDGE_SLOT_NOTE,
           default: "qwen3:4b-instruct",
           "x-ui": {
             widget: "dynamic-enum",
@@ -123,7 +135,7 @@ export const llmGroup = {
         anthropicModel: {
           type: "string",
           title: "Claude 모델",
-          description: "Anthropic Claude API 호출에 쓸 모델 식별자.",
+          description: "Anthropic Claude API 호출에 쓸 모델 식별자." + CONFLICT_JUDGE_SLOT_NOTE,
           default: "claude-haiku-4-5",
         },
         openaiBaseUrl: {
@@ -138,7 +150,8 @@ export const llmGroup = {
           type: "string",
           title: "OpenAI 호환 모델",
           description:
-            "OpenAI-compatible /chat/completions 에 넘길 모델 식별자. LM Studio 에 설치된 모델 이름을 그대로 쓴다.",
+            "OpenAI-compatible /chat/completions 에 넘길 모델 식별자. LM Studio 에 설치된 모델 이름을 그대로 쓴다." +
+            CONFLICT_JUDGE_SLOT_NOTE,
           default: "qwen3:4b-instruct",
         },
         openaiApiKey: {
@@ -176,6 +189,16 @@ export const llmGroup = {
           description:
             "ollama 형식 강제(jsonSchema/jsonMode)를 켤지 정하는 토글. 현 운영 default 모델은 qwen3:4b-instruct (옛 exaone3.5:2.4b 에서 교체 — 2026-06-13 라이선스 정리). OFF 가 default 인데, qwen3:4b-instruct 에서 형식 강제 OFF 품질은 아직 재측정되지 않았다 (근거 미재확인 — 옛 exaone 2.4b 의 '형식 강제 OFF 가 정상 추출 8/8' 측정은 다른 모델 기준이다). 큰 모델(32B / instruct-2507)이 구조화 출력 보장을 필요로 할 때만 ON 으로 켠다. OFF 여도 응답이 깨지면 1회 재요청으로 안전망을 둔다.",
           default: false,
+        },
+        // 2026-12-08 단계 C 설계 16.10.6 — 충돌 판정이 AI 기록 문장을 이 슬롯의 LLM 에 보낼지.
+        conflictJudgeAiRecords: {
+          type: "string",
+          title: "충돌 판정에 AI 기록 보내기",
+          description:
+            "저장 뒤 충돌 판정이 AI 가 쓴 기록의 문장을 이 슬롯의 LLM 에 보낼지 정한다. auto: 서버 Ollama·OpenAI-compatible 서버면 보내고, 바깥 API(Anthropic·OpenAI·Gemini)면 AI 기록 재분해(extractor.aiRecords.decompose)가 켜져 있을 때만 보낸다(꺼져 있으면 지금은 바깥으로 나가지 않는 AI 기록 본문이 새로 나가지 않게). on: 늘 보낸다. off: 보내지 않는다. 보내지 않으면 AI 기록이 낀 쌍은 판정하지 않고 설정 화면에 그 수가 보인다. Ollama·OpenAI-compatible 주소를 남의 서버로 둔 경우는 가리지 못한다. 판정 때마다 읽어 재시작 없이 반영된다.",
+          default: CONFLICT_JUDGE_AI_RECORDS_MODES[0],
+          enum: CONFLICT_JUDGE_AI_RECORDS_MODES,
+          "x-ui": { widget: "select" },
         },
         // extractor-a1-2.4b-transition T1 (IN-1) — ollama 추출 호출 한도(ms).
         timeoutMs: {
@@ -527,8 +550,9 @@ export const extractorGroup = {
         "userBoostersEnabled",
       ] as const,
     },
+    ...aiRecordsProperties,
   },
-  required: ["regex"] as const,
+  required: ["regex", "aiRecords"] as const,
 } as const satisfies GroupSchema;
 
 export const metadataInferGroup = {
@@ -750,6 +774,8 @@ export const cleanupDeepPassGroup = {
     },
     // ── 항목·일정 자동 등록 손잡이 (2026-10-10 spec) — 스키마 조각은 별 파일 ──────
     entityRegister: entityRegisterSchemaBlock,
+    // ── 충돌 정리·중복 합치기 손잡이 (2026-12-08 단계 F 설계 5.2) — 스키마 조각은 별 파일 ──
+    ...conflictMergeStageProperties,
     // ── 관계 발굴 자동 반영 손잡이 (데이터 정리 AI 효율 가동 spec 5.B-2) ──────────
     //   요약 단계 안 관계 발굴이 confidence 임계를 넘긴 관계를 llm_relation 개념 엣지로
     //   자동 반영할지. relation_summaries 행은 이 값과 무관하게 항상 저장된다(정리 자산).
@@ -885,13 +911,13 @@ export const cleanupDeepPassGroup = {
           type: "object",
           title: "단계별 예산 배분 비율",
           description:
-            "각 예산 차원을 단계별로 나누는 비율. 다섯 값의 합이 1.0 이어야 하며, 어긋나면 설정 로드 시 loud fail 한다. 정규식 강화가 후보 폭주로 전 예산을 소진해 요약·사람 연결·렌즈 초안을 굶기는 것을 막는다. 잠정 값(DCL-6).",
+            "각 예산 차원을 단계별로 나누는 비율. 일곱 값의 합이 1.0 이어야 하며, 어긋나면 설정 로드 시 loud fail 한다. 한 단계가 후보 폭주로 전 예산을 소진해 다른 단계를 굶기는 것을 막는다. 꺼진 단계의 몫은 다른 단계로 넘어가지 않는다. 기본은 일곱 단계 균등(각 1/7).",
           properties: {
             regexStrengthen: {
               type: "number",
               title: "정규식 강화 배분",
-              description: "정규식 강화 단계 예산 비율. 잠정 0.2(DCL-6).",
-              default: 0.2,
+              description: "정규식 강화 단계 예산 비율. 기본 1/7(일곱 단계 균등).",
+              default: STAGE_ALLOCATION_DEFAULTS.regexStrengthen,
               minimum: 0,
               maximum: 1,
             },
@@ -899,28 +925,29 @@ export const cleanupDeepPassGroup = {
               type: "number",
               title: "요약·관계 배분",
               description:
-                "요약(관계 발굴 포함) 단계 예산 비율. 잠정 0.2(DCL-6).",
-              default: 0.2,
+                "요약(관계 발굴 포함) 단계 예산 비율. 기본 1/7(일곱 단계 균등).",
+              default: STAGE_ALLOCATION_DEFAULTS.summary,
               minimum: 0,
               maximum: 1,
             },
             personLink: {
               type: "number",
               title: "사람 연결 배분",
-              description: "사람 연결 단계 예산 비율. 잠정 0.2(DCL-6).",
-              default: 0.2,
+              description: "사람 연결 단계 예산 비율. 기본 1/7(일곱 단계 균등).",
+              default: STAGE_ALLOCATION_DEFAULTS.personLink,
               minimum: 0,
               maximum: 1,
             },
             lensDraft: {
               type: "number",
               title: "렌즈 초안 배분",
-              description: "렌즈 소비 단계 예산 비율. 잠정 0.2(DCL-6).",
-              default: 0.2,
+              description: "렌즈 소비 단계 예산 비율. 기본 1/7(일곱 단계 균등).",
+              default: STAGE_ALLOCATION_DEFAULTS.lensDraft,
               minimum: 0,
               maximum: 1,
             },
             entityRegister: entityRegisterAllocationSchema,
+            ...conflictMergeAllocationProperties,
           },
           required: [
             "regexStrengthen",
@@ -928,6 +955,8 @@ export const cleanupDeepPassGroup = {
             "personLink",
             "lensDraft",
             "entityRegister",
+            "conflictResolve",
+            "duplicateMerge",
           ] as const,
         },
       },
@@ -1042,9 +1071,18 @@ export const backupGroup = {
     retentionDays: {
       type: "number",
       title: "백업 보존일",
-      description: "N일 지난 백업 회차 자동 삭제.",
+      description: "N일 지난 백업 회차 자동 삭제. 단 아래 '최소 보관 개수'만큼의 검증된 최신 회차는 남긴다.",
       default: 7,
       minimum: 1,
+    },
+    minKeepCount: {
+      type: "integer",
+      title: "최소 보관 개수",
+      description:
+        "검증을 통과한 최신 회차를 이 개수만큼은 보존일이 지나도 지우지 않는다. 서버가 며칠 동안 백업에 실패해도 남은 회차가 0개가 되지 않게 한다. 검증된 회차가 하나도 없으면 옛 회차도 나이로 지우지 않는다.",
+      default: 3,
+      minimum: 1,
+      maximum: 30,
     },
     dir: {
       type: "string",

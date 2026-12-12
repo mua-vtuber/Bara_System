@@ -11,6 +11,7 @@
  * "관련-비중복"은 아래. 실측 여유가 커 q8 수치 흔들림에 흔들리지 않는다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -42,21 +43,18 @@ interface Harness {
 }
 
 /**
- * duplicateCheck 설정을 원하는 값으로 둔 harness. settings 미지정이면
- * getSettings 자체를 안 넘긴다 — 검사가 fail-safe 로 가동해야 한다.
+ * duplicateCheck 설정을 원하는 값으로 둔 harness. 미지정이면 기본 설정(검사 켜짐, 임계 -1 = 모델 연동)을
+ * 그대로 넘긴다. 설정 배선(getSettings) 없는 조립은 makeUnwiredHarness 가 따로 만든다(Bx1).
  */
-function makeHarness(duplicateCheck?: {
+function makeHarness(duplicateCheck: {
   enabled?: boolean;
   threshold?: number;
-}): Harness {
+} = {}): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   openDbs.push(db);
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  if (duplicateCheck === undefined) {
-    return { app: buildMemoryApi({ store, retriever, assembler }), db };
-  }
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   if (duplicateCheck.enabled !== undefined) {
     settings.writeGuard.duplicateCheck.enabled = duplicateCheck.enabled;
@@ -65,12 +63,21 @@ function makeHarness(duplicateCheck?: {
     settings.writeGuard.duplicateCheck.threshold = duplicateCheck.threshold;
   }
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,
     getSettings: () => settings,
   });
   return { app, db };
+}
+
+/** 설정 배선(getSettings) 없는 조립 — 저장 경로가 설정을 몰라 503 으로 멈추는지 본다(Bx1). */
+function makeUnwiredHarness(): Harness {
+  const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
+  openDbs.push(db);
+  const store = new SqliteMemoryStore(db, embedder);
+  return { app: buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() }), db };
 }
 
 function nodeCount(db: Database): number {
@@ -156,11 +163,14 @@ describe("POST /memories — 유사-중복 차단", () => {
     expect(nodeCount(h.db)).toBe(1);
   });
 
-  test("getSettings 미주입이어도 검사가 가동한다(fail-safe)", async () => {
-    const h = makeHarness();
-    await postMemory(h.app, { content: ORIGINAL });
-    const res = await postMemory(h.app, { content: NEAR_DUPLICATE });
-    expect(res.status).toBe(409);
+  // Bx1 — 예전에는 배선이 없으면 검사가 기본값으로 가동했다(409). 이제 POST /memories 는 설정
+  // extractor.aiRecords.decompose 를 모르면 아무것도 쓰지 않고 503 으로 멈춘다.
+  test("getSettings 미주입이면 검사 전에 503 으로 멈추고 저장 0", async () => {
+    const h = makeUnwiredHarness();
+    const res = await postMemory(h.app, { content: ORIGINAL });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain("extractor.aiRecords.decompose");
+    expect(nodeCount(h.db)).toBe(0);
   });
 });
 

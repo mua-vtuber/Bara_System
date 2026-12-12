@@ -14,6 +14,7 @@
  * 저장 라우트는 추출기 없이 plain 갈래라 LLM 을 부르지 않는다. 모든 제거 뒤 계보 불변식 도우미를 부른다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -28,6 +29,11 @@ import type { MemoryRevision } from "../../memory/types.ts";
 import { buildMemoryApi } from "../../server.ts";
 import { lineageOrphans } from "../../test-utils/lineage-invariant.ts";
 import { MESSAGE_EDIT_SPLIT_REASON_PREFIX } from "./memories-edit-split.ts";
+import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 const AUTHOR = "owner";
 const DISCORD = "discord";
@@ -55,7 +61,7 @@ afterEach(() => {
 function makeHarness(): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
-  const app = buildMemoryApi({ store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings });
   const h = { app, db };
   harnesses.push(h);
   return h;

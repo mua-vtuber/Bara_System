@@ -21,6 +21,7 @@ import { openMemoryDatabase } from "../db/migrations.ts";
 import { SqliteMemoryStore } from "../db/store.ts";
 import {
   applyExtractedMetadata,
+  isExplicitPlaceMention,
   MENTION_PERSON_RELATION,
 } from "./metadata-apply.ts";
 import type { ExtractedItem } from "./extractor.ts";
@@ -372,17 +373,42 @@ describe("applyExtractedMetadata", () => {
     expect(rB.personIds).toEqual([minsu.personId]);
   });
 
-  test("eventDateText 없어도 content 정규식 1단으로 event_at 잡음", async () => {
-    const nodeId = await store.addNode({
-      content: "2026년 3월 5일에 회의했다.",
-    });
-    const item = baseItem({ content: "2026년 3월 5일에 회의했다." });
+  // 2026-12-08 단계 B 설계 4.2 5번 — 옛 기대("토막 없이도 본문 전체를 훑어 2026-03-05 를 채운다")를
+  // 뒤집었다. 토막이 없으면 본문의 아무 날짜나 사건 날짜로 쓰지 않는다.
+  test("날짜 토막이 없으면 본문 날짜로 채우지 않는다", async () => {
+    const content = "2026년 5월 12일 계약 메모를 정리했다";
+    const nodeId = await store.addNode({ content });
+    const item = baseItem({ content });
 
     const result = await applyExtractedMetadata(store, { nodeId, item, now });
 
-    const node = await store.getNode(nodeId);
-    expect(node!.eventAt).toBe("2026-03-05");
-    expect(result.eventAtApplied).toBe("2026-03-05");
+    expect((await store.getNode(nodeId))!.eventAt).toBeNull();
+    expect(result.eventAtApplied).toBeNull();
+  });
+
+  test("본문에 없는 환산 토막은 버린다", async () => {
+    // 모델이 본문의 "2026년 5월 12일" 을 "2026-05-12" 로 바꿔 넣었다. 그 토막은 본문에 없어 버리고,
+    // 본문을 다시 훑지도 않는다 — 옛 동작은 본문에서 2026-05-12 를 찾아 채웠다.
+    const content = "2026년 5월 12일 계약 메모를 정리했다";
+    const nodeId = await store.addNode({ content });
+    const item = baseItem({ content, eventDateText: "2026-05-12" });
+
+    const result = await applyExtractedMetadata(store, { nodeId, item, now });
+
+    expect((await store.getNode(nodeId))!.eventAt).toBeNull();
+    expect(result.eventAtApplied).toBeNull();
+  });
+
+  test("상대 날짜는 now 기준", async () => {
+    const nodeId = await store.addNode({ content: "내일 창고 정리를 한다" });
+    const result = await applyExtractedMetadata(store, {
+      nodeId,
+      item: baseItem({ content: "내일 창고 정리를 한다", eventDateText: "내일" }),
+      now: new Date("2026-11-30T10:00:00+09:00"),
+    });
+
+    expect(result.eventAtApplied).toBe("2026-12-01");
+    expect((await store.getNode(nodeId))!.eventAt).toBe("2026-12-01");
   });
 
   test("eventDateText 우선 — content 에 포함된 토막은 먼저 쓴다", async () => {
@@ -569,4 +595,20 @@ describe("applyExtractedMetadata", () => {
       .get(id) as { metadata_json: string };
     expect(JSON.parse(row.metadata_json).fieldSources.event_at).toBe("system");
   });
+});
+
+// 2026-12-08 단계 B 설계 4.3 — 장소 표지 표(순수). "에"·"로" 만으로는 장소가 아니다.
+describe("isExplicitPlaceMention 표", () => {
+  const rows: ReadonlyArray<{ place: string; content: string; expected: boolean }> = [
+    { place: "카페", content: "카페에서 공부했다", expected: true },
+    { place: "회의", content: "회의에 늦었다", expected: false },
+    { place: "부산", content: "부산에 갔다", expected: true },
+    { place: "부산", content: "부산으로 이사해 살았다", expected: false },
+    { place: "서울", content: "장소: 서울", expected: true },
+  ];
+  for (const row of rows) {
+    test(`place ${row.place}, 본문 "${row.content}" → ${row.expected ? "채움" : "안 채움"}`, () => {
+      expect(isExplicitPlaceMention(row.content, row.place)).toBe(row.expected);
+    });
+  }
 });

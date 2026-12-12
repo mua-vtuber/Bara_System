@@ -114,6 +114,13 @@ describe("pickGraphSeeds (pure)", () => {
 
 // ── End-to-end retrieval ────────────────────────────────────────────────
 
+/**
+ * "두 번 검색해도 점수가 같다" 를 보는 시험의 기준 시각. D2 부터 최근성은 실제 시각으로 계산돼
+ * (옛 해석은 방금 저장한 글을 9시간 미래로 읽어 늘 1.0 이었다) 두 검색 사이 몇 ms 동안에도 점수가
+ * 1e-10 쯤 줄어든다. 검색기에 같은 기준 시각(RetrieveOptions.now)을 넣어 그 차이를 없앤다.
+ */
+const FIXED_NOW = new Date("2030-01-01T00:00:00Z");
+
 describe("HybridRetriever.retrieve — end-to-end", () => {
   let db: Database;
   let store: SqliteMemoryStore;
@@ -262,7 +269,7 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
     );
   });
 
-  test("touchNodesBatch fires on returned nodes (access_count updated)", async () => {
+  test("검색기는 DB 에 쓰지 않는다 — 돌려준 노드도 access_count 가 그대로(접근 갱신은 서버 응답 단계 몫)", async () => {
     const id = await store.addNode({ content: "방문 추적 대상 메모" });
     const before = await store.getNode(id);
     expect(before!.accessCount).toBe(0);
@@ -271,7 +278,8 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
     expect(results.length).toBeGreaterThanOrEqual(1);
 
     const after = await store.getNode(id);
-    expect(after!.accessCount).toBe(1);
+    expect(after!.accessCount).toBe(0);
+    expect(after!.lastAccessedAt).toBe(before!.lastAccessedAt);
   });
 
   test("limit option caps result length", async () => {
@@ -287,10 +295,12 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
     // 단순 `rrf + recency + importance + mentionBoost` 수식을 전체 blend 수식으로
     // 갱신. 비-중립 상수(예: blend 0.7/0.3)에서도 단언이 유효하게 된다.
     //
-    // finalScore 수식(T4 강도-반영 정밀 재채점 가산 항 포함):
-    //   blended = RRF_BLEND_WEIGHT × boostedRrf
-    //           + BM25_CROSS_WEIGHT × bm25Cross
-    //           + precisionStrength            (T4 — λ × 보정 강도 결합값)
+    // finalScore 수식(T4 강도-반영 정밀 재채점 가산 항 포함, D2 관련도 눈금):
+    //   relevance = RRF_BLEND_WEIGHT × boostedRrf
+    //             + BM25_CROSS_WEIGHT × bm25Cross
+    //             + precisionStrength          (T4 — λ × 보정 강도 결합값)
+    //   relevanceScaled = relevance / (이 질의 후보 중 relevance 최댓값)
+    //   blended = relevanceScaled
     //           + W_RECENCY × recency
     //           + W_IMPORTANCE × importance
     //           + mentionBoost
@@ -298,10 +308,15 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
     const id = await store.addNode({ content: "확인용 한 줄 메모" });
     const results = await retriever.retrieve("확인");
     const r = results.find((rs) => rs.node.id === id)!;
-    const expectedBlended =
+    const expectedRelevance =
       RRF_BLEND_WEIGHT * r.components.boostedRrf +
       BM25_CROSS_WEIGHT * r.components.bm25Cross +
-      r.components.precisionStrength +
+      r.components.precisionStrength;
+    expect(r.components.relevance).toBeCloseTo(expectedRelevance, 12);
+    const maxRelevance = Math.max(...results.map((rs) => rs.components.relevance));
+    expect(r.components.relevanceScaled).toBeCloseTo(expectedRelevance / maxRelevance, 12);
+    const expectedBlended =
+      r.components.relevanceScaled +
       W_RECENCY * r.components.recency +
       W_IMPORTANCE * r.components.importance +
       r.components.mentionBoost;
@@ -349,8 +364,8 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
     for (let i = 0; i < 5; i++) {
       await store.addNode({ content: `메모 ${i} — 커피 카페 키워드` });
     }
-    const a = await retriever.retrieve("커피", { limit: 5 });
-    const b = await retriever.retrieve("커피", { limit: 5 });
+    const a = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
+    const b = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
     expect(a.length).toBe(b.length);
     expect(a.length).toBeGreaterThan(0);
     for (let i = 0; i < a.length; i++) {
@@ -429,8 +444,8 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
         eventAt: `2026-05-${10 + i}`,
       });
     }
-    const a = await retriever.retrieve("커피", { limit: 5 });
-    const b = await retriever.retrieve("커피", { limit: 5 });
+    const a = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
+    const b = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
     expect(a.length).toBe(b.length);
     expect(a.length).toBeGreaterThan(0);
     for (let i = 0; i < a.length; i++) {
@@ -460,8 +475,8 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
       const nid = await store.addNode({ content: `메모 ${i} — 커피 카페 키워드` });
       if (i % 2 === 0) await store.setPlace(nid, "강남 A마트", "direct");
     }
-    const a = await retriever.retrieve("커피", { limit: 5 });
-    const b = await retriever.retrieve("커피", { limit: 5 });
+    const a = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
+    const b = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
     expect(a.length).toBe(b.length);
     expect(a.length).toBeGreaterThan(0);
     for (let i = 0; i < a.length; i++) {
@@ -487,10 +502,11 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
     await store.setPlace(placeNode, "강남 A마트", "direct");
     const plainNode = await store.addNode({ content: "지난주에 본 영화 메모 2" });
 
-    const without = await retriever.retrieve("영화", { limit: 10 });
+    const without = await retriever.retrieve("영화", { limit: 10, now: FIXED_NOW });
     const withPlace = await retriever.retrieve("영화", {
       limit: 10,
       placeValue: "강남",
+      now: FIXED_NOW,
     });
 
     // 소프트라 두 글 모두 양쪽 결과에 살아남는다(탈락 0).
@@ -524,8 +540,8 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
       const nid = await store.addNode({ content: `메모 ${i} — 커피 카페 키워드` });
       if (i % 2 === 0) await store.setPlace(nid, "강남 A마트", "direct");
     }
-    const a = await retriever.retrieve("커피", { limit: 5 });
-    const b = await retriever.retrieve("커피", { limit: 5 });
+    const a = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
+    const b = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
     expect(a.length).toBe(b.length);
     expect(a.length).toBeGreaterThan(0);
     for (let i = 0; i < a.length; i++) {
@@ -551,8 +567,8 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
       const cid = await store.findOrCreateTagConcept("만화");
       if (i % 2 === 0) await store.addNodeConceptEdge(nid, cid, "tag", "user_input", nid);
     }
-    const a = await retriever.retrieve("커피", { limit: 5 });
-    const b = await retriever.retrieve("커피", { limit: 5 });
+    const a = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
+    const b = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
     expect(a.length).toBe(b.length);
     expect(a.length).toBeGreaterThan(0);
     for (let i = 0; i < a.length; i++) {
@@ -603,86 +619,94 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
   // 회귀 0 핵심: 두 엔티티 채널·memory_type 미지정 + 빈 엔티티 색인이면 후보 수·
   // 최종 순위·점수가 도입 전과 byte 동일해야 한다(빈 ranking 배열 = 수학적 동일).
 
-  test("회귀 0 — 엔티티 색인이 비고 project/person/memoryType 미지정이면 결과·점수가 두 번 검색에서 동일", async () => {
+  test("회귀 0 — 엔티티 색인이 비고 person/memoryType 미지정이면 결과·점수가 두 번 검색에서 동일", async () => {
     // 프로젝트·사람을 한 건도 안 만든 코퍼스(엔티티 색인 빈 상태). 두 새 채널이
     // 빈 배열을 내므로 RRF 안 0 기여 → 같은 검색을 두 번 돌려도 결과·순서·점수 동일.
     for (let i = 0; i < 5; i++) {
       await store.addNode({ content: `메모 ${i} — 커피 카페 키워드` });
     }
-    const a = await retriever.retrieve("커피", { limit: 5 });
-    const b = await retriever.retrieve("커피", { limit: 5 });
+    const a = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
+    const b = await retriever.retrieve("커피", { limit: 5, now: FIXED_NOW });
     expect(a.length).toBe(b.length);
     expect(a.length).toBeGreaterThan(0);
     for (let i = 0; i < a.length; i++) {
       expect(a[i]!.node.id).toBe(b[i]!.node.id);
       expect(a[i]!.score).toBeCloseTo(b[i]!.score, 10);
     }
-    // 엔티티 채널이 빈 상태라 어떤 결과에도 project·person 출처가 붙지 않는다.
+    // 사람 색인이 빈 상태라 어떤 결과에도 person 출처가 붙지 않는다.
     for (const r of a) {
-      expect(r.sources).not.toContain("project");
       expect(r.sources).not.toContain("person");
     }
   });
 
-  test("프로젝트 채널 — 프로젝트 이름 검색이 그 프로젝트의 글을 후보로 끌어온다", async () => {
+  // 작업 D1d — 프로젝트는 범위(scope)이지 검색 신호가 아니다. 프로젝트 통로가 없어져
+  // 프로젝트 이름 질의가 그 프로젝트의 무관 글(자기 글·atomic 자식·참여자 글)을 후보로
+  // 넣지 않는다. 작은 코퍼스에서는 vector 통로가 모든 글을 돌려주므로 vector 를 끄고
+  // 다른 통로(fts·graph·concept·imageVec·person)로 들어오는지를 본다.
+  const MASK_WITHOUT_VECTOR = {
+    vector: false,
+    fts: true,
+    graph: true,
+    concept: true,
+    imageVec: true,
+    person: true,
+  } as const;
+
+  test("프로젝트 이름 검색이 그 프로젝트의 무관 글·atomic 자식·참여자 글을 끌어오지 않는다(D1d)", async () => {
     const prj = await store.findOrCreateProject({
       name: "바라시스템연구",
       summary: "어디든 붙는 메모리 모듈",
     });
-    // 검색어(프로젝트 이름)와 글자·의미가 모두 무관한 글 — project_id 로만 이어진다.
+    await store.applyProjectEmbedding(prj.projectId);
+    const person = await store.findOrCreatePerson({
+      displayName: "참여개발자",
+      userId: "u_part",
+    });
+    await store.addProjectPersonEdge(prj.projectId, person.personId, "creator", "user_input", null);
+    // 셋 다 검색어(프로젝트 이름)와 글자·의미가 무관하다 — project_id·참여 관계로만 이어진다.
     const linked = await store.addNode({
       content: "회의 메모: 자정 라이브 일정 점검",
       project_id: prj.projectId,
-    });
-    // 노이즈 — 검색어와 무관.
-    for (let i = 0; i < 3; i++) {
-      await store.addNode({ content: `노이즈 ${i} 산악 자전거 등산` });
-    }
-
-    const results = await retriever.retrieve("바라시스템연구");
-    const linkedResult = results.find((r) => r.node.id === linked);
-    expect(linkedResult).toBeDefined();
-    expect(linkedResult!.sources).toContain("project");
-  });
-
-  test("프로젝트 채널 — project_id 붙은 llm_extract atomic 자식도 회수한다", async () => {
-    const prj = await store.findOrCreateProject({
-      name: "원자기억프로젝트",
-      summary: "atomic child retrieval",
     });
     const atomicChild = await store.addNode({
       content: "검색어와 무관한 atomic child 내용",
       sourceType: "llm_extract",
       project_id: prj.projectId,
     });
+    const personArticle = await store.addNode({ content: "주말에 등산을 다녀왔다 기록" });
+    await store.addNodePersonEdge(personArticle, person.personId, "mentions", "user_input", personArticle);
 
-    const results = await retriever.retrieve("원자기억프로젝트");
-    const found = results.find((r) => r.node.id === atomicChild);
-    expect(found).toBeDefined();
-    expect(found!.node.sourceType).toBe("llm_extract");
-    expect(found!.sources).toContain("project");
+    const results = await retriever.retrieve("바라시스템연구", {
+      channelMask: MASK_WITHOUT_VECTOR,
+    });
+    const ids = results.map((r) => r.node.id);
+    expect(ids).not.toContain(linked);
+    expect(ids).not.toContain(atomicChild);
+    expect(ids).not.toContain(personArticle);
   });
 
-  test("프로젝트 채널 — 참여자 글도 프로젝트 검색으로 합류한다", async () => {
-    const prj = await store.findOrCreateProject({ name: "협업프로젝트연구" });
+  test("사람 이름 검색은 그 사람의 글만 끌어오고, 참여 프로젝트의 아무 글은 끌어오지 않는다(D1d)", async () => {
+    const prj = await store.findOrCreateProject({ name: "화분물주기도구" });
     const person = await store.findOrCreatePerson({
-      displayName: "참여개발자",
-      userId: "u_part",
+      displayName: "한도윤기록자",
+      userId: "u_han",
     });
-    await store.addProjectPersonEdge(prj.projectId, person.personId, "creator", "user_input", null);
-    // 참여자의 글 — node_person_edges 로만 이어진다(글 내용은 검색어와 무관).
-    const personArticle = await store.addNode({
-      content: "주말에 등산을 다녀왔다 기록",
+    await store.addProjectPersonEdge(prj.projectId, person.personId, "participant", "user_input", null);
+    const own = await store.addNode({ content: "어제 본 영화가 인상 깊었다 메모" });
+    await store.addNodePersonEdge(own, person.personId, "mentions", "user_input", own);
+    // 그 사람이 참여한 프로젝트의 글이지만 사람과 직접 이어지지 않은 글.
+    const projectOnly = await store.addNode({
+      content: "자전거 체인 기름칠 순서",
+      project_id: prj.projectId,
     });
-    await store.addNodePersonEdge(personArticle, person.personId, "mentions", "user_input", personArticle);
-    for (let i = 0; i < 3; i++) {
-      await store.addNode({ content: `노이즈 ${i} 무관한 잡담 메모` });
-    }
 
-    const results = await retriever.retrieve("협업프로젝트연구");
-    const found = results.find((r) => r.node.id === personArticle);
+    const results = await retriever.retrieve("한도윤기록자", {
+      channelMask: MASK_WITHOUT_VECTOR,
+    });
+    const found = results.find((r) => r.node.id === own);
     expect(found).toBeDefined();
-    expect(found!.sources).toContain("project");
+    expect(found!.sources).toContain("person");
+    expect(results.map((r) => r.node.id)).not.toContain(projectOnly);
   });
 
   test("사람 채널 — 사람 이름 검색이 그 사람의 글을 후보로 끌어온다", async () => {
@@ -752,42 +776,6 @@ describe("HybridRetriever.retrieve — end-to-end", () => {
     expect(ids).toContain(ep);
     expect(ids).not.toContain(ins);
     expect(ids).not.toContain(ft);
-  });
-
-  test("channelMask.project=false 면 그 글에 project 출처가 안 붙는다(프로젝트 후보 격리)", async () => {
-    const prj = await store.findOrCreateProject({ name: "끄기검증프로젝트" });
-    const linked = await store.addNode({
-      content: "회의 메모: 자정 라이브 일정 점검",
-      project_id: prj.projectId,
-    });
-    for (let i = 0; i < 3; i++) {
-      await store.addNode({ content: `노이즈 ${i} 산악 자전거 등산` });
-    }
-
-    // 작은 코퍼스라 vector 채널이 모든 글을 top-K 로 회수한다 — 그래서 노드 등장
-    // 자체가 아니라 *출처(sources)* 로 채널 격리를 검증한다. 켜면 project 출처가
-    // 붙고, 끄면 같은 노드에 project 출처가 사라진다(다른 채널로는 여전히 등장 가능).
-    const on = await retriever.retrieve("끄기검증프로젝트");
-    const onResult = on.find((r) => r.node.id === linked);
-    expect(onResult).toBeDefined();
-    expect(onResult!.sources).toContain("project");
-
-    const off = await retriever.retrieve("끄기검증프로젝트", {
-      channelMask: {
-        vector: true,
-        fts: true,
-        graph: true,
-        concept: true,
-        imageVec: true,
-        project: false,
-        person: true,
-      },
-    });
-    const offResult = off.find((r) => r.node.id === linked);
-    // 프로젝트 채널을 끄면 그 노드에 project 출처가 더는 안 붙는다(후보 격리).
-    if (offResult) {
-      expect(offResult.sources).not.toContain("project");
-    }
   });
 });
 
@@ -1018,6 +1006,46 @@ describe("HybridRetriever.reloadSynonymDict — 사전 교체 즉시 반영", ()
     const catHit = cat.find((r) => r.node.id === nyangId);
     if (catHit) {
       expect(catHit.sources).not.toContain("fts");
+    }
+  });
+});
+
+describe("HybridRetriever.retrieve — 모든 후보의 질의 cosine(relevanceCosine, 작업 D1b)", () => {
+  let db: Database;
+  let store: SqliteMemoryStore;
+  let retriever: HybridRetriever;
+
+  beforeEach(() => {
+    db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
+    store = new SqliteMemoryStore(db, embedder);
+    retriever = new HybridRetriever(store, embedder);
+  });
+  afterEach(() => { db.close(); });
+
+  test("벡터 통로 밖 후보도 숫자를 받고, 통로 안 후보는 vectorRawCosine 과 같다", async () => {
+    await store.addNode({ content: "철수는 커피를 좋아한다" });
+    await store.addNode({ content: "커피 머신 청소를 미뤘다" });
+    await store.addNode({ content: "에스프레소 원두를 새로 샀다" });
+    await store.addNode({ content: "오늘 비가 왔다" });
+
+    // 벡터 통로를 1칸으로 좁혀 나머지 후보가 글자 통로로만 들어오게 한다.
+    const narrow = await retriever.retrieve("커피", { vectorK: 1 });
+    const outside = narrow.filter((r) => r.components.vectorRawCosine === undefined);
+    expect(outside.length).toBeGreaterThan(0);
+    for (const r of narrow) {
+      expect(typeof r.components.relevanceCosine).toBe("number");
+      if (r.components.vectorRawCosine !== undefined) {
+        expect(r.components.relevanceCosine).toBe(r.components.vectorRawCosine);
+      }
+    }
+
+    // 계산한 값이 벡터 통로(vec0 cosine 거리)가 재는 값과 같은 척도인지 — 통로를 넓혀 같은 후보를 다시 본다.
+    const wide = await retriever.retrieve("커피", { vectorK: 20 });
+    const wideById = new Map(wide.map((r) => [r.node.id, r] as const));
+    for (const r of outside) {
+      const fromChannel = wideById.get(r.node.id)?.components.vectorRawCosine;
+      expect(fromChannel).toBeDefined();
+      expect(r.components.relevanceCosine!).toBeCloseTo(fromChannel!, 5);
     }
   });
 });

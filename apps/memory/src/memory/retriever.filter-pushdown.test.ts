@@ -340,7 +340,10 @@ describe("통과 집합 적응형 공급 — searchByVectorRaw 갈래 (T4 재판
              WHERE embedding MATCH ? ORDER BY distance LIMIT ?`,
         )
         .all(query, 20) as Array<{ node_id: number; distance: number }>
-    ).map((r) => ({ nodeId: r.node_id, distance: r.distance }));
+    )
+      .map((r) => ({ nodeId: r.node_id, distance: r.distance }))
+      // 거리가 같은 후보는 노드 번호 오름차순 — searchByVectorRaw 가 질의 결과를 이렇게 고정한다(D1a).
+      .sort((a, b) => a.distance - b.distance || a.nodeId - b.nodeId);
     expect(viaFn).toEqual(direct);
   });
 });
@@ -384,12 +387,14 @@ describe("전역 변형 필터 = 후보형 짝 동치 (T4)", () => {
     );
   });
 
-  test("dateRange — 전역 변형은 상한 없이 겹치는 전부를 낸다", () => {
+  test("dateRange — 전역 변형은 상한 없이 맞는 전부를 낸다(두 기준 모두)", () => {
     const since = "2026-01-01";
     const until = "2026-12-31";
-    expect([...selectAllNodeIdsByDateRange(db, since, until)].sort()).toEqual(
-      [...filterNodeIdsByDateRange(db, ids, since, until)].sort(),
-    );
+    for (const basis of ["event", "event_or_saved"] as const) {
+      expect([...selectAllNodeIdsByDateRange(db, since, until, basis)].sort()).toEqual(
+        [...filterNodeIdsByDateRange(db, ids, since, until, basis)].sort(),
+      );
+    }
   });
 
   test("전역 memory_type 조회는 커버링 색인을 탄다(전수 스캔 아님)", () => {

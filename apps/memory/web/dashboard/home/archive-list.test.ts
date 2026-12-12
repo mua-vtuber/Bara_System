@@ -66,7 +66,7 @@ test("두 복구의 목록 갱신 응답이 역전되어도 최신 총개수를 
   globalThis.fetch = (async (input, init) => {
     const path = String(input);
     if (path.includes("/dashboard/sse-token")) return Response.json({token: "fixture"});
-    if (init?.method === "POST") return Response.json({restored: true});
+    if (init?.method === "POST") return Response.json({restored: {id: 1}, warnings: []});
     if (path.includes("limit=1")) return await new Promise<Response>(resolve => counts.push(resolve));
     return Response.json({archive: [{id: 2, content: "두 번째"}, {id: 1, content:"첫 번째"}], total:2, nextCursor:null});
   }) as typeof fetch;

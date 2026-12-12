@@ -12,6 +12,7 @@
  *  - 문서 노드, 이미지 자산 노드: 입력 통로·작성자의 직접 저장 행.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -35,6 +36,7 @@ import { HybridRetriever } from "../../memory/retriever.ts";
 import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import { buildMemoryApi } from "../../server.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const EXTRACTION_MODEL = "source-channels-fixture";
 const PLATFORM = "discord";
@@ -78,7 +80,7 @@ beforeEach(() => {
   });
   extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: `http://127.0.0.1:${llm.port}`, model: EXTRACTION_MODEL }),
-    store, embedder, { duplicateSim: 0.999, minImportance: 0 },
+    store, embedder, { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.999, minImportance: 0 },
   );
 });
 
@@ -90,6 +92,7 @@ afterEach(() => {
 
 function buildApp(imageEmbedder?: ImageEmbedder): Hono {
   return buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
     extractor, assetStore: new AssetStore(dir), getSettings: () => settings,
     ...(imageEmbedder !== undefined ? { imageEmbedder } : {}),

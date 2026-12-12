@@ -5,6 +5,7 @@
  * postIngest)을 이 파일로 옮겼다. 시험은 하나도 빼거나 바꾸지 않았고, 각 파일이 자기 bge-m3 임베더를 적재한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "./test-utils/cleanup-schedule.ts";
 import {
   afterEach,
   beforeAll,
@@ -74,6 +75,7 @@ function startCore(settings = getMemorySettings("/nonexistent-default-apiclient-
   const store = new SqliteMemoryStore(db, embedder);
   const sseTokens = new SseTokenStore(join(dir, "tokens.json"));
   const app = buildMemoryApi(withDocumentOcrRuntime({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
@@ -430,6 +432,7 @@ describe("MemoryApiClient.postIngest → POST /ingest", () => {
     const assetStore = new AssetStore(assetDir);
     const settings = getMemorySettings("/nonexistent-default-apiclient-ingest", "/nonexistent-default-apiclient-ingest.secrets.json");
     const app = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever,
       assembler,

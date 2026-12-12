@@ -20,6 +20,30 @@ export const BACKUP_LABELS = {
   roundsPrefix: "보관 회차",
   /** 회차 이력이 하나도 없을 때. */
   noHistory: "이력 없음",
+  /** 백업이 꺼져 있을 때(backup.enabled=false). */
+  disabled: "정기 백업 꺼짐 (backup.enabled=false)",
+  /** 최신 검증 회차 접두. */
+  latestVerifiedPrefix: "최신 검증 회차",
+  /** 검증된 회차가 하나도 없을 때. */
+  noVerified: "검증된 회차 없음",
+  /** 보관 회차 중 검증된 수 접미 — "검증 N건". */
+  verifiedCountPrefix: "검증",
+  /** 연속 실패 접두. */
+  consecutiveFailuresPrefix: "연속 실패",
+  /** 연속 실패 횟수 단위. */
+  failureUnit: "회",
+  /** 마지막 실패 접두. */
+  lastFailurePrefix: "마지막 실패",
+  /** 실패 단계 접두. */
+  failureStagePrefix: "단계",
+  /** 백업 건강 기록 파일을 읽지 못함 접두. */
+  healthErrorPrefix: "건강 기록 오류",
+  /** 이번 가동에서 건강 기록을 쓰지 못함 접두. */
+  healthWriteErrorPrefix: "건강 기록 쓰기 실패",
+  /** 최신 검증 회차에서 상해 빠진 첨부 경고 접두(문장은 서버가 짓는다). */
+  corruptAssetsPrefix: "빠진 첨부",
+  /** 성공한 회차가 남긴 경고 접두(마지막 백업 줄). */
+  warningPrefix: "경고",
   /** 다운로드 버튼 라벨. */
   downloadBtn: "백업 다운로드",
   /** 다운로드 진행 중 버튼 라벨. */

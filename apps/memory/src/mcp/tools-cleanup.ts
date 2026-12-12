@@ -7,17 +7,17 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { EXTERNAL_CANDIDATE_STAGES } from "../server-internal/cleanup-external/stage-map.ts";
+import { EXTERNAL_NODE_IDS_MAX, listExternalCandidates } from "../server-internal/cleanup-external/candidates.ts";
 import {
   CleanupExternalDisabledError,
   CleanupExternalInputError,
-  EXTERNAL_NODE_IDS_MAX,
-  listExternalCandidates,
-} from "../server-internal/cleanup-external/candidates.ts";
+} from "../server-internal/cleanup-external/external-common.ts";
 import {
   reportExternalNoFinding,
   submitExternalProposal,
 } from "../server-internal/cleanup-external/proposals.ts";
 import { ENTITY_REGISTER_KIND } from "../memory/cleanup-deep-pass/entity-register/constants.ts";
+import { CONFLICT_RESOLVE_KIND, MEMORY_MERGE_KIND } from "../server-internal/cleanup-external/conflict-merge-payload.ts";
 import { TOOL_DESCRIPTIONS, CLEANUP_LIST_CANDIDATES_READ_ONLY } from "./descriptions.ts";
 import { TOOL_ANNOTATIONS } from "./annotations.ts";
 import { toolError, toolJson, type McpToolContext } from "./server.ts";
@@ -39,7 +39,11 @@ export const PROPOSAL_PAYLOAD_DESCRIPTION =
   "personLink: {nodeId, personId} - nodeId must equal targetKey, personId an existing person id. " +
   "lensDraft: {typeName, entityId, values: {columns, labels, relations, metadata}} - " +
   "typeName and entityId must match targetKey, each values part an object; " +
-  "the server ignores relations and metadata.";
+  "the server ignores relations and metadata. " +
+  "conflictResolve: {decision, reason} as shared.instruction asks; " +
+  "duplicateMerge: {survivorId, reason}, survivorId one of the pair's ids. " +
+  "For both, pairKey, the two ids, fingerprintGuard and similarity are filled by the server from targetKey and the current memories; " +
+  "a different id is rejected and a revision that no longer matches returns STALE_CANDIDATE.";
 
 /**
  * SubmitProposalOutcome / NoFindingOutcome 의 httpStatus(REST 라우트 계약) 를 도구
@@ -97,7 +101,7 @@ export function registerCleanupTools(server: McpServer, ctx: McpToolContext): vo
       annotations: TOOL_ANNOTATIONS.cleanup_submit_proposal,
       inputSchema: {
         // metadata_fill 은 외부 통로가 없어(stage-map.ts 대응 stage 부재) 항상 400 이라 열거하지 않는다.
-        kind: z.enum(["person_link", "regex_pattern_add", "lens_draft", ENTITY_REGISTER_KIND]),
+        kind: z.enum(["person_link", "regex_pattern_add", "lens_draft", ENTITY_REGISTER_KIND, CONFLICT_RESOLVE_KIND, MEMORY_MERGE_KIND]),
         payload: z.record(z.string(), z.unknown()).describe(PROPOSAL_PAYLOAD_DESCRIPTION),
         candidate: z.object({
           stage: STAGE_ENUM,

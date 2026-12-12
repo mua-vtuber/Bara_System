@@ -20,6 +20,7 @@
  * CRUD 직후 validate(자가 검증) + activePatterns/activeBoosters 가 즉시 갱신된다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -80,6 +81,7 @@ function makeHarness(withRepo = true): Harness {
     langs: ["ko"],
   });
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,
@@ -163,6 +165,24 @@ describe("POST /api/regex/validate", () => {
     expect(nodeCount(h.db)).toBe(before);
   });
 
+  test("두 문장 입력 — 가산 단어가 다른 문장에 있어도 matches[].score 는 그 양식 점수", async () => {
+    // 첫 문장: decision_ko_007(양식 3) + 가산 앞으로·확정(+6). 둘째 문장: decision_ko_006(양식 3),
+    // 가산 단어 없음. 가산은 문장마다 따로 세므로(2026-12-08 단계 B 설계 2.2) 둘째 매치의 점수는
+    // 입력 전체 가산 합(6)을 뺀 -3 이 아니라 양식 점수 3 이다.
+    const r = await req(h, "POST", "/api/regex/validate", {
+      input_text: "앞으로 확정 사항이 많다. RRF 합산 방식을 채택했어",
+    });
+    expect(r.status).toBe(200);
+    const byId = new Map<string, any>(r.json.matches.map((m: any) => [m.pattern_id, m]));
+    expect([...byId.keys()].sort()).toEqual(["decision_ko_006", "decision_ko_007"]);
+    expect(byId.get("decision_ko_006").score).toBe(3);
+    expect(byId.get("decision_ko_007").score).toBe(3);
+    // 입력 전체 가산 목록에는 첫 문장의 두 단어가 다 든다.
+    expect(r.json.boosters_hit.map((b: any) => b.word).sort()).toEqual(["앞으로", "확정"]);
+    // 최종 점수 = 가장 높은 후보(첫 문장) 3 + 6.
+    expect(r.json.final_score).toBe(9);
+  });
+
   test("ignore 입력(점수 ≤2) → decision=ignore + would_save_metadata 빈 객체 + 저장 0", async () => {
     const before = nodeCount(h.db);
     const r = await req(h, "POST", "/api/regex/validate", {
@@ -181,7 +201,7 @@ describe("POST /api/regex/validate", () => {
     const store = new SqliteMemoryStore(db, embedder);
     const retriever = new HybridRetriever(store, embedder);
     const assembler = new ContextAssembler();
-    const app = buildMemoryApi({ store, retriever, assembler });
+    const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
     const res = await app.request("/api/regex/validate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

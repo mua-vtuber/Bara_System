@@ -5,6 +5,7 @@
  * "belongs to a different project" 로 실패했다. 검사가 project 인자만 보고, 사슬이 붙일 프로젝트와 묶음 C 의
  * "같은 프로젝트"(번호 + 같은 글자 옛 값)를 몰랐기 때문이다. 실제 bge-m3 + SQLite + SDK 클라이언트 + 인증 게이트.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -23,6 +24,10 @@ import { SseTokenStore } from "../federation/sse-tokens.ts";
 import { createAuthGate } from "../server-internal/auth-gate.ts";
 import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
 import { registerMcpRoutes } from "./server.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 const CHAIN = "#프로젝트:코딩, #코딩:bara_system";
 
@@ -48,7 +53,7 @@ beforeEach(async () => {
     remoteAddrOf: () => "127.0.0.1",
     getMcpBodyLimit: () => MEMORY_DEFAULTS.security.maxTextBytes,
   }));
-  registerMcpRoutes(app, { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  registerMcpRoutes(app, { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings });
   server = Bun.serve({ port: 0, fetch: app.fetch, idleTimeout: 60 });
   client = new Client({ name: "evidence-project", version: "0.0.1" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.port}/mcp`), {

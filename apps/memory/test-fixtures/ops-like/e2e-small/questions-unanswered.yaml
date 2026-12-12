@@ -1,0 +1,6 @@
+# 무거운 종단 검사용 답 없는 문항.
+questions:
+  - id: eu1
+    query: 해왕성이 태양을 한 바퀴 도는 데 걸리는 시간
+    category: off_topic
+    why: 천문 주제는 자료에 없다.

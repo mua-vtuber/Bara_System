@@ -33,6 +33,7 @@ import {
 } from "../test-utils/delayed-ollama-chat-server.ts";
 import type { MemorySettings } from "../settings/memory-settings.ts";
 import { EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT } from "../memory/extractor-output-limit.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
@@ -78,7 +79,7 @@ function fixtureExtractor(store: SqliteMemoryStore, content: string): MemoryExtr
   });
   ollamaServers.push(server);
   const llm = new OllamaClient({ baseUrl: server.url, model: "test-model" });
-  return new MemoryExtractor(llm, store, embedder, { duplicateSim: 0.99 });
+  return new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.99 });
 }
 
 async function authoredByCount(store: SqliteMemoryStore, nodeId: number): Promise<number> {
@@ -110,6 +111,7 @@ describe("saveTextInput — plain 갈래(긴 글) 원래 출처 보존", () => {
     // args.source(빈 값)를 건너뛰고 extraMetadata.source 를 봐야 한다.
     const raw = "첫 번째 문단입니다.\n\n두 번째 문단입니다.";
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: raw,
       source: "",
       author: "타니아",
@@ -127,6 +129,7 @@ describe("saveTextInput — plain 갈래(긴 글) 원래 출처 보존", () => {
   test("source 미지정(빈 값) + extraMetadata.platform='discord' → authored_by 0건", async () => {
     const raw = "첫 번째 문단입니다.\n\n두 번째 문단입니다.";
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: raw,
       source: "",
       author: "타니아",
@@ -142,6 +145,7 @@ describe("saveTextInput — plain 갈래(긴 글) 원래 출처 보존", () => {
     // 에 다른 값이 있어도 resolveInputPlatform 은 첫 비어있지 않은 값(args.source)을 쓴다.
     const raw = "첫 번째 문단입니다.\n\n두 번째 문단입니다.";
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: raw,
       source: "slack",
       author: "타니아",
@@ -155,6 +159,7 @@ describe("saveTextInput — plain 갈래(긴 글) 원래 출처 보존", () => {
   test("extraMetadata 없이 비Discord source → 옛 동작대로 authored_by 1건", async () => {
     const raw = "첫 번째 문단입니다.\n\n두 번째 문단입니다.";
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: raw,
       source: "slack",
       author: "타니아",
@@ -169,6 +174,7 @@ describe("saveTextInput — immediate 추출 갈래(짧은 글) 원래 출처 �
   test("source 없이 extraMetadata.source='discord-channel' → 원본·추출 자식 모두 authored_by 0건", async () => {
     const content = "Bara System은 TypeScript 메모리 코어다";
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content,
       source: "",
       author: "타니아",
@@ -189,6 +195,7 @@ describe("saveTextInput — immediate 추출 갈래(짧은 글) 원래 출처 �
   test("prepareImmediateExtraction 으로 잠금 밖 준비한 경로도 같은 원래 출처를 본다", async () => {
     const content = "Bara System은 잠금 밖에서 준비한 짧은 사실이다";
     const args = {
+      aiRecordsDecompose: false,
       content,
       source: "",
       author: "타니아",
@@ -213,6 +220,7 @@ describe("saveTextInput — immediate 추출 갈래(짧은 글) 원래 출처 �
   test("source 없이 extraMetadata.source='slack' → 비Discord 는 authored_by 1건 유지", async () => {
     const content = "Bara System은 슬랙에서 온 짧은 사실이다";
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content,
       source: "",
       author: "타니아",
@@ -231,6 +239,7 @@ describe("saveTextInput — immediate 추출 갈래(짧은 글) 원래 출처 �
 describe("saveTextInput — entity_patch/일정 갈래 원래 출처 보존", () => {
   test("일정 발생 입력 — source 미지정(빈 값) + extraMetadata.source='discord-channel' → authored_by 0건", async () => {
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#일정:치과 예약 #날짜:2026-10-01",
       source: "",
       author: "타니아",

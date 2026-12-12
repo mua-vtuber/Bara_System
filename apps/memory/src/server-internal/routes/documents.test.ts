@@ -5,6 +5,7 @@
  * 아니므로 스캔 PDF fixture 를 OCR 필요 상태로 만들고 Markdown 결과만 적용한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -47,7 +48,7 @@ beforeEach(() => {
   const assembler = new ContextAssembler();
   const assetStore = new AssetStore(dir);
   const settings = getMemorySettings("/nonexistent-default-documents-test", "/nonexistent-default-documents-test.secrets.json");
-  app = buildMemoryApi(withDocumentOcrRuntime({ store, retriever, assembler, assetStore, getSettings: () => settings }));
+  app = buildMemoryApi(withDocumentOcrRuntime({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, assetStore, getSettings: () => settings }));
   standIn.requests.length = 0;
 });
 
@@ -58,6 +59,7 @@ afterEach(() => {
 
 function buildAppWithSettings(settings: ReturnType<typeof getMemorySettings>): Hono {
   return buildMemoryApi(withDocumentOcrRuntime({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
@@ -142,6 +144,7 @@ describe("documents OCR routes", () => {
       "ocr_failed",
     ];
     const localApp = buildMemoryApi(withDocumentOcrRuntime({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),

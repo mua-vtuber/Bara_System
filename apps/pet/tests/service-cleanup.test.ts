@@ -9,6 +9,7 @@ import { MemoryClient } from "../src/service/client.ts";
 import { ConfigStore } from "../src/service/config.ts";
 import { CredentialRoutes } from "../src/service/install/credential-routes.ts";
 import { LocalServer } from "../src/service/install/local-server.ts";
+import { cleanupFailureReason } from "../src/ui/cleanup.ts";
 import { messages } from "../src/ui/messages.ts";
 import { DpapiVault } from "./e2e/dpapi-vault.ts";
 
@@ -65,6 +66,10 @@ const TOOLS = [
   { name: "cleanup_submit_proposal", inputSchema: { type: "object", properties: { kind: {}, payload: {}, candidate: {} } } },
   { name: "cleanup_report_no_finding", inputSchema: { type: "object", properties: { stage: {}, targetKey: {}, inputFingerprint: {}, stageVersion: {} } } },
 ];
+
+/** What a run reports for the stages an older server's tool list (`TOOLS`) does not offer: each is skipped and shown. */
+const OLDER_SERVER_SKIPS = (["entityRegister", "conflictResolve", "duplicateMerge"] as const)
+  .map((stage) => ({ stage, code: "SERVER_STAGE_UNSUPPORTED", message: messages.cleanupService.stageUnsupported }));
 
 /** Real loopback HTTP/MCP fixture speaking the same JSON-RPC shape as `McpClient` --
  * `initialize`, `tools/list`, and `tools/call` (with a `listCandidates` hook standing in
@@ -129,12 +134,12 @@ test.skipIf(process.platform !== "win32")("a tool failure's real server code and
   const { cleanup, dir } = await realCleanupService(fixture.baseUrl, ai.baseUrl);
   try {
     const result = await cleanup.run({ limit: 5 }, { signal: new AbortController().signal, progress() {} });
-    expect(result.skipped).toBe(2);
+    expect(result.skipped).toBe(4);
     expect(result.failures).toEqual([
       { stage: "regexStrengthen", code: "DISABLED", message: "regex cleanup is disabled by config" },
-      { stage: "entityRegister", code: "SERVER_STAGE_UNSUPPORTED", message: messages.cleanupService.stageUnsupported },
+      ...OLDER_SERVER_SKIPS,
     ]);
-    expect(result).toMatchObject({ submitted: 0, noFinding: 0, skipped: 2 });
+    expect(result).toMatchObject({ submitted: 0, noFinding: 0, skipped: 4 });
     expect(result).not.toHaveProperty("message"); // the screen writes its own sentence from these counts and failures
     expect(ai.hits.count).toBe(0);
   } finally { fixture.server.stop(true); ai.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
@@ -167,7 +172,7 @@ test.skipIf(process.platform !== "win32")("run() refuses to start when cleanup p
 });
 
 const ON_SAVE_TOOLS = [
-  { name: "cleanup_list_candidates", inputSchema: { type: "object", properties: { stage: { type: "string", enum: ["regexStrengthen", "personLink", "lensDraft", "entityRegister"] }, limit: {}, nodeIds: {} } } },
+  { name: "cleanup_list_candidates", inputSchema: { type: "object", properties: { stage: { type: "string", enum: ["regexStrengthen", "personLink", "lensDraft", "entityRegister", "conflictResolve", "duplicateMerge"] }, limit: {}, nodeIds: {} } } },
   ...TOOLS.slice(1),
 ];
 
@@ -320,8 +325,8 @@ test.skipIf(process.platform !== "win32")("a run asks with the server's regex in
   try {
     const result = await cleanup.run({ limit: 5 }, { signal: new AbortController().signal, progress() {} });
     expect(result).toMatchObject({ submitted: 0, noFinding: 0, rejected: 1, rejections: [{ stage: "regexStrengthen", ...rejection }] });
-    // The only skip is the stage this fixture's older tool list does not offer.
-    expect(result.failures).toEqual([{ stage: "entityRegister", code: "SERVER_STAGE_UNSUPPORTED", message: messages.cleanupService.stageUnsupported }]);
+    // The only skips are the stages this fixture's older tool list does not offer.
+    expect(result.failures).toEqual(OLDER_SERVER_SKIPS);
     expect(ai.bodies).toHaveLength(1);
     const chat = ai.bodies[0]!.messages as { role: string; content: string }[];
     expect(chat[0]).toEqual({ role: "system", content: chatStageInstruction("regexStrengthen", { instruction: SERVER_REGEX_INSTRUCTION }) });
@@ -356,4 +361,163 @@ test.skipIf(process.platform !== "win32")("a submit answer of an unexpected shap
     expect(result).toMatchObject({ submitted: 0 });
     expect(result.failures).toContainEqual({ stage: "regexStrengthen", code: "MCP_RESPONSE", message: messages.cleanupService.submitResponseUnreadable });
   } finally { fixture.server.stop(true); ai.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── conflictResolve / duplicateMerge: server-instruction stages at the end of STAGES (2026-12-08 F1e) ──
+
+const FULL_TOOLS = [
+  { name: "cleanup_list_candidates", inputSchema: { type: "object", properties: { stage: { type: "string", enum: ["regexStrengthen", "personLink", "lensDraft", "entityRegister", "conflictResolve", "duplicateMerge"] }, limit: {} } } },
+  ...TOOLS.slice(1),
+];
+const SERVER_CONFLICT_INSTRUCTION = "서버가 보낸 충돌 정리 지시문";
+const SERVER_MERGE_INSTRUCTION = "서버가 보낸 중복 합치기 지시문";
+const side = (id: number, content: string) => ({ id, content, createdAt: "2026-11-01 09:00:00", revision: 1 });
+const conflictPair = { targetKey: "31:32", inputFingerprint: "e".repeat(64), stageVersion: 1,
+  content: { pairKey: "31:32", left: side(31, "회의는 월요일에 한다"), right: side(32, "회의는 화요일로 옮겼다"), similarity: 0.7, detectedAt: "2026-11-02 09:00:00" } };
+const mergePair = { targetKey: "41:42", inputFingerprint: "f".repeat(64), stageVersion: 1,
+  content: { pairKey: "41:42", left: side(41, "정원에 토마토를 심었다"), right: side(42, "정원에 토마토를 심었다고 적어 둠"), similarity: 0.95 } };
+
+test("a conflict answer is forwarded as decision and reason; the server fills the pair and judges the values", () => {
+  expect(parseProposalDecision("conflictResolve", conflictPair, { finding: true, payload: { decision: "right_newer", reason: "옮겼다는 말이 뒤의 사실" } }))
+    .toEqual({ finding: true, kind: "conflict_resolve", payload: { decision: "right_newer", reason: "옮겼다는 말이 뒤의 사실" } });
+  expect(parseProposalDecision("conflictResolve", conflictPair, { finding: false, payload: {} })).toEqual({ finding: false });
+});
+
+test("a conflict answer of the wrong shape is refused as an AI proposal failure, not turned into an empty result", () => {
+  const bad: unknown[] = [{ decision: "left_newer" }, { reason: "x" }, { decision: "left_newer", reason: "x", leftId: 31 }, { decision: 1, reason: "x" }, { decision: "left_newer", reason: "  " }];
+  for (const payload of bad) {
+    expect(() => parseProposalDecision("conflictResolve", conflictPair, { finding: true, payload })).toThrow(messages.cleanupService.conflictResolveUnconfirmed);
+  }
+  // A candidate whose pair is unreadable or does not match its key is refused as well.
+  expect(() => parseProposalDecision("conflictResolve", { ...conflictPair, targetKey: "31:33" }, { finding: true, payload: { decision: "keep_both", reason: "x" } })).toThrow(messages.cleanupService.conflictResolveUnconfirmed);
+});
+
+test("a merge answer names one of the pair's two memories as the survivor", () => {
+  expect(parseProposalDecision("duplicateMerge", mergePair, { finding: true, payloadJson: JSON.stringify({ survivorId: 42, reason: "더 자세함" }) }))
+    .toEqual({ finding: true, kind: "memory_merge", payload: { survivorId: 42, reason: "더 자세함" } });
+  for (const payload of [{ survivorId: 99, reason: "x" }, { survivorId: "41", reason: "x" }, { survivorId: 41 }, { survivorId: 41, reason: "x", mergedId: 42 }]) {
+    expect(() => parseProposalDecision("duplicateMerge", mergePair, { finding: true, payload })).toThrow(messages.cleanupService.duplicateMergeUnconfirmed);
+  }
+});
+
+test("both new stages are asked with the server's instruction, wrapped for either answer format, and a missing instruction stops the stage", () => {
+  for (const [stage, text] of [["conflictResolve", SERVER_CONFLICT_INSTRUCTION], ["duplicateMerge", SERVER_MERGE_INSTRUCTION]] as const) {
+    expect(chatStageInstruction(stage, { instruction: text })).toStartWith(text);
+    expect(chatStageInstruction(stage, { instruction: text })).toContain('{"finding":false,"payload":{}}');
+    expect(cliStageInstruction(stage, { instruction: text })).toContain("finding:false,payloadJson:'{}'");
+    expect(() => chatStageInstruction(stage, {})).toThrow(messages.cleanupService.instructionMissing[stage]);
+  }
+});
+
+test("a proposal id is a successful submit for both new kinds; a rejection is only a regex answer", () => {
+  for (const kind of ["conflict_resolve", "memory_merge"] as const) {
+    expect(parseSubmitResponse(kind, { proposalId: "cp_9", status: "pending", ledgerRecorded: true })).toEqual({ outcome: "submitted" });
+    expect(() => parseSubmitResponse(kind, { proposalId: null, status: "none" })).toThrow(messages.cleanupService.submitResponseUnreadable);
+    expect(() => parseSubmitResponse(kind, { proposalId: null, rejected: { reason: "x", detail: "y" } })).toThrow(messages.cleanupService.submitResponseUnreadable);
+  }
+});
+
+test.skipIf(process.platform !== "win32")("a new pet with a new server runs both new stages and submits each answer under its own kind", async () => {
+  const submitted: Record<string, unknown>[] = [];
+  const fixture = mcpFixture((stage) => {
+    if (stage === "conflictResolve") return { stage, candidates: [conflictPair], shared: { instruction: SERVER_CONFLICT_INSTRUCTION } };
+    if (stage === "duplicateMerge") return { stage, candidates: [mergePair], shared: { instruction: SERVER_MERGE_INSTRUCTION } };
+    return { stage, candidates: [] };
+  }, FULL_TOOLS, submitted);
+  const answers = [{ finding: true, payload: { decision: "right_newer", reason: "나중 값" } }, { finding: true, payload: { survivorId: 41, reason: "같은 내용" } }];
+  const bodies: Record<string, unknown>[] = [];
+  const ai = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    bodies.push(await request.json() as Record<string, unknown>);
+    return Response.json({ message: { role: "assistant", content: JSON.stringify(answers[bodies.length - 1]) } });
+  } });
+  const { cleanup, dir } = await realCleanupService(fixture.baseUrl, `http://127.0.0.1:${ai.port}`);
+  try {
+    const result = await cleanup.run({ limit: 10 }, { signal: new AbortController().signal, progress() {} });
+    expect(result).toMatchObject({ submitted: 2, noFinding: 0, skipped: 0 });
+    expect(result.failures).toEqual([]);
+    expect(submitted.map((entry) => entry.kind)).toEqual(["conflict_resolve", "memory_merge"]);
+    expect(submitted[0]).toEqual({ kind: "conflict_resolve", payload: { decision: "right_newer", reason: "나중 값" }, candidate: { stage: "conflictResolve", targetKey: "31:32", inputFingerprint: conflictPair.inputFingerprint, stageVersion: 1 } });
+    expect(submitted[1]).toEqual({ kind: "memory_merge", payload: { survivorId: 41, reason: "같은 내용" }, candidate: { stage: "duplicateMerge", targetKey: "41:42", inputFingerprint: mergePair.inputFingerprint, stageVersion: 1 } });
+    const chat = bodies[0]!.messages as { role: string; content: string }[];
+    expect(chat[0]).toEqual({ role: "system", content: chatStageInstruction("conflictResolve", { instruction: SERVER_CONFLICT_INSTRUCTION }) });
+  } finally { fixture.server.stop(true); ai.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "win32")("a server that turned the new stages off shows the same switched-off line as an older stage, and the run goes on", async () => {
+  const disabled = { isError: true, content: [{ type: "text", text: JSON.stringify({ code: "DISABLED", message: "정리 후보 조회 비활성 — cleanupDeepPass.conflictResolve.enabled=false" }) }] };
+  const fixture = mcpFixture((stage) => (stage === "conflictResolve" ? disabled : stage === "duplicateMerge" ? { stage, candidates: [] } : { stage, candidates: [] }), FULL_TOOLS);
+  const ai = aiFixture();
+  const { cleanup, dir } = await realCleanupService(fixture.baseUrl, ai.baseUrl);
+  try {
+    const result = await cleanup.run({ limit: 5 }, { signal: new AbortController().signal, progress() {} });
+    expect(result.skipped).toBe(1);
+    expect(result.failures).toEqual([{ stage: "conflictResolve", code: "DISABLED", message: "정리 후보 조회 비활성 — cleanupDeepPass.conflictResolve.enabled=false" }]);
+    expect(cleanupFailureReason(result.failures![0]!)).toBe(messages.cleanup.failureReasons.DISABLED!);
+  } finally { fixture.server.stop(true); ai.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "win32")("a conflict answer of the wrong shape is a failure of that stage and is never submitted", async () => {
+  const submitted: Record<string, unknown>[] = [];
+  const fixture = mcpFixture((stage) => (stage === "conflictResolve" ? { stage, candidates: [conflictPair], shared: { instruction: SERVER_CONFLICT_INSTRUCTION } } : { stage, candidates: [] }), FULL_TOOLS, submitted);
+  const ai = ollamaFixture({ finding: true, payload: { decision: "left_newer" } });
+  const { cleanup, dir } = await realCleanupService(fixture.baseUrl, ai.baseUrl);
+  try {
+    const result = await cleanup.run({ limit: 5 }, { signal: new AbortController().signal, progress() {} });
+    expect(result).toMatchObject({ submitted: 0, skipped: 1 });
+    expect(result.failures).toEqual([{ stage: "conflictResolve", code: "AI_PROPOSAL", message: messages.cleanupService.conflictResolveUnconfirmed }]);
+    expect(submitted).toHaveLength(0);
+  } finally { fixture.server.stop(true); ai.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// The stages share one limit, in order; the new two are last, so a full earlier stage leaves them no turn (R67 M9).
+const filler = (n: number) => Array.from({ length: n }, (_, i) => ({ targetKey: String(100 + i), inputFingerprint: "a".repeat(64), stageVersion: 1, content: { nodeId: 100 + i, topKPersonIds: ["p1"] } }));
+
+test.skipIf(process.platform !== "win32")("with 10 candidates in earlier stages the two new stages are not even asked; with few they are", async () => {
+  for (const [earlier, expectedAsked] of [[10, ["regexStrengthen", "personLink"]], [1, ["regexStrengthen", "personLink", "lensDraft", "entityRegister", "conflictResolve", "duplicateMerge"]]] as const) {
+    const asked: { stage: string; limit: unknown }[] = [];
+    const fixture = mcpFixture((stage, args) => {
+      asked.push({ stage, limit: args.limit });
+      return { stage, candidates: stage === "personLink" ? filler(earlier) : [] };
+    }, FULL_TOOLS);
+    const ai = ollamaFixture({ finding: false, payload: {} });
+    const { cleanup, dir } = await realCleanupService(fixture.baseUrl, ai.baseUrl);
+    try {
+      const result = await cleanup.run({ limit: 10 }, { signal: new AbortController().signal, progress() {} });
+      expect(asked.map((entry) => entry.stage)).toEqual(expectedAsked as unknown as string[]);
+      expect(result.noFinding).toBe(earlier);
+      if (earlier === 1) expect(asked.at(-1)!.limit).toBe(9);
+    } finally { fixture.server.stop(true); ai.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+  }
+}, 30_000);
+
+// 2026-12-08 결점 수정 R111 Jx2-7: the server's judge-off notice on the candidate list reaches the run result.
+test.skipIf(process.platform !== "win32")("a judge-off notice on the candidate list is carried into the result; a malformed one stops the run", async () => {
+  const notice = (stage: string) => ({
+    code: "CONFLICT_JUDGE_OFF", cause: "setting_off", settingKey: "llm.extractor.enabled", reason: "llm.extractor.enabled 가 false",
+    pendingMemories: 2, ...(stage === "duplicateMerge" ? { pendingPairs: 1 } : {}), message: "서버 문장",
+  });
+  const fixture = mcpFixture((stage) => (stage === "conflictResolve" || stage === "duplicateMerge"
+    ? { stage, candidates: [], conflictJudgeOff: notice(stage) }
+    : { stage, candidates: [] }), FULL_TOOLS);
+  const ai = aiFixture();
+  const { cleanup, dir } = await realCleanupService(fixture.baseUrl, ai.baseUrl);
+  try {
+    const result = await cleanup.run({ limit: 5 }, { signal: new AbortController().signal, progress() {} });
+    expect(result).toMatchObject({ submitted: 0, noFinding: 0, skipped: 0 });
+    expect(result.judgeOff).toEqual([
+      { stage: "conflictResolve", cause: "setting_off", settingKey: "llm.extractor.enabled", reason: "llm.extractor.enabled 가 false", pendingMemories: 2 },
+      { stage: "duplicateMerge", cause: "setting_off", settingKey: "llm.extractor.enabled", reason: "llm.extractor.enabled 가 false", pendingMemories: 2, pendingPairs: 1 },
+    ]);
+    expect(ai.hits.count).toBe(0);
+  } finally { fixture.server.stop(true); ai.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+
+  const broken = mcpFixture((stage) => (stage === "conflictResolve"
+    ? { stage, candidates: [], conflictJudgeOff: { code: "CONFLICT_JUDGE_OFF", cause: "setting_off" } }
+    : { stage, candidates: [] }), FULL_TOOLS);
+  const ai2 = aiFixture();
+  const second = await realCleanupService(broken.baseUrl, ai2.baseUrl);
+  try {
+    await expect(second.cleanup.run({ limit: 5 }, { signal: new AbortController().signal, progress() {} }))
+      .rejects.toMatchObject({ code: "MCP_RESPONSE" });
+  } finally { broken.server.stop(true); ai2.server.stop(true); rmSync(second.dir, { recursive: true, force: true }); }
 });

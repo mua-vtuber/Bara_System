@@ -81,7 +81,7 @@ export const EXTRACTION_RETRY_TEMPERATURE = 0.3;
  */
 const MEMORY_TYPE_DEFINITIONS: Record<MemoryType, string> = {
   fact: "사실·상태·결정.",
-  preference: "좋아함·싫어함·원함.",
+  preference: "글쓴이 본인이 오래 지니는 좋아함·싫어함·원함. 한 번의 계획·의견·남의 취향은 아니다.",
   episode: "어느 때·곳에서 한 일이나 겪은 일.",
   insight: "생각·아이디어·깨달음.",
   triple: '두 대상의 관계("A는 B의 C이다").',
@@ -120,6 +120,7 @@ function neutralizeTags(value: string): string {
  *     옮기고 계산하지 않음(날짜 환산은 코드 몫 — metadata-apply.ts 3번), 규칙 6 의 꾸밈 절 예외와
  *     규칙 3·7 의 조사 변경 허용(few-shot 1번 예시와 일치), <text> 안 글은 데이터라는 안내를
  *     매 사용자 턴에서 시스템 한 곳으로 옮김. subject/predicate/object 칸은 읽는 곳이 없어 뺐다.
+ *   - 2026-12-08: preference 정의를 글쓴이 본인의 지속 호불호로 좁힘
  */
 export function buildExtractionSystemPrompt(minImportance: number): string {
   return `\
@@ -179,7 +180,8 @@ const FEW_SHOT_EXAMPLES: ReadonlyArray<{ input: string; output: ExtractedItem[] 
     input: "노바는 발표 보조 도구이다. 노바는 발표는 해보고 싶은데 말이 막히는 부분을 보조하기 위해 계획했다.",
     output: [
       { content: "노바는 발표 보조 도구이다.", memoryType: "fact", importance: 0.6 },
-      { content: "발표는 해보고 싶다.", memoryType: "preference", importance: 0.45 },
+      // 2026-12-08 — 한 번의 바람이라 지속 호불호(preference)가 아니라 생각(insight)이다.
+      { content: "발표는 해보고 싶다.", memoryType: "insight", importance: 0.45 },
       {
         content: "말이 막히는 부분을 보조하기 위해 노바를 계획했다.",
         memoryType: "fact",

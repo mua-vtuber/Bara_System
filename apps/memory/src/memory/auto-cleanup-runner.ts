@@ -11,7 +11,7 @@
  *     이웃에 related_to 엣지 추가. 기본 [0.84, 0.99) — legacy 임계값 보존
  *     (Phase 4 B3+). 옛 그룹 내 전짝 O(n²) JS cosine 비교를 kNN 으로 대체
  *     (2026-07 감사 High — 5천 노드 그룹이면 사이클당 ~1,250만 비교였음).
- *  3. 임계값 이하 노드 → 휴지통 이동(selected_only — 고르지 않은 노드의 마지막 계보 부모는 남김)
+ *  3. 임계값 이하 노드 → 휴지통 이동(원본·청크·손 보호 노드와 AI 프로젝트 기억의 파생물은 제외, selected_only — 고르지 않은 노드의 마지막 계보 부모는 남김)
  *  5. 활동 요약 DB 로그 (logAutoCleanupActivity)
  *
  * 옛 evolver.evolve() 안 단계 4 (30일+ archive 영구 삭제 + soonToPurge) 는
@@ -24,6 +24,9 @@
  */
 
 import { computeNodeValue } from "./scoring.ts";
+import { derivedKindOf } from "./derived-node.ts";
+import { isProtectUntilActive, isReadableProtectUntil } from "./protect-until.ts";
+import { getConfiguredTimeZone } from "../db/store-internal/helpers.ts";
 import type { EdgeRelation, MemoryNode } from "./types.ts";
 import type { ExplicitRemovalPolicy } from "./lineage-removal.ts";
 import type { TrashNodesResult } from "../db/store-internal/stats-repository.ts";
@@ -56,6 +59,22 @@ export interface AutoCleanupActivitySummary {
    * 적지 않는다.
    */
   nodesKeptForLineage: number;
+  /**
+   * 가치가 낮아 후보가 될 뻔했지만 보호 규칙 때문에 후보에서 빠진 노드 수(단계 D 설계 11.3). 반환값에만 있고
+   * 활동 로그 표에는 적지 않는다.
+   *  - protected: 손 보호·기존 보호 4조건
+   *  - origin: 직접 저장한 원본(파생물이 아닌 노드)
+   *  - chunk: 청크(원본을 따른다)
+   *  - aiProject: 계보 조상이 AI 프로젝트 기억인 파생물
+   */
+  exemptCounts: AutoTrashExemptCounts;
+}
+
+export interface AutoTrashExemptCounts {
+  protected: number;
+  origin: number;
+  chunk: number;
+  aiProject: number;
 }
 
 /**
@@ -64,6 +83,9 @@ export interface AutoCleanupActivitySummary {
  * 반대 선택지 "cascade" 는 출처 없는 자손을 함께 옮긴다(보관 기간 뒤 자동 영구 삭제로 이어진다).
  */
 export const AUTO_CLEANUP_REMOVAL_POLICY: ExplicitRemovalPolicy = "selected_only";
+
+/** 후보에서 빠진 id 가 아직 있는지 묻는 한 번의 id 수(SQLite 바인딩 변수 한도 안쪽). */
+const NOT_ELIGIBLE_LOOKUP_BATCH = 500;
 
 const DEFAULTS = {
   recencyHalfLifeDays: 30,
@@ -110,6 +132,11 @@ export interface AutoCleanupStore {
    * 잡는다(트리거가 이미 쥔 흐름은 재진입).
    */
   trashNodes(ids: readonly number[], policy: ExplicitRemovalPolicy): Promise<TrashNodesResult>;
+  /**
+   * 후보 id 중 계보 조상이 AI 프로젝트 기억이 아닌 것만 돌려준다(2026-11-13 규칙, cleanupEligibleNodeSql).
+   * 후보 묶음에 SQL 로 한 번 건다 — 노드마다 묻지 않는다.
+   */
+  filterAutoTrashEligibleIds(ids: readonly number[]): Promise<number[]>;
   addEdge(args: {
     sourceId: number;
     targetId: number;
@@ -131,20 +158,46 @@ export interface AutoCleanupStore {
  *  - `metadata.preservedRaw === true`
  *  - `metadata.is_protected === true` (2026-05-16 spec 4.2 영구화)
  *  - `sourceType === 'user_explicit'`
- *  - `metadata.protectUntil` 가 미래 시각
+ *  - `metadata.protectUntil` 가 아직 안 지남 — 날짜만이면 설정 시간대의 그날 끝까지, 읽을 수 없는 값은
+ *    보호로 본다(isProtectUntilActive 한 곳이 판정한다, 단계 E 설계 6.2·15장 Q4)
  */
 export function isProtected(node: MemoryNode, now: Date): boolean {
   if (node.metadata.preservedRaw === true) return true;
   if (node.metadata.is_protected === true) return true;
   if (node.sourceType === "user_explicit") return true;
   const pu = node.metadata.protectUntil;
-  if (typeof pu === "string") {
-    const puDate = new Date(pu);
-    if (!Number.isNaN(puDate.getTime()) && puDate.getTime() > now.getTime()) {
-      return true;
-    }
+  if (pu !== undefined && pu !== null) {
+    if (!isReadableProtectUntil(pu)) return true;
+    if (isProtectUntilActive(pu as string, now, getConfiguredTimeZone())) return true;
   }
   return false;
+}
+
+/** 읽을 수 없는 metadata.protectUntil 을 가진 노드(자동 정리 회차 요약 로그용). 없으면 null. */
+function unreadableProtectUntilOf(node: MemoryNode): { id: number; value: unknown } | null {
+  const pu = node.metadata.protectUntil;
+  if (pu === undefined || pu === null || isReadableProtectUntil(pu)) return null;
+  return { id: node.id, value: pu };
+}
+
+/** 자동 휴지통 후보에서 빠지는 이유. */
+export type AutoTrashExemption = "protected" | "origin" | "chunk";
+
+/**
+ * 노드가 자동 휴지통 후보에서 빠지는 이유(없으면 null). 순서가 뜻이다.
+ *  1. protected — isProtected 4조건 중 하나
+ *  2. origin    — 직접 저장한 원본(derivedKindOf 가 null). 가치 점수가 아무리 낮아도 자동으로 보내지 않는다
+ *  3. chunk     — 청크는 원본을 따른다(판정 R40)
+ * 정규식 조각·추출 문장·캡션은 null 이다(가치 점수 규칙을 그대로 받는다). 계보 조상이 AI 프로젝트 기억인
+ * 파생물은 SQL 판정이라 여기서 알 수 없고 filterAutoTrashEligibleIds 가 거른다. 판정은 정리할 때 하므로
+ * 저장 때 표시를 붙이지 않는다 — 이미 저장된 원본도 바로 보호된다.
+ */
+export function autoTrashExemptionOf(node: MemoryNode, now: Date): AutoTrashExemption | null {
+  if (isProtected(node, now)) return "protected";
+  const kind = derivedKindOf(node);
+  if (kind === null) return "origin";
+  if (kind === "chunk") return "chunk";
+  return null;
 }
 
 /**
@@ -274,7 +327,9 @@ export async function runAutoCleanup(
   const now = new Date(startedAtMs);
 
   const archiveCandidates: number[] = [];
+  const exemptCounts: AutoTrashExemptCounts = { protected: 0, origin: 0, chunk: 0, aiProject: 0 };
   const linkedPairs = new Set<string>();
+  const unreadableProtectUntil: Array<{ id: number; value: unknown }> = [];
   let clusterEdgesAdded = 0;
 
   // 단계 1+2 — 전체 노드를 id ASC 페이지로 순회. 페이지마다 가치 점수 +
@@ -286,7 +341,9 @@ export async function runAutoCleanup(
     if (page.length === 0) break;
 
     for (const node of page) {
-      if (isProtected(node, now)) continue;
+      const unreadable = unreadableProtectUntilOf(node);
+      if (unreadable !== null) unreadableProtectUntil.push(unreadable);
+      const exemption = autoTrashExemptionOf(node, now);
       const value = computeNodeValue(
         {
           importance: node.importance,
@@ -298,9 +355,13 @@ export async function runAutoCleanup(
           importanceHalfLifeDays: opts.importanceHalfLifeDays,
         },
       );
-      if (value < opts.valueThreshold) {
-        archiveCandidates.push(node.id);
+      if (value >= opts.valueThreshold) continue;
+      if (exemption !== null) {
+        // 가치가 낮아 후보가 될 뻔했지만 보호 규칙이 막은 노드 — 수만 센다
+        exemptCounts[exemption] += 1;
+        continue;
       }
+      archiveCandidates.push(node.id);
     }
 
     clusterEdgesAdded += await addClusterEdgesForPage(
@@ -315,13 +376,33 @@ export async function runAutoCleanup(
     if (page.length < opts.pageSize) break;
   }
 
+  // 읽을 수 없는 보호 기한은 보호로 두었다 — 회차마다 노드별로 되풀이하지 않고 한 줄로 알린다(단계 E 설계 6.2).
+  if (unreadableProtectUntil.length > 0) {
+    const listed = unreadableProtectUntil.map((u) => `${u.id}=${JSON.stringify(u.value)}`).join(", ");
+    console.warn(
+      `[auto-cleanup] 읽을 수 없는 metadata.protectUntil ${unreadableProtectUntil.length}건을 보호로 두고 휴지통 후보에서 뺐다(노드 id=값): ${listed}`,
+    );
+  }
+
   // 단계 3 — 휴지통 이동(고른 노드만, 고르지 않은 노드의 마지막 계보 부모는 남김 — 설계 17.3)
   let nodesArchived = 0;
   let nodesKeptForLineage = 0;
   if (archiveCandidates.length > 0) {
-    const trashed = await store.trashNodes(archiveCandidates, AUTO_CLEANUP_REMOVAL_POLICY);
-    nodesArchived = trashed.movedIds.length;
-    nodesKeptForLineage = trashed.blockedIds.length;
+    // 계보 조상이 AI 프로젝트 기억인 파생물은 후보에서 뺀다(SQL 로 후보 묶음에 한 번)
+    const eligibleIds = await store.filterAutoTrashEligibleIds(archiveCandidates);
+    // 후보에서 빠진 id 가 AI 프로젝트 파생물이라서 빠졌는지, 그 사이 지워져서 빠졌는지 가른다 —
+    // filterAutoTrashEligibleIds 는 없는 id 도 "빠진다". 지금도 DB 에 있는 id 만 AI 프로젝트 보호로 센다.
+    const eligibleSet = new Set(eligibleIds);
+    const notEligible = archiveCandidates.filter((id) => !eligibleSet.has(id));
+    for (let i = 0; i < notEligible.length; i += NOT_ELIGIBLE_LOOKUP_BATCH) {
+      const stillThere = await store.getNodesByIds(notEligible.slice(i, i + NOT_ELIGIBLE_LOOKUP_BATCH));
+      exemptCounts.aiProject += stillThere.length;
+    }
+    if (eligibleIds.length > 0) {
+      const trashed = await store.trashNodes(eligibleIds, AUTO_CLEANUP_REMOVAL_POLICY);
+      nodesArchived = trashed.movedIds.length;
+      nodesKeptForLineage = trashed.blockedIds.length;
+    }
   }
 
   // 단계 5 — 활동 요약 로그(남긴 수는 반환값에만 — 로그 표 칸은 그대로)
@@ -331,6 +412,7 @@ export async function runAutoCleanup(
     clusterEdgesAdded,
     nodesArchived,
     nodesKeptForLineage,
+    exemptCounts,
   };
   await store.logAutoCleanupActivity({
     clusterEdgesAdded,

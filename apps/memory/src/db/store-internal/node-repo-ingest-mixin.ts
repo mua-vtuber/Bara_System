@@ -16,9 +16,11 @@ import type {
 import { nowKst } from "./helpers.ts";
 import { contentHash } from "../../memory/content-hash.ts";
 import { toNfc } from "../../memory/nfc.ts";
+import { nodeEmbeddingText, storedEmbeddingTextOf } from "../../memory/node-embedding-text.ts";
 import type { NodeProvenance, NodeSourceRef } from "../../memory/node-sources/source-ref.ts";
 import type { Constructor, NodeRepoInternals } from "./node-repo-base.ts";
 import { lineageInvalidatedSql } from "./extraction-state-sql.ts";
+import { originNodeSql } from "../../memory/derived-node.ts";
 import {
   absorptionExcludedId,
   bumpMentionSync,
@@ -33,35 +35,51 @@ import {
 // 대체한 행은 계속 흡수한다(철회된 내용의 재전송이 기억을 되살리지 않는다).
 // 파생 입력의 원문(extractionOriginId)은 흡수 후보에서 뺀다(WP-B1-20T 설계 3.6) — 원문과 같은
 // 주장은 자기 주장 규칙이 따로 처리한다.
+// 원본 입력(출처 provenance 가 source)은 원본에만 흡수한다(2026-12-08 단계 B 설계 3.2·3.3 —
+// 비교 대상은 원본만). 파생물(청크·정규식 조각·LLM 문장)에 흡수되면 사용자 글이 새 원본 없이
+// 파생물에 붙고, 그 파생물의 원본이 편집·철회될 때 계보 무효화와 함께 사라진다.
 const ABSORBABLE = `NOT ${lineageInvalidatedSql("knowledge_nodes")}`;
-const ABSORB_SQL = {
-  withoutProject: `SELECT id FROM knowledge_nodes
-    WHERE content_hash = ? AND project_id IS NULL AND ${ABSORBABLE} ORDER BY id ASC LIMIT 1`,
-  inProject: `SELECT id FROM knowledge_nodes
-    WHERE content_hash = ? AND project_id = ? AND ${ABSORBABLE} ORDER BY id ASC LIMIT 1`,
-  withoutProjectExcluding: `SELECT id FROM knowledge_nodes
-    WHERE content_hash = ? AND project_id IS NULL AND id <> ? AND ${ABSORBABLE} ORDER BY id ASC LIMIT 1`,
-  inProjectExcluding: `SELECT id FROM knowledge_nodes
-    WHERE content_hash = ? AND project_id = ? AND id <> ? AND ${ABSORBABLE} ORDER BY id ASC LIMIT 1`,
-} as const;
+const ORIGIN_ONLY = `AND ${originNodeSql("knowledge_nodes")}`;
+
+// 조건 조합마다 문장 글자가 같아 db.query 가 준비된 문장을 다시 쓴다. 뺄 id 가 여럿이면(파생물 다시 만들기가 곧 휴지통으로
+// 옮길 옛 파생물을 흡수 대상에서 뺀다 — 단계 F 설계 3.4) JSON 배열 하나로 넘긴다.
+function absorbSql(withProject: boolean, exclusion: "none" | "one" | "many", originsOnly: boolean): string {
+  const excluding = exclusion === "one" ? "AND id <> ?"
+    : exclusion === "many" ? "AND id NOT IN (SELECT value FROM json_each(?))" : "";
+  return `SELECT id FROM knowledge_nodes
+    WHERE content_hash = ? AND ${withProject ? "project_id = ?" : "project_id IS NULL"}
+      ${excluding} AND ${ABSORBABLE} ${originsOnly ? ORIGIN_ONLY : ""}
+    ORDER BY id ASC LIMIT 1`;
+}
 
 function findAbsorbingNodeId(
   db: Database,
   hash: string,
   projectId: string | null,
-  excludedId: number | null = null,
+  excludedIds: readonly number[],
+  originsOnly: boolean,
 ): number | null {
-  let row: unknown;
-  if (excludedId === null) {
-    row = projectId === null
-      ? db.query(ABSORB_SQL.withoutProject).get(hash)
-      : db.query(ABSORB_SQL.inProject).get(hash, projectId);
-  } else {
-    row = projectId === null
-      ? db.query(ABSORB_SQL.withoutProjectExcluding).get(hash, excludedId)
-      : db.query(ABSORB_SQL.inProjectExcluding).get(hash, projectId, excludedId);
-  }
+  const exclusion = excludedIds.length === 0 ? "none" : excludedIds.length === 1 ? "one" : "many";
+  const sql = absorbSql(projectId !== null, exclusion, originsOnly);
+  const params: (string | number)[] = [hash];
+  if (projectId !== null) params.push(projectId);
+  if (exclusion === "one") params.push(excludedIds[0]!);
+  if (exclusion === "many") params.push(JSON.stringify(excludedIds));
+  const row = db.query(sql).get(...params);
   return row ? (row as { id: number }).id : null;
+}
+
+/** 흡수 대상에서 뺄 id — 파생 입력의 원문(extractionOriginId)과 호출자가 더 뺄 id. 겹치면 한 번만. */
+function absorptionExclusions(provenance: NodeProvenance, extraExcludedIds: readonly number[]): number[] {
+  const excluded = new Set(extraExcludedIds);
+  const originId = absorptionExcludedId(provenance);
+  if (originId !== null) excluded.add(originId);
+  return [...excluded];
+}
+
+/** 이 입력이 원본에만 흡수돼야 하는가 — 원본 입력(출처 provenance 가 source)이면 참. */
+function absorbsIntoOriginsOnly(provenance: NodeProvenance): boolean {
+  return provenance.kind === "source";
 }
 
 export function NodeRepoIngestMixin<
@@ -148,25 +166,13 @@ export function NodeRepoIngestMixin<
       // WP-B1-20T — 출처(args.provenance, 비면 인자에서 도출)를 여기서 한 번 정해 흡수·새 노드
       // 양쪽이 같은 값을 기록한다(node-absorption.ts).
       const provenance = resolveNodeProvenance(args);
-      if (sourceType !== "document_chunk") {
-        const existingId = findAbsorbingNodeId(this.db, hash, projectId, absorptionExcludedId(provenance));
-        if (existingId !== null) {
-          // 재언급 신호와 출처 기록만 남기고 흡수 — 새 INSERT·임베딩 계산 없음(중복 임베딩
-          // 낭비 제거). 언급은 dbRevision 을 안 올린다(데이터 노드 수 불변 — 검색 캐시
-          // 무효화 불필요한 메타 변경). updated_at 도 안 건드린다(재언급 ≠ 본문 수정 /
-          // spec §4.3). 출처 행·재전송·계보 규칙은 absorbInputSync(node-absorption.ts)가 정한다.
-          this.absorbInputSync(existingId, provenance);
-          return { id: existingId, reused: true };
-        }
-      }
+      const absorbedId = this.absorbExistingSync(sourceType, hash, projectId, provenance, []);
+      if (absorbedId !== null) return { id: absorbedId, reused: true };
 
+      // 벡터는 태그·분류 사슬을 뗀 본문으로 만든다(단계 H3, node-embedding-text.ts). 주입 벡터도 같은 글로 만든 것이어야 한다.
       const vector =
-        args.embedding ?? (await this.embedder.embed(content));
-      if (vector.length !== this.embedder.dimension) {
-        throw new Error(
-          `addNode embedding dim mismatch: got ${vector.length}, expected ${this.embedder.dimension}`,
-        );
-      }
+        args.embedding ?? (await this.embedder.embed(nodeEmbeddingText(content)));
+      this.requireEmbeddingDimension(vector);
 
       const tx = this.db.transaction(() =>
         this.insertNodeWithVecSync({ ...args, provenance }, content, hash, vector),
@@ -174,6 +180,61 @@ export function NodeRepoIngestMixin<
       const newId = tx();
       this.emitRawMemoryAdded();
       return { id: newId, reused: false };
+    }
+
+    /**
+     * addNodeIdempotent 의 동기 본체(임베딩을 이미 받은 입력) — 같은 본문 흡수 또는 새 행 넣기. 트랜잭션·emit 은 호출자
+     * 몫이다: 호출자가 db.transaction 안에서 부르고, 커밋 뒤 새로 넣은 노드마다 emitRawMemoryAdded 를 부른다. 추출 저장
+     * (extractor 의 넣기 단계)과 파생물 다시 만들기(단계 F 설계 3.4 확정 트랜잭션)가 쓴다. extraExcludedIds 는 흡수 대상에서
+     * 더 뺄 id 다(다시 만들기가 곧 휴지통으로 옮길 옛 파생물). 흡수 규칙·차원 확인은 addNodeIdempotent 와 같다.
+     */
+    addNodeWithVectorSync(
+      args: AddNodeArgs & { embedding: Float32Array },
+      extraExcludedIds: readonly number[] = [],
+    ): AddNodeResult {
+      const content = toNfc(args.content);
+      const hash = contentHash(content);
+      const sourceType: SourceType = args.sourceType ?? "auto_capture";
+      const provenance = resolveNodeProvenance(args);
+      const absorbedId = this.absorbExistingSync(sourceType, hash, args.project_id ?? null, provenance, extraExcludedIds);
+      if (absorbedId !== null) return { id: absorbedId, reused: true };
+      this.requireEmbeddingDimension(args.embedding);
+      return { id: this.insertNodeWithVecSync({ ...args, provenance }, content, hash, args.embedding), reused: false };
+    }
+
+    /**
+     * 같은 본문 흡수 한 번 — 흡수 대상이 있으면 재언급 신호와 출처 기록만 남기고 그 id 를, 없으면 null 을 돌려준다.
+     * 새 INSERT·임베딩 계산 없음(중복 임베딩 낭비 제거). 언급은 dbRevision 을 안 올린다(데이터 노드 수 불변 — 검색 캐시
+     * 무효화 불필요한 메타 변경). updated_at 도 안 건드린다(재언급 ≠ 본문 수정 / spec §4.3). 출처 행·재전송·계보 규칙은
+     * absorbInputSync(node-absorption.ts)가 정한다. document_chunk 는 흡수하지 않는다(addNodeIdempotent 주석).
+     */
+    private absorbExistingSync(
+      sourceType: SourceType,
+      hash: string,
+      projectId: string | null,
+      provenance: NodeProvenance,
+      extraExcludedIds: readonly number[],
+    ): number | null {
+      if (sourceType === "document_chunk") return null;
+      const existingId = findAbsorbingNodeId(
+        this.db,
+        hash,
+        projectId,
+        absorptionExclusions(provenance, extraExcludedIds),
+        absorbsIntoOriginsOnly(provenance),
+      );
+      if (existingId === null) return null;
+      this.absorbInputSync(existingId, provenance);
+      return existingId;
+    }
+
+    /** 임베딩 차원이 이 저장소의 임베더와 같아야 한다 — 다르면 쓰지 않고 던진다. */
+    private requireEmbeddingDimension(vector: Float32Array): void {
+      if (vector.length !== this.embedder.dimension) {
+        throw new Error(
+          `addNode embedding dim mismatch: got ${vector.length}, expected ${this.embedder.dimension}`,
+        );
+      }
     }
 
     /**
@@ -209,8 +270,9 @@ export function NodeRepoIngestMixin<
       const insertNode = this.db.query(
         `INSERT INTO knowledge_nodes
           (content, memory_type, source_type, importance, confidence,
-           platform, author, metadata_json, project_id, polarity, event_at, content_hash, created_at, last_accessed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           platform, author, metadata_json, project_id, polarity, event_at, content_hash, embedding_text,
+           created_at, last_accessed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const insertVec = this.db.query(
         "INSERT INTO vec_nodes (node_id, embedding) VALUES (?, ?)",
@@ -230,6 +292,8 @@ export function NodeRepoIngestMixin<
         args.polarity ?? null,
         args.eventAt ?? null,
         hash,
+        // 벡터를 만든 글(본문과 다를 때만) — 어떤 입력으로 만든 벡터인지 가리는 표시(node-embedding-text.ts).
+        storedEmbeddingTextOf(content),
         now,
         now,
       );
@@ -282,7 +346,50 @@ export function NodeRepoIngestMixin<
       content: string,
       projectId: string | null = null,
     ): number | null {
-      return findAbsorbingNodeId(this.db, contentHash(content), projectId);
+      return findAbsorbingNodeId(this.db, contentHash(content), projectId, [], false);
+    }
+
+    /**
+     * 입력 하나의 같은 본문 흡수 대상(동기) — addNodeIdempotent 와 같은 규칙으로, 원본 입력(출처
+     * provenance 가 source)은 원본에만 흡수한다(판정 R75). 문서 그래프 원자 쓰기
+     * (DocumentGraphRepository)가 트랜잭션 안에서 쓴다. 규칙은 absorbsIntoOriginsOnly 한 곳에 있다.
+     */
+    findAbsorbingNodeIdForInputSync(
+      content: string,
+      projectId: string | null,
+      provenance: NodeProvenance,
+    ): number | null {
+      return findAbsorbingNodeId(this.db, contentHash(content), projectId, [], absorbsIntoOriginsOnly(provenance));
+    }
+
+    /**
+     * 저장 입력의 같은 본문 흡수 대상 — 같은 프로젝트를 가리키는 값 묶음(projectIds) 안의 **원본**
+     * 중 정규화 본문 해시가 같은 가장 오래된 행(2026-12-08 단계 B 설계 3.3). null 은 무소속
+     * (project_id IS NULL) 범위, 빈 묶음은 비교 대상이 없어 null 이다.
+     *
+     * 한 프로젝트가 번호(prj_…)와 이름·별칭과 같은 옛 글자값으로 나뉘어 저장돼 있어 값 하나로 찾으면
+     * 사슬로 저장된 원본을 다시 저장할 때 못 찾는다(결점 1-5). 파생물(청크·조각·LLM 문장)은
+     * 원본이 아니라 빼고(originNodeSql), 계보 무효화로 철회된 행도 흡수하지 않는다(ABSORBABLE —
+     * addNodeIdempotent 와 같은 규칙).
+     */
+    findAbsorbingOriginIdInProjects(
+      content: string,
+      projectIds: readonly string[] | null,
+    ): number | null {
+      if (projectIds !== null && projectIds.length === 0) return null;
+      const projectCondition = projectIds === null
+        ? "kn.project_id IS NULL"
+        : `kn.project_id IN (${projectIds.map(() => "?").join(", ")})`;
+      const row = this.db
+        // dynamic SQL: placeholder count varies, keep prepare()
+        .prepare(
+          `SELECT kn.id FROM knowledge_nodes kn
+            WHERE kn.content_hash = ? AND ${projectCondition}
+              AND NOT ${lineageInvalidatedSql("kn")} AND ${originNodeSql("kn")}
+            ORDER BY kn.id ASC LIMIT 1`,
+        )
+        .get(contentHash(content), ...(projectIds ?? [])) as { id: number } | null;
+      return row === null ? null : row.id;
     }
 
     /**
@@ -333,7 +440,7 @@ export function NodeRepoIngestMixin<
       const queueEmbed = (content: string): void => {
         if (!embedIndexByContent.has(content)) {
           embedIndexByContent.set(content, embedTexts.length);
-          embedTexts.push(content);
+          embedTexts.push(nodeEmbeddingText(content));
         }
       };
 
@@ -350,11 +457,13 @@ export function NodeRepoIngestMixin<
             : `p\u0000${p.projectId}\u0000${contentHash(p.content)}`;
         if (seenInBatch.has(key)) continue; // 뒤 중복 — 앞 항목의 행을 흡수 예정.
         seenInBatch.add(key);
+        const provenance = resolveNodeProvenance(p.args);
         const existingId = findAbsorbingNodeId(
           this.db,
           contentHash(p.content),
           p.projectId,
-          absorptionExcludedId(resolveNodeProvenance(p.args)),
+          absorptionExclusions(provenance, []),
+          absorbsIntoOriginsOnly(provenance),
         );
         if (existingId !== null) continue; // DB 기존 노드 흡수 예정 — 임베딩 불필요.
         if (!p.args.embedding) queueEmbed(p.content);

@@ -24,6 +24,8 @@ function base(overrides: Partial<CleanupDeepPassGateInput> = {}): CleanupDeepPas
     personLinkStageOn: true,
     lensDraftStageOn: true,
     entityRegisterStageOn: true,
+    conflictResolveStageOn: true,
+    duplicateMergeStageOn: true,
     cleanupModelKeyMissing: null,
     ...overrides,
   };
@@ -37,7 +39,7 @@ describe("shouldRunCleanupDeepPass — 기동 게이트", () => {
   test("정규식 OFF + 요약만 ON → 이제 기동(옛 게이트가 막던 조합)", () => {
     expect(
       shouldRunCleanupDeepPass(
-        base({ regexStageOn: false, summaryStageOn: true, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false }),
+        base({ regexStageOn: false, summaryStageOn: true, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false, conflictResolveStageOn: false, duplicateMergeStageOn: false }),
       ),
     ).toBe(true);
   });
@@ -45,7 +47,7 @@ describe("shouldRunCleanupDeepPass — 기동 게이트", () => {
   test("정규식만 ON(요약·사람 OFF) → 기동(기존 조합 보존)", () => {
     expect(
       shouldRunCleanupDeepPass(
-        base({ regexStageOn: true, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false }),
+        base({ regexStageOn: true, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false, conflictResolveStageOn: false, duplicateMergeStageOn: false }),
       ),
     ).toBe(true);
   });
@@ -53,7 +55,7 @@ describe("shouldRunCleanupDeepPass — 기동 게이트", () => {
   test("사람 연결만 ON → 기동", () => {
     expect(
       shouldRunCleanupDeepPass(
-        base({ regexStageOn: false, summaryStageOn: false, personLinkStageOn: true, lensDraftStageOn: false, entityRegisterStageOn: false }),
+        base({ regexStageOn: false, summaryStageOn: false, personLinkStageOn: true, lensDraftStageOn: false, entityRegisterStageOn: false, conflictResolveStageOn: false, duplicateMergeStageOn: false }),
       ),
     ).toBe(true);
   });
@@ -66,7 +68,7 @@ describe("shouldRunCleanupDeepPass — 기동 게이트", () => {
           summaryStageOn: false,
           personLinkStageOn: false,
           lensDraftStageOn: true,
-          entityRegisterStageOn: false,
+          entityRegisterStageOn: false, conflictResolveStageOn: false, duplicateMergeStageOn: false,
         }),
       ),
     ).toBe(true);
@@ -75,7 +77,7 @@ describe("shouldRunCleanupDeepPass — 기동 게이트", () => {
   test("켜진 단계 0 → 안 켬(슬롯은 준비됐어도 할 일 없음)", () => {
     expect(
       shouldRunCleanupDeepPass(
-        base({ regexStageOn: false, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false }),
+        base({ regexStageOn: false, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false, conflictResolveStageOn: false, duplicateMergeStageOn: false }),
       ),
     ).toBe(false);
   });
@@ -111,7 +113,7 @@ describe("cleanupDeepPassGateReasons — 정직한 비활성 사유", () => {
 
   test("슬롯 준비 + 단계 전부 OFF → 켜진 단계 0 사유", () => {
     const reasons = cleanupDeepPassGateReasons(
-      base({ regexStageOn: false, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false }),
+      base({ regexStageOn: false, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false, conflictResolveStageOn: false, duplicateMergeStageOn: false }),
     );
     expect(reasons.some((r) => r.includes("켜진 단계 0"))).toBe(true);
   });
@@ -123,8 +125,17 @@ describe("cleanupDeepPassGateReasons — 정직한 비활성 사유", () => {
   });
 
   test("the entity-register stage alone is enough to start the deep pass", () => {
-    const input = base({ regexStageOn: false, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: true });
+    const input = base({ regexStageOn: false, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: true, conflictResolveStageOn: false, duplicateMergeStageOn: false });
     expect(shouldRunCleanupDeepPass(input)).toBe(true);
+  });
+
+  test("충돌 정리나 중복 합치기 하나만 켜져 있어도 기동한다(단계 F 설계 6.2)", () => {
+    const off = { regexStageOn: false, summaryStageOn: false, personLinkStageOn: false, lensDraftStageOn: false, entityRegisterStageOn: false };
+    expect(shouldRunCleanupDeepPass(base({ ...off, conflictResolveStageOn: true, duplicateMergeStageOn: false }))).toBe(true);
+    expect(shouldRunCleanupDeepPass(base({ ...off, conflictResolveStageOn: false, duplicateMergeStageOn: true }))).toBe(true);
+    const none = base({ ...off, conflictResolveStageOn: false, duplicateMergeStageOn: false });
+    expect(shouldRunCleanupDeepPass(none)).toBe(false);
+    expect(cleanupDeepPassGateReasons(none).some((r) => r.includes("conflictResolve·duplicateMerge"))).toBe(true);
   });
 
   test("정상 기동 조건이면 사유 0", () => {

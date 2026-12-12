@@ -48,11 +48,13 @@ describe("saveTextInput 멱등 — 짧은 글(plain 갈래)", () => {
   test("같은 글 2회 → 노드 1개 불변 + 둘째 cacheHit=true + 같은 originNodeId", async () => {
     const content = "오늘 회의에서 결정한 사항 세 가지";
     const r1 = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content,
       source: "dashboard:manual",
       chunking: { tokenCap: 2000 },
     });
     const r2 = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content,
       source: "dashboard:manual",
       chunking: { tokenCap: 2000 },
@@ -67,8 +69,8 @@ describe("saveTextInput 멱등 — 짧은 글(plain 갈래)", () => {
 
   test("재입력이 mention_count 를 1 올린다(0→1)", async () => {
     const content = "반복되는 주제 문장";
-    const r1 = await saveTextInput(store, { content, source: "x" });
-    await saveTextInput(store, { content, source: "x" });
+    const r1 = await saveTextInput(store, { aiRecordsDecompose: false, content, source: "x" });
+    await saveTextInput(store, { aiRecordsDecompose: false, content, source: "x" });
     const row = db
       .prepare("SELECT mention_count FROM knowledge_nodes WHERE id = ?")
       .get(r1.originNodeId!) as { mention_count: number };
@@ -81,6 +83,7 @@ describe("saveTextInput 멱등 — 짧은 글(plain 갈래)", () => {
     // 비-Discord 출처를 써야 한다(정책 2026-09-20).
     const content = "민수와 함께 작업한 회의록";
     await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content,
       source: "slack",
       author: "민수",
@@ -98,6 +101,7 @@ describe("saveTextInput 멱등 — 짧은 글(plain 갈래)", () => {
 
     // 재입력 — wiring skip 이므로 엣지 수가 그대로여야 한다.
     const r2 = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content,
       source: "slack",
       author: "민수",
@@ -113,8 +117,8 @@ describe("saveTextInput 멱등 — 짧은 글(plain 갈래)", () => {
   });
 
   test("다른 글은 별 노드(회귀 0)", async () => {
-    await saveTextInput(store, { content: "첫 번째 글", source: "x" });
-    const r2 = await saveTextInput(store, { content: "두 번째 다른 글", source: "x" });
+    await saveTextInput(store, { aiRecordsDecompose: false, content: "첫 번째 글", source: "x" });
+    const r2 = await saveTextInput(store, { aiRecordsDecompose: false, content: "두 번째 다른 글", source: "x" });
     expect(r2.cacheHit).toBe(false);
     expect(count(db, "SELECT COUNT(*) AS c FROM knowledge_nodes")).toBe(2);
   });
@@ -128,14 +132,14 @@ describe("saveTextInput 멱등 — 긴 글(청크 갈래)", () => {
     const content = [para(1), para(2), para(3), para(4)].join("\n\n");
     const chunking = { tokenCap: 20, strategy: "paragraph" as const };
 
-    const r1 = await saveTextInput(store, { content, source: "x", chunking });
+    const r1 = await saveTextInput(store, { aiRecordsDecompose: false, content, source: "x", chunking });
     expect(r1.chunkNodeIds.length).toBeGreaterThan(0);
     const nodesAfterFirst = count(
       db,
       "SELECT COUNT(*) AS c FROM knowledge_nodes",
     );
 
-    const r2 = await saveTextInput(store, { content, source: "x", chunking });
+    const r2 = await saveTextInput(store, { aiRecordsDecompose: false, content, source: "x", chunking });
     expect(r2.cacheHit).toBe(true);
     expect(r2.originNodeId).toBe(r1.originNodeId);
     // origin + 청크 모두 재생성 0 — 노드 수 불변.

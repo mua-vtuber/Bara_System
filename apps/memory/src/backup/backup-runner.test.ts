@@ -9,7 +9,7 @@
  */
 import { describe, test, expect, afterEach, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, writeFileSync, existsSync, statSync, readdirSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, statSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupTempDir } from "../db/wal-test-helpers.ts";
 import {
@@ -18,7 +18,17 @@ import {
   applyRetention,
   BackupError,
 } from "./backup-runner.ts";
-import { readManifest, listValidRounds, MANIFEST_NAME } from "./backup-manifest.ts";
+import {
+  readManifest,
+  listValidRounds,
+  listVerifiedRounds,
+  isVerifiedManifest,
+  writeManifest,
+  roundDirName,
+  BACKUP_MANIFEST_VERSION,
+  MANIFEST_NAME,
+} from "./backup-manifest.ts";
+import { CURRENT_SCHEMA_VERSION } from "../db/migrations.ts";
 import {
   getBackupStatus,
   recordBackupSuccess,
@@ -26,7 +36,7 @@ import {
   recordNextRunAt,
   resetBackupStatus,
 } from "./backup-status.ts";
-import { makeEnv, depsOf, TEST_ASSET_NAME, type BackupTestEnv } from "./backup-test-env.ts";
+import { makeEnv, depsOf, TEST_ASSET_BYTES, TEST_ASSET_NAME, type BackupTestEnv } from "./backup-test-env.ts";
 
 const envs: BackupTestEnv[] = [];
 afterEach(() => {
@@ -37,6 +47,10 @@ afterEach(() => {
   }
 });
 
+/** 중단되지 않는 신호 — 중단을 시험하지 않는 회차가 쓴다. */
+const NO_ABORT = new AbortController().signal;
+const DAY_MS = 24 * 3600 * 1000;
+
 function newEnv(): BackupTestEnv {
   const e = makeEnv();
   envs.push(e);
@@ -46,7 +60,7 @@ function newEnv(): BackupTestEnv {
 describe("runBackupRound", () => {
   test("스냅샷 무결 + 행 보존 + manifest 마지막 기록", async () => {
     const e = newEnv();
-    const { roundDir, manifest } = await runBackupRound(depsOf(e));
+    const { roundDir, manifest } = await runBackupRound(depsOf(e), NO_ABORT);
     const snapName = manifest.files.find((f) => f.name.endsWith(".sqlite"))!.name;
     const snap = new Database(join(roundDir, snapName), { readonly: true });
     expect(
@@ -59,6 +73,12 @@ describe("runBackupRound", () => {
     snap.close();
     expect(existsSync(join(roundDir, MANIFEST_NAME))).toBe(true);
     expect(readManifest(roundDir)).not.toBeNull();
+    // 2판: 일꾼 검증 기록 + 파일마다 sha256 — 검증 회차 목록에 오른다.
+    expect(manifest.manifestVersion).toBe(BACKUP_MANIFEST_VERSION);
+    expect(manifest.verification?.quickCheck).toBe("ok");
+    expect(manifest.files.every((f) => typeof f.sha256 === "string" && f.sha256.length === 64)).toBe(true);
+    expect(isVerifiedManifest(manifest)).toBe(true);
+    expect(listVerifiedRounds(e.backupDir).map((r) => r.dir)).toEqual([roundDir]);
     expect(manifest.assets).toEqual([TEST_ASSET_NAME]);
     expect(existsSync(join(e.backupDir, "assets-mirror", TEST_ASSET_NAME))).toBe(true);
     // secrets 는 회차 폴더에 포함(서버측 완전 세트) — 다운로드 제외는 T5 의 몫.
@@ -73,7 +93,7 @@ describe("runBackupRound", () => {
     e.db
       .prepare("INSERT INTO knowledge_nodes (content, memory_type, created_at) VALUES (?, ?, ?)")
       .run("WAL 안 글", "note", "2026-07-03 12:01:00");
-    const { roundDir, manifest } = await runBackupRound(depsOf(e));
+    const { roundDir, manifest } = await runBackupRound(depsOf(e), NO_ABORT);
     const snapName = manifest.files.find((f) => f.name.endsWith(".sqlite"))!.name;
     const snap = new Database(join(roundDir, snapName), { readonly: true });
     expect(
@@ -84,16 +104,17 @@ describe("runBackupRound", () => {
 
   test(":memory: DB 는 BackupError — silent skip 금지", async () => {
     const e = newEnv();
-    await expect(runBackupRound({ ...depsOf(e), dbPath: ":memory:" })).rejects.toBeInstanceOf(
-      BackupError,
-    );
+    await expect(runBackupRound({ ...depsOf(e), dbPath: ":memory:" }, NO_ABORT)).rejects.toMatchObject({
+      name: "BackupError",
+      stage: "setup",
+    });
   });
 
   test("실패 시 부분 산출물 삭제 — backupDir 를 파일로 막아 mkdir 실패 유도", async () => {
     const e = newEnv();
     const blocked = join(e.dir, "blocked");
     writeFileSync(blocked, "not-a-dir");
-    await expect(runBackupRound({ ...depsOf(e), backupDir: blocked })).rejects.toBeInstanceOf(
+    await expect(runBackupRound({ ...depsOf(e), backupDir: blocked }, NO_ABORT)).rejects.toBeInstanceOf(
       BackupError,
     );
   });
@@ -108,7 +129,7 @@ describe("runBackupRound", () => {
     const originalBytes = statSync(join(e.assetDir, "content", TEST_ASSET_NAME)).size;
     expect(statSync(tornMirror).size).not.toBe(originalBytes);
 
-    const { manifest } = await runBackupRound(depsOf(e));
+    const { manifest } = await runBackupRound(depsOf(e), NO_ABORT);
     // 크기 불일치를 감지해 다시 복사 — 미러가 원본과 크기 일치로 복구.
     expect(statSync(tornMirror).size).toBe(originalBytes);
     expect(manifest.assets).toEqual([TEST_ASSET_NAME]);
@@ -116,6 +137,70 @@ describe("runBackupRound", () => {
     expect(
       readdirSync(mirrorDir).some((n) => n.includes(".tmp-")),
     ).toBe(false);
+  });
+
+  test("크기는 같지만 내용이 이름의 sha256 과 다른 미러 파일은 재사용하지 않고 다시 복사한다", async () => {
+    const e = newEnv();
+    const mirrorDir = join(e.backupDir, "assets-mirror");
+    mkdirSync(mirrorDir, { recursive: true });
+    const mirror = join(mirrorDir, TEST_ASSET_NAME);
+    // 원본과 같은 9바이트지만 내용이 다르다 — 크기만 보면 재사용된다.
+    writeFileSync(mirror, "x".repeat(TEST_ASSET_BYTES.length));
+    await runBackupRound(depsOf(e), NO_ABORT);
+    expect(readFileSync(mirror, "utf8")).toBe(TEST_ASSET_BYTES);
+    expect(readdirSync(mirrorDir).some((n) => n.includes(".tmp-"))).toBe(false);
+  });
+
+  test("상한 첨부는 사본에서 빼고 DB 백업 회차는 남기며 manifest 에 그 파일 이름을 싣는다(판정 R113 Jx5-2)", async () => {
+    const e = newEnv();
+    // 원본 첨부가 이름의 해시와 다른 내용으로 상했다(같은 크기) — 미러는 비어 있어 새로 복사한다.
+    writeFileSync(join(e.assetDir, "content", TEST_ASSET_NAME), "z".repeat(TEST_ASSET_BYTES.length));
+    const okBytes = "멀쩡한 첨부";
+    const okName = `${new Bun.CryptoHasher("sha256").update(okBytes).digest("hex")}.txt`;
+    writeFileSync(join(e.assetDir, "content", okName), okBytes);
+    const { roundDir, manifest } = await runBackupRound(depsOf(e), NO_ABORT);
+    // DB 스냅샷 회차는 검증 완료 회차로 남는다.
+    expect(isVerifiedManifest(manifest)).toBe(true);
+    expect(listVerifiedRounds(e.backupDir).map((r) => r.dir)).toEqual([roundDir]);
+    // 상한 첨부는 사본(assets·미러)에 없고 빠진 목록에 이름만 있다.
+    expect(manifest.assets).toEqual([okName]);
+    expect(manifest.corruptAssets).toEqual([TEST_ASSET_NAME]);
+    expect(readManifest(roundDir)?.corruptAssets).toEqual([TEST_ASSET_NAME]);
+    const mirrorDir = join(e.backupDir, "assets-mirror");
+    expect(readdirSync(mirrorDir)).toEqual([okName]);
+  });
+
+  test("이름과 맞는 미러 사본이 있으면 원본 첨부가 상해(크기까지 달라)도 그 사본을 쓰고 빠진 첨부로 세지 않는다", async () => {
+    const e = newEnv();
+    const mirrorDir = join(e.backupDir, "assets-mirror");
+    mkdirSync(mirrorDir, { recursive: true });
+    writeFileSync(join(mirrorDir, TEST_ASSET_NAME), TEST_ASSET_BYTES);
+    writeFileSync(join(e.assetDir, "content", TEST_ASSET_NAME), "상한 원본이 길이도 다르다");
+    const { manifest } = await runBackupRound(depsOf(e), NO_ABORT);
+    expect(manifest.assets).toEqual([TEST_ASSET_NAME]);
+    expect(manifest.corruptAssets).toEqual([]);
+    expect(readFileSync(join(mirrorDir, TEST_ASSET_NAME), "utf8")).toBe(TEST_ASSET_BYTES);
+  });
+
+  test("{sha}.{ext} 꼴이 아닌 첨부 이름은 대조할 해시가 없어 지금처럼 복사만 한다", async () => {
+    const e = newEnv();
+    const odd = "upload-left-over.bin";
+    writeFileSync(join(e.assetDir, "content", odd), "odd-bytes");
+    const { manifest } = await runBackupRound(depsOf(e), NO_ABORT);
+    expect(manifest.assets).toEqual([TEST_ASSET_NAME, odd].sort());
+    expect(readFileSync(join(e.backupDir, "assets-mirror", odd), "utf8")).toBe("odd-bytes");
+  });
+
+  test("이름의 sha256 과 내용이 맞는 미러 파일은 다시 복사하지 않는다", async () => {
+    const e = newEnv();
+    const mirrorDir = join(e.backupDir, "assets-mirror");
+    mkdirSync(mirrorDir, { recursive: true });
+    const mirror = join(mirrorDir, TEST_ASSET_NAME);
+    writeFileSync(mirror, TEST_ASSET_BYTES);
+    const before = statSync(mirror);
+    await runBackupRound(depsOf(e), NO_ABORT);
+    expect(statSync(mirror).ino).toBe(before.ino);
+    expect(statSync(mirror).mtimeMs).toBe(before.mtimeMs);
   });
 
   test("이미 있는 자산 미러를 `..` 가 든 상대 backupDir(../backups)로 줘도 회차가 끝난다 — Bun 1.3.6 / Windows mkdir EEXIST 회귀", async () => {
@@ -126,7 +211,7 @@ describe("runBackupRound", () => {
     process.chdir(join(e.dir, "cwd"));
     let assets: string[] = [];
     try {
-      assets = (await runBackupRound({ ...depsOf(e), backupDir: "../backups" })).manifest.assets;
+      assets = (await runBackupRound({ ...depsOf(e), backupDir: "../backups" }, NO_ABORT)).manifest.assets;
     } finally {
       process.chdir(before);
     }
@@ -136,9 +221,11 @@ describe("runBackupRound", () => {
 });
 
 describe("cleanupIncompleteRounds + applyRetention", () => {
-  test("manifest 없는 회차 청소 + 보존일 초과 회차·고아 미러 정리", async () => {
+  test("manifest 없는 회차 청소 + 보존일 초과 회차·고아 미러 정리(최소 1개 보관)", async () => {
     const e = newEnv();
-    const r1 = await runBackupRound(depsOf(e));
+    const nowMs = Date.now();
+    const r1 = await runBackupRound({ ...depsOf(e), now: () => nowMs - 10 * DAY_MS }, NO_ABORT);
+    const r2 = await runBackupRound({ ...depsOf(e), now: () => nowMs }, NO_ABORT);
     // pre-migration/ 은 T4 소유 — 청소·retention 이 건드리면 안 된다.
     const preMigration = join(e.backupDir, "pre-migration");
     mkdirSync(preMigration, { recursive: true });
@@ -150,14 +237,70 @@ describe("cleanupIncompleteRounds + applyRetention", () => {
     expect(cleanupIncompleteRounds(e.backupDir)).toEqual([half]);
     expect(existsSync(half)).toBe(false);
     expect(existsSync(r1.roundDir)).toBe(true); // 유효 회차 보존
-    expect(listValidRounds(e.backupDir).map((r) => r.dir)).toEqual([r1.roundDir]);
-    // retention: 8일 뒤 시각으로 1회차 만료
-    const nowMs = r1.manifest.epochMs + 8 * 24 * 3600 * 1000;
-    const out = applyRetention(e.backupDir, 7, nowMs);
-    expect(out.roundsRemoved).toEqual([r1.roundDir]);
-    expect(out.assetsRemoved).toEqual([join(e.backupDir, "assets-mirror", TEST_ASSET_NAME)]);
+    expect(listValidRounds(e.backupDir).map((r) => r.dir)).toEqual([r1.roundDir, r2.roundDir]);
+    // 어느 회차도 가리키지 않는 미러 파일 — 고아로 지워져야 한다.
+    const orphan = join(e.backupDir, "assets-mirror", "b".repeat(64) + ".png");
+    writeFileSync(orphan, "orphan");
+    // retention: 7일, 최소 1개 — 10일 된 r1 은 지우고 최신 검증 회차 r2 는 남긴다.
+    const out = applyRetention(e.backupDir, 7, 1, nowMs);
+    expect(out.removed).toEqual([r1.roundDir, orphan]);
     expect(existsSync(r1.roundDir)).toBe(false);
+    expect(existsSync(r2.roundDir)).toBe(true);
+    expect(existsSync(join(e.backupDir, "assets-mirror", TEST_ASSET_NAME))).toBe(true);
     expect(existsSync(join(preMigration, "keep.sqlite"))).toBe(true);
+  });
+
+  test("최소 개수 — 검증 회차 4개가 모두 10일 전이어도 min 3 이면 가장 오래된 1개만 지운다", async () => {
+    const e = newEnv();
+    const nowMs = Date.now();
+    const rounds = [];
+    for (let i = 0; i < 4; i++) {
+      rounds.push(await runBackupRound({ ...depsOf(e), now: () => nowMs - 10 * DAY_MS + i * 1000 }, NO_ABORT));
+    }
+    expect(listVerifiedRounds(e.backupDir)).toHaveLength(4);
+    const out = applyRetention(e.backupDir, 7, 3, nowMs);
+    expect(out.removed).toEqual([rounds[0]!.roundDir]);
+    expect(listVerifiedRounds(e.backupDir).map((r) => r.dir)).toEqual(rounds.slice(1).map((r) => r.roundDir));
+  });
+
+  test("검증 0개면 옛 회차 보존 — 검증 기록 없는 옛 회차 2개가 10일 전이어도 둘 다 남는다", () => {
+    const e = newEnv();
+    const nowMs = Date.now();
+    const oldDirs: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const epochMs = nowMs - 10 * DAY_MS + i * 1000;
+      const dir = join(e.backupDir, roundDirName(epochMs, "Asia/Seoul"));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "bara.sqlite"), "v1-snapshot");
+      // 1판 manifest(manifestVersion·sha256·verification 없음).
+      writeManifest(dir, {
+        timestamp: `2026-01-0${i + 1} 04:00:00`,
+        epochMs,
+        appVersion: "0.1.0",
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        files: [{ name: "bara.sqlite", bytes: 11 }],
+        assets: [],
+        durationMs: 1,
+      });
+      oldDirs.push(dir);
+    }
+    expect(listVerifiedRounds(e.backupDir)).toEqual([]);
+    const out = applyRetention(e.backupDir, 7, 3, nowMs);
+    expect(out.removed).toEqual([]);
+    expect(oldDirs.every((d) => existsSync(d))).toBe(true);
+  });
+});
+
+describe("runBackupRound — 검증 실패", () => {
+  test("기대 스키마 버전+1 로 회차 → 회차 폴더 없음, BackupError 단계 schema", async () => {
+    const e = newEnv();
+    const err = await runBackupRound({ ...depsOf(e), schemaVersion: CURRENT_SCHEMA_VERSION + 1 }, NO_ABORT).then(
+      () => null,
+      (x: unknown) => x,
+    );
+    expect(err).toBeInstanceOf(BackupError);
+    expect((err as BackupError).stage).toBe("schema");
+    expect(existsSync(e.backupDir) ? readdirSync(e.backupDir).filter((n) => n.startsWith("round-")) : []).toEqual([]);
   });
 });
 
@@ -175,11 +318,12 @@ describe("backup-status 싱글턴", () => {
       at: "2026-07-03 04:00:00",
       roundDir: "/backups/round-20260703-040000",
     });
-    recordBackupFailure("2026-07-04 04:00:00", "disk full");
+    recordBackupFailure("2026-07-04 04:00:00", "disk full", "copy");
     expect(getBackupStatus().lastResult).toEqual({
       ok: false,
       at: "2026-07-04 04:00:00",
       error: "disk full",
+      stage: "copy",
     });
     recordNextRunAt("2026-07-05T04:00:00+09:00");
     expect(getBackupStatus().nextRunAt).toBe("2026-07-05T04:00:00+09:00");

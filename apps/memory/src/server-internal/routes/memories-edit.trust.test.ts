@@ -12,6 +12,7 @@
  * buildMemoryApi 라우트 → bun:sqlite(:memory:) + Bgem3Embedder. mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -57,6 +58,7 @@ beforeEach(() => {
   store = new SqliteMemoryStore(db, embedder);
   settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   const inner = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),

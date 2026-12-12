@@ -39,6 +39,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT } from "./memory/extractor-output-limit.ts";
+import { createTestConflictScan } from "./test-utils/conflict-scan-queue.ts";
 
 let embedder: Bgem3Embedder;
 
@@ -78,10 +79,10 @@ describe("startBackfillScheduler 입력 검증", () => {
       baseUrl: "http://127.0.0.1:11434",
       model: "qwen3:4b-instruct",
     });
-    const extractor = new MemoryExtractor(llm, store, embedder);
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
 
     expect(() =>
-      startBackfillScheduler(extractor, store, { intervalMs: 59_999, retry: TEST_EXTRACTION_BACKFILL_RETRY }),
+      startBackfillScheduler(extractor, store, { aiRecordsDecompose: () => false, intervalMs: 59_999, retry: TEST_EXTRACTION_BACKFILL_RETRY }),
     ).toThrow();
 
     db.close();
@@ -100,12 +101,13 @@ describe("스케줄러 사이클 — 후보 0개", () => {
       baseUrl: "http://127.0.0.1:11434",
       model: "qwen3:4b-instruct",
     });
-    extractor = new MemoryExtractor(llm, store, embedder);
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
   });
   afterEach(() => { db.close(); });
 
   test("DB가 비어있으면 tickNow → candidatesFound 0, LLM 호출 없음", async () => {
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 5,
@@ -121,12 +123,59 @@ describe("스케줄러 사이클 — 후보 0개", () => {
     await handle.stop();
   });
 
+  test("aiRecordsDecompose 는 주기마다 다시 읽는다 — 거짓이면 MCP 저장 기록은 후보가 아니고, 참으로 바꾸면 다음 주기에 후보가 된다 (설계 2.4, 판정 R46)", async () => {
+    // MCP 로 저장된 auto_capture 원문 하나.
+    const mcpRecord = "AI 가 정리한 배포 결정 기록";
+    await store.addNode({ content: mcpRecord, sourceType: "auto_capture", platform: "mcp" });
+    // 실제 LLM 을 부르지 않도록 준비 단계만 바꿔 끼운다 — 무엇이 추출 입력으로 넘어갔는지만 본다.
+    // 항목 0건 준비 결과를 돌려 잠금 안 저장과 완료 표시까지 실제로 흐르게 한다.
+    const extracted: string[] = [];
+    extractor.prepareExtraction = (async (input: { text: string }) => {
+      extracted.push(input.text);
+      return { sourceText: input.text, now: new Date(), items: [], rawResponse: "" };
+    }) as typeof extractor.prepareExtraction;
+
+    // 설정 값을 흉내 내는 변수 — 스케줄러를 다시 만들지 않고 실행 중에 바꾼다.
+    let decompose = false;
+    let reads = 0;
+    const handle = startBackfillScheduler(extractor, store, {
+      intervalMs: 60_000,
+      retry: TEST_EXTRACTION_BACKFILL_RETRY,
+      batchSize: 5,
+      aiRecordsDecompose: () => {
+        reads += 1;
+        return decompose;
+      },
+    });
+    try {
+      // 거짓: AI 가 쓴 기록은 후보에서 빠져 추출 입력이 없다.
+      const first = await handle.tickNow();
+      expect(first.candidatesFound).toBe(0);
+      expect(first.processed).toBe(0);
+      expect(extracted).toEqual([]);
+
+      // 실행 중에 참으로 바꾸면 재시작 없이 다음 주기에 그 MCP 원문이 후보가 되어 처리된다.
+      decompose = true;
+      const second = await handle.tickNow();
+      expect(second.candidatesFound).toBe(1);
+      expect(second.processed).toBe(1);
+      expect(second.failures).toBe(0);
+      expect(extracted).toEqual([mcpRecord]);
+
+      // 시작 때 한 번 읽어 두지 않고, 사이클마다 지금 값을 읽는다.
+      expect(reads).toBe(2);
+    } finally {
+      await handle.stop();
+    }
+  });
+
   test("llm_extract 노드만 있어도 후보로 안 잡힘 (source_type 필터)", async () => {
     await store.addNode({
       content: "이미 분해된 자식 노드",
       sourceType: "llm_extract",
     });
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 5,
@@ -143,6 +192,7 @@ describe("스케줄러 사이클 — 후보 0개", () => {
       importance: 0.1,
     });
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 5,
@@ -155,6 +205,7 @@ describe("스케줄러 사이클 — 후보 0개", () => {
 
   test("stop() 후 tickNow는 즉시 빈 사이클 반환", async () => {
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
     });
@@ -166,6 +217,7 @@ describe("스케줄러 사이클 — 후보 0개", () => {
 
   test("lastSummary는 첫 사이클 전엔 null, 한 번 돌리면 채워짐", async () => {
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
     });
@@ -179,6 +231,7 @@ describe("스케줄러 사이클 — 후보 0개", () => {
   test("onCycleComplete 콜백이 사이클마다 호출됨", async () => {
     const captured: Array<number> = [];
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       onCycleComplete: (s) => captured.push(s.candidatesFound),
@@ -223,7 +276,7 @@ describe("startGenericBackfillScheduler — 시계 정렬 재예약 (extractor w
       baseUrl: "http://127.0.0.1:11434",
       model: "qwen3:4b-instruct",
     });
-    extractor = new MemoryExtractor(llm, store, embedder);
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
   });
   afterEach(() => {
     db.close();
@@ -235,6 +288,7 @@ describe("startGenericBackfillScheduler — 시계 정렬 재예약 (extractor w
     const captured: { fn: () => void; ms: number }[] = [];
     let nowMs = new Date("2026-06-02T10:07:00+09:00").getTime();
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 30 * 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       now: () => nowMs,
@@ -268,6 +322,7 @@ describe("startGenericBackfillScheduler — 시계 정렬 재예약 (extractor w
     const captured: { fn: () => void; ms: number }[] = [];
     const nowMs = new Date("2026-06-02T10:07:00+09:00").getTime();
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 30 * 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       offsetMin: 15,
@@ -292,6 +347,7 @@ describe("startGenericBackfillScheduler — 시계 정렬 재예약 (extractor w
     let cancelled = 0;
     const nowMs = new Date("2026-06-02T10:07:00+09:00").getTime();
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 30 * 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       now: () => nowMs,
@@ -350,7 +406,7 @@ describe("백필 사이클 — 추출 후 완료 마킹 (Task 5 / 실제 extract
       baseUrl: "http://127.0.0.1:11434",
       model: "qwen3:4b-instruct",
     });
-    extractor = new MemoryExtractor(llm, store, embedder);
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
   });
   afterEach(() => {
     db.close();
@@ -383,6 +439,7 @@ describe("백필 사이클 — 추출 후 완료 마킹 (Task 5 / 실제 extract
     ).toEqual([raw, chunk].sort());
 
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 10,
@@ -429,7 +486,7 @@ describe("백필 사이클 — Q1 태그 전처리 (prepareExtraction.text = cle
       baseUrl: "http://127.0.0.1:1",
       model: "qwen3:4b-instruct",
     });
-    extractor = new MemoryExtractor(llm, store, embedder);
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
   });
   afterEach(() => {
     db.close();
@@ -471,6 +528,7 @@ describe("백필 사이클 — Q1 태그 전처리 (prepareExtraction.text = cle
     const captured = captureExtractInputs();
 
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 10,
@@ -495,6 +553,7 @@ describe("백필 사이클 — Q1 태그 전처리 (prepareExtraction.text = cle
     const captured = captureExtractInputs();
 
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 10,
@@ -519,6 +578,7 @@ describe("백필 사이클 — Q1 태그 전처리 (prepareExtraction.text = cle
     captureExtractInputs();
 
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 10,
@@ -542,6 +602,7 @@ describe("백필 사이클 — Q1 태그 전처리 (prepareExtraction.text = cle
     const captured = captureExtractInputs();
 
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 10,
@@ -873,7 +934,7 @@ describe("백필 재처리 — 태그 wiring 중복 누적 0 (T4)", () => {
       baseUrl: "http://127.0.0.1:11434",
       model: "qwen3:4b-instruct",
     });
-    extractor = new MemoryExtractor(llm, store, embedder);
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
   });
   afterEach(() => {
     db.close();
@@ -907,6 +968,7 @@ describe("백필 재처리 — 태그 wiring 중복 누적 0 (T4)", () => {
   test("#태그 글 입력 후 backfill 3회 재처리 → tagged_with 증가 0", async () => {
     // 입력 시점 wiring — backfill mode 라 plain 갈래(추출 동기 안 함, 입력 시점 wiring 1회).
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#만화 본문 메모",
       source: "dashboard:manual",
       chunking: { tokenCap: 2000 },
@@ -923,6 +985,7 @@ describe("백필 재처리 — 태그 wiring 중복 누적 0 (T4)", () => {
     // wiring 을 안 한다. Ollama 미가동이면 failures 로 집계되지만 어느 경우든 태그
     // 엣지는 늘지 않아야 한다(추출 사이클과 무관).
     const handle = startBackfillScheduler(extractor, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       retry: TEST_EXTRACTION_BACKFILL_RETRY,
       batchSize: 10,

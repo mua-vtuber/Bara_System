@@ -4,6 +4,7 @@
  *
  * 무상태 서버(요청마다 새 McpServer)에서 oninitialized 가 연결 1회에 정확히 한 번 세지는지도 여기서 확인한다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -43,7 +44,7 @@ beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), "bara-mcp-usage-"));
   db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
-  const deps: MemoryApiDeps = { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
+  const deps: MemoryApiDeps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
   sseTokens = new SseTokenStore(join(tmpDir, "tokens.json"));
   const outer = new Hono({ strict: false });
   outer.use("*", createAuthGate({

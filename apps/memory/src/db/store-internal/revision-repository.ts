@@ -8,7 +8,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-import type { MemoryRevision, RevisionType } from "../../memory/types.ts";
+import type { MemoryRevision, RevisionSummary, RevisionType } from "../../memory/types.ts";
 import type { MemoryRevisionRow } from "./row-types.ts";
 import { nowKst, rowToMemoryRevision } from "./helpers.ts";
 import { inIdBatches, sqlPlaceholders } from "./id-batches.ts";
@@ -152,6 +152,61 @@ export class RevisionRepository {
       )
       .all(nodeId, nodeId) as MemoryRevisionRow[];
     return rows.map(rowToMemoryRevision);
+  }
+
+  /**
+   * 여러 노드의 수정 이력 요약을 한 번의 질의(묶음마다)로 읽는다. 노드마다 따로 묻지 않는다.
+   * 노드와 관련된 행의 기준은 getRevisionsForNode 와 같다(old_node_id 또는 new_node_id 일치).
+   * 노드마다 total(전체 건수)과 최신순 recent(최대 limit 건)를 싣고, 이력이 없는 노드도
+   * `{ total: 0, recent: [] }` 로 한 칸을 채운다(조회가 성공해 0건이었다는 정직한 값).
+   * oldExcerpt 는 old_content 앞 excerptMaxChars 글자(본문이 지워졌거나 없으면 null).
+   */
+  getRevisionSummariesForNodes(
+    nodeIds: readonly number[],
+    limit: number,
+    excerptMaxChars: number,
+  ): Map<number, RevisionSummary> {
+    if (!Number.isInteger(limit) || limit < 1) throw new Error(`revision summary limit must be a positive integer, got ${limit}`);
+    if (!Number.isInteger(excerptMaxChars) || excerptMaxChars < 1) {
+      throw new Error(`revision excerpt length must be a positive integer, got ${excerptMaxChars}`);
+    }
+    const result = new Map<number, RevisionSummary>();
+    const unique = [...new Set(nodeIds)];
+    for (const id of unique) result.set(id, { total: 0, recent: [] });
+    for (const batch of inIdBatches(unique)) {
+      const list = sqlPlaceholders(batch.length);
+      // dynamic SQL: placeholder count varies, keep prepare()
+      const rows = this.db
+        .prepare(
+          `WITH rel AS (
+             SELECT old_node_id AS node_id, id FROM memory_revisions WHERE old_node_id IN (${list})
+             UNION
+             SELECT new_node_id AS node_id, id FROM memory_revisions WHERE new_node_id IN (${list})
+           ), ranked AS (
+             SELECT rel.node_id AS nodeId, r.id AS id, r.revision_type AS revisionType, r.created_at AS createdAt,
+                    CASE WHEN r.old_node_id = rel.node_id THEN r.new_node_id ELSE r.old_node_id END AS otherNodeId,
+                    r.editor AS editor, r.reason AS reason, substr(r.old_content, 1, ?) AS oldExcerpt,
+                    ROW_NUMBER() OVER (PARTITION BY rel.node_id ORDER BY r.created_at DESC, r.id DESC) AS rn,
+                    COUNT(*) OVER (PARTITION BY rel.node_id) AS total
+             FROM rel JOIN memory_revisions r ON r.id = rel.id
+           )
+           SELECT nodeId, id, revisionType, createdAt, otherNodeId, editor, reason, oldExcerpt, total
+           FROM ranked WHERE rn <= ? ORDER BY nodeId, rn`,
+        )
+        .all(...batch, ...batch, excerptMaxChars, limit) as Array<{
+          nodeId: number; id: number; revisionType: RevisionType; createdAt: string; otherNodeId: number | null;
+          editor: string | null; reason: string | null; oldExcerpt: string | null; total: number;
+        }>;
+      for (const row of rows) {
+        const summary = result.get(row.nodeId)!;
+        summary.total = row.total;
+        summary.recent.push({
+          id: row.id, revisionType: row.revisionType, createdAt: row.createdAt, otherNodeId: row.otherNodeId,
+          editor: row.editor, reason: row.reason, oldExcerpt: row.oldExcerpt,
+        });
+      }
+    }
+    return result;
   }
 
   /**

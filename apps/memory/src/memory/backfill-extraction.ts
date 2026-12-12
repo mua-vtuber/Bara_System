@@ -82,6 +82,45 @@ export interface PreparedBackfillRechunk extends PreparedBackfillBase {
 /** 잠금 밖에서 준비한 백필 후보 한 건. */
 export type PreparedBackfill = PreparedBackfillExtract | PreparedBackfillRechunk;
 
+/**
+ * 잠금 안 재확인에 쓰는 후보 조건 — 후보를 뽑을 때(getBackfillCandidates) 쓴 값과 같은 값을 넘긴다.
+ * excludeAiAuthored 는 settings.extractor.aiRecords.decompose !== true 다. 필수 칸이다 — 기본값을
+ * 두면 넘기는 것을 빠뜨려도 조용히 넘어간다(2026-12-08 판정 R50).
+ */
+export interface BackfillEligibility {
+  readonly excludeAiAuthored: boolean;
+}
+
+/**
+ * 백필 후보의 created_at 이 날짜로 읽히지 않는다. 상대 날짜("내일")의 기준 시각을 정할 수 없으므로
+ * 지금 시각으로 대신하지 않고 그 후보 한 건을 실패로 멈춘다(2026-12-08 단계 B 설계 4.2 6번).
+ * 백필 반복문은 이 오류를 다른 후보 실패와 같이 기록하고 다음 후보로 넘어간다.
+ */
+export class BackfillCreatedAtInvalidError extends Error {
+  readonly nodeId: number;
+  readonly createdAt: string;
+  constructor(nodeId: number, createdAt: string) {
+    super(
+      `백필 후보 ${nodeId} 의 created_at(${JSON.stringify(createdAt)})을 날짜로 읽지 못했다 — ` +
+        "상대 날짜의 기준 시각을 정할 수 없어 추출하지 않았다",
+    );
+    this.name = "BackfillCreatedAtInvalidError";
+    this.nodeId = nodeId;
+    this.createdAt = createdAt;
+  }
+}
+
+/**
+ * 원본이 저장된 시각 — 백필 추출의 기준 시각(now). 날짜 환산("내일"·"지난주")은 추출이 도는 때가
+ * 아니라 글을 쓴 때를 기준으로 한다. created_at 은 설정 시간대의 벽시계 문자열이고, 날짜 환산
+ * (event-date.ts)도 Date 의 지역 시각 값을 읽으므로 둘이 같은 벽시계 날짜를 본다.
+ */
+export function backfillReferenceTime(node: Pick<MemoryNode, "id" | "createdAt">): Date {
+  const now = new Date(node.createdAt);
+  if (Number.isNaN(now.getTime())) throw new BackfillCreatedAtInvalidError(node.id, node.createdAt);
+  return now;
+}
+
 /** LLM 에 넘긴 입력과 그 응답. */
 export interface PreparedBackfillExtraction {
   /** LLM 에 넘긴 본문 — 태그를 뺀 본문. */
@@ -104,6 +143,9 @@ export type BackfillCommitOutcome =
  *
  * chunking 은 저장 경로와 같은 청크 설정(settings.chunking)이다. 이 기준으로 긴 auto_capture
  * 원문은 LLM 을 부르지 않고 재청크 준비만 돌려준다.
+ *
+ * 추출의 기준 시각은 원본의 created_at 이다(backfillReferenceTime). 날짜로 읽히지 않으면
+ * BackfillCreatedAtInvalidError 를 던진다 — LLM 을 부르기 전이다.
  */
 export async function prepareBackfillCandidate(
   extractor: MemoryExtractor,
@@ -127,9 +169,11 @@ export async function prepareBackfillCandidate(
   if (llmInputText.trim().length === 0) {
     return { kind: "extract", nodeId, content: node.content, revision, extraction: null };
   }
+  const now = backfillReferenceTime(node);
   const context = await buildExtractionContext(store, node.content, llmInputText);
   const prepared = await extractor.prepareExtraction(
     backfillExtractInput(node, llmInputText, context),
+    { now },
   );
   return {
     kind: "extract", nodeId, content: node.content, revision,
@@ -141,19 +185,21 @@ export async function prepareBackfillCandidate(
  * 준비 결과를 쓰기 잠금 안에서 저장한다. 후보가 준비 때와 달라졌으면 아무것도 쓰지 않고
  * discarded 와 이유를 돌려준다. onCommitted 는 저장·재청크가 끝난 직후 같은 잠금 안에서 부른다 — 백필 스케줄러가
  * 실패 기록 줄을 지우는 자리다(2026-10-14 spec 4.5 — 성공 저장과 같은 잠금 안). 버림(discarded)에는 부르지 않는다.
+ * eligibility 는 후보를 뽑을 때 쓴 조건과 같은 값이다 — 잠금 안 재확인이 같은 기준으로 본다.
  */
 export async function commitBackfillCandidate(
   extractor: MemoryExtractor,
   store: SqliteMemoryStore,
   prepared: PreparedBackfill,
+  eligibility: BackfillEligibility,
   onCommitted?: () => void,
 ): Promise<BackfillCommitOutcome> {
   return withMemoryMutationLock(store, async () => {
     const node = await store.getNode(prepared.nodeId);
     if (node === null) return { kind: "discarded", reason: DISCARD_REASON.deleted };
-    // 잠금 안에서 잡은 스냅샷을 추출 저장의 충돌 검사에도 넘긴다 — 추출 한 건당 가시성 1회(SL-8).
+    // 잠금 안에서 잡은 스냅샷으로 후보가 아직 유효한지 본다(추출 저장은 충돌 판정을 하지 않아 스냅샷을 받지 않는다, C-3c).
     const snapshot = getMemoryVisibilitySnapshot(store);
-    const reason = staleReason(store, node, prepared, snapshot);
+    const reason = staleReason(store, node, prepared, snapshot, eligibility);
     if (reason !== null) return { kind: "discarded", reason };
     if (prepared.kind === "rechunk") {
       const rechunked = await rechunkLongOrigin(store, node, prepared.chunking);
@@ -173,7 +219,7 @@ export async function commitBackfillCandidate(
       // 잠금 안에서 다시 읽은 metadata 를 쓴다.
       backfillExtractInput(node, extraction.llmInputText, extraction.context),
       // 자식은 후보의 파생이다 — 계보 엣지는 저장소가 쓰고, 후보는 흡수 대상이 아니다(설계 5.9).
-      { visibility: snapshot, lineage: originExtractionLineage(node.id) },
+      { lineage: originExtractionLineage(node.id) },
     );
     // 입력 통로 통합 Task 5 (P1) — 추출 완료를 metadata 플래그로 기록한다. 청크(document_chunk)는
     // parent_of 엣지를 갖고 추출 atomic 은 merged_into 엣지를 받으므로 완료 판정을 엣지 relation
@@ -218,7 +264,7 @@ const DISCARD_REASON = {
   deleted: "원문이 삭제되었다",
   contentChanged: "준비 뒤 원문 본문이 바뀌었다",
   notVisible: "원문이 기본 조회에서 보이지 않는다(근거나 계보가 무효가 되었다)",
-  notEligible: "원문이 백필 후보 조건을 벗어났다(이미 추출되었거나 청크가 추출 단위가 되었다)",
+  notEligible: "원문이 백필 후보 조건을 벗어났다(이미 추출되었거나 청크가 추출 단위가 되었거나 AI 기록 제외 대상이다)",
 } as const;
 
 function staleReason(
@@ -226,6 +272,7 @@ function staleReason(
   node: MemoryNode,
   prepared: PreparedBackfill,
   snapshot: MemoryVisibilitySnapshot,
+  eligibility: BackfillEligibility,
 ): string | null {
   if (node.content !== prepared.content) return DISCARD_REASON.contentChanged;
   const state = readSharedMemory(node.metadata);
@@ -234,13 +281,15 @@ function staleReason(
   }
   if (!isCurrentMemory(node.metadata)) return `원문이 현재 기억이 아니다(status=${state.status})`;
   if (!snapshot.isAllowed(node.id)) return DISCARD_REASON.notVisible;
-  if (!store.nodeRepo.isBackfillCandidateEligible(node.id)) return DISCARD_REASON.notEligible;
+  if (!store.nodeRepo.isBackfillCandidateEligible(node.id, { excludeAiAuthored: eligibility.excludeAiAuthored })) {
+    return DISCARD_REASON.notEligible;
+  }
   return null;
 }
 
-/** 백필 추출 입력 — 준비와 저장이 같은 모양을 쓴다. */
-function backfillExtractInput(
-  node: MemoryNode,
+/** 백필 추출 입력 — 준비와 저장이 같은 모양을 쓴다. 파생물 다시 만들기도 같은 입력으로 추출한다(단계 F 설계 3.4). */
+export function backfillExtractInput(
+  node: Pick<MemoryNode, "author" | "platform" | "metadata" | "projectId">,
   llmInputText: string,
   context: ExtractionContext,
 ): ExtractInput {

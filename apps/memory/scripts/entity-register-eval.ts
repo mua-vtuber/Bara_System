@@ -129,7 +129,9 @@ for (const size of batches) {
       memo: { nodeId: c.id, content: c.text, createdAt: c.createdAt, alreadyLinked: [] }, result: r, index,
       allowedTypes: new Set(allowedTypes), ignoredNames: new Set(), scheduleIgnored: false, activeSchedule: null,
       // 평가 자료는 DB 없이 새 메모 한 개를 본다 — 메모 날짜 칸은 비어 있고 무시 기록도 없는 상태로 판정한다.
-      memoEventAt: { found: true, eventAt: null, source: null }, memoDateIgnored: false, autoApply: true, profile,
+      memoEventAt: { found: true, eventAt: null, source: null }, memoDateIgnored: false, autoApply: true,
+      // 평가 메모는 사람이 쓴 글로 본다(AI 기록이면 바로 반영 검사가 모두 제안으로 내려 AI 답의 정확도를 가릴 수 없다).
+      memoAiAuthored: false, profile,
     }));
   }
   const sum = summarize(scores, judgements);

@@ -16,6 +16,7 @@
  * (CLAUDE.md "테스트 정책" — LlmClient 는 진짜 HTTP 통로, 가짜 인터페이스 구현 아님).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -36,7 +37,10 @@ import { MemoryExtractor } from "../../memory/extractor.ts";
 import { OllamaClient } from "../../llm/ollama-client.ts";
 import { saveTextInput } from "../save-input.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
+import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING } from "../settings-wiring.ts";
 import { EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT } from "../../memory/extractor-output-limit.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 let embedder: Bgem3Embedder;
 
@@ -45,6 +49,9 @@ beforeAll(async () => {
   await embedder.load();
 });
 afterAll(() => {});
+
+/** POST /cleanup 이 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 /** backfill mode 슬롯 — saveTextInput 이 plain 갈래(입력 시점 wiring)로 가게. */
 function backfillSlot(): MemorySettings["llm"]["extractor"] {
@@ -80,7 +87,8 @@ interface Harness {
 describe("POST /cleanup — 태그 wiring 중복 누적 0 (메인 결정 1)", () => {
   let h: Harness;
 
-  function makeHarness(): Harness {
+  /** wired=false 는 설정 배선(getSettings) 없는 조립 — Bx1 의 503 시험만 쓴다. */
+  function makeHarness(wired = true): Harness {
     const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     const store = new SqliteMemoryStore(db, embedder);
     const retriever = new HybridRetriever(store, embedder);
@@ -89,12 +97,14 @@ describe("POST /cleanup — 태그 wiring 중복 누적 0 (메인 결정 1)", ()
       baseUrl: "http://127.0.0.1:11434",
       model: "exaone3.5:32b",
     });
-    const extractor = new MemoryExtractor(llm, store, embedder);
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
     const app = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever,
       assembler,
       extractor,
+      ...(wired ? { getSettings: () => settings } : {}),
     });
     return { app, db, store };
   }
@@ -116,6 +126,7 @@ describe("POST /cleanup — 태그 wiring 중복 누적 0 (메인 결정 1)", ()
 
     // candidate 입력 — backfill mode plain 갈래(입력 시점 wiring 1회).
     const saved = await saveTextInput(h.store, {
+      aiRecordsDecompose: false,
       content: "#만화 본문 메모",
       source: "dashboard:manual",
       chunking: { tokenCap: 2000 },
@@ -145,11 +156,32 @@ describe("POST /cleanup — 태그 wiring 중복 누적 0 (메인 결정 1)", ()
     expect(allTagEdges).toHaveLength(1);
   }, 120_000);
 
+  test("설정 배선(getSettings)이 없으면 503 — 설정 이름을 밝히고 백필 후보를 처리하지 않는다 (Bx1)", async () => {
+    h = makeHarness(false);
+    const saved = await saveTextInput(h.store, {
+      aiRecordsDecompose: false,
+      content: "#만화 배선 없는 정리 시도 메모",
+      source: "dashboard:manual",
+      chunking: { tokenCap: 2000 },
+      extractorSettings: backfillSlot(),
+    });
+    const nodesBefore = (h.db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n;
+    const candidateIds = async () => (await h.store.getBackfillCandidates({ limit: 50, excludeAiAuthored: true })).map((c) => c.id);
+    expect(await candidateIds()).toContain(saved.originNodeId!);
+
+    const res = await postCleanup(h.app);
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain(AI_RECORDS_DECOMPOSE_SETTING);
+    expect((h.db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n).toBe(nodesBefore);
+    expect(await candidateIds()).toContain(saved.originNodeId!);
+  }, 120_000);
+
   test("dryRun /cleanup → 태그 개념·엣지 안 만든다(저장 안 함 + wiring 안 함)", async () => {
     h = makeHarness();
 
     // candidate 입력 — 입력 시점 wiring 1회.
     const saved = await saveTextInput(h.store, {
+      aiRecordsDecompose: false,
       content: "#주술회전 줄거리 메모",
       source: "dashboard:manual",
       chunking: { tokenCap: 2000 },

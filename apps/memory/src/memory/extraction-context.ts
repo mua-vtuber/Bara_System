@@ -79,6 +79,41 @@ export function normalizePersonNameForPolicy(name: string): string {
   return name.trim().replace(/\s+/g, "").toLowerCase();
 }
 
+/**
+ * 이 말로 끝나는 이름은 사람이 아니라 조직·물건·장소로 보고 사람 후보에서 뺀다
+ * (2026-12-08 단계 B 설계 4.2 — "개발팀"·"메모앱" 같은 후보가 사람 목록에 남던 문제).
+ */
+export const NON_PERSON_NAME_SUFFIXES: readonly string[] = [
+  "팀", "회사", "프로젝트", "서버", "봇", "앱", "모델", "시스템", "채널", "서비스", "학교", "병원", "카페",
+];
+
+/** 사람 후보 이름의 최대 글자 수. 이보다 길면 이름이 아니라 문장 조각으로 보고 뺀다. */
+export const PERSON_NAME_MAX_CHARS = 20;
+
+/**
+ * person 으로 쓰면 안 되는 이름의 집합(정규화한 값). 자기지시어는 늘 들어가고, 호출자가 넘긴
+ * 막힌 이름(프로젝트명·별칭 등)과 이미 확정된 사람 이름이 더해진다. 추출 메타 적용
+ * (metadata-apply.ts)과 사람 후보 정리(contract.ts normalizeExtractedPersonCandidates)가 같은
+ * 집합을 쓴다.
+ */
+export function personBlockSetOf(input: {
+  blockedPersonNames?: readonly string[];
+  explicitPersonNames?: readonly string[];
+}): Set<string> {
+  const blocked = new Set<string>();
+  for (const name of SELF_REFERENCE_PERSON_NAMES) {
+    blocked.add(normalizePersonNameForPolicy(name));
+  }
+  for (const name of input.blockedPersonNames ?? []) {
+    blocked.add(normalizePersonNameForPolicy(name));
+  }
+  for (const name of input.explicitPersonNames ?? []) {
+    blocked.add(normalizePersonNameForPolicy(name));
+  }
+  blocked.delete("");
+  return blocked;
+}
+
 export function isSelfReferencePersonName(name: string): boolean {
   const normalized = normalizePersonNameForPolicy(name);
   return SELF_REFERENCE_PERSON_NAMES.some(

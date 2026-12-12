@@ -4,6 +4,7 @@
  */
 import { getLanguageProfile } from "../../lang/profile-loader.ts";
 import type { EntityRegisterProfile, EventDateProfile } from "../../lang/language-profile.ts";
+import { autoApplyBlocked } from "./auto-check.ts";
 import { ENTITY_REGISTER_LIMITS } from "./constants.ts";
 import { checkScheduleDate, isYearlessAbsoluteText, parseIsoDate } from "./date-check.ts";
 import { entryNames, exactMatches, nameKey, normalizeName, similarMatches, splitHonorific } from "./name-match.ts";
@@ -31,6 +32,8 @@ export interface JudgeInput {
   /** 이 메모에서 메모 날짜를 거절했거나 되돌렸는가. */
   memoDateIgnored: boolean;
   autoApply: boolean;
+  /** 이 메모가 AI 가 쓴 기록인가(isAiAuthoredInput 판정) — 맞으면 바로 반영하지 않고 제안으로 보낸다. */
+  memoAiAuthored: boolean;
   profile: JudgeProfile;
 }
 
@@ -59,6 +62,8 @@ function judgeEntity(input: JudgeInput, content: string, linked: ReadonlySet<str
   if (!input.allowedTypes.has(type)) return { action: "discard", type, name, reason: "unknown_type" };
   if (!name || name.length > ENTITY_REGISTER_LIMITS.nameMaxChars) return { action: "discard", type, name, reason: "invalid_name" };
   if (!content.includes(name)) return { action: "discard", type, name, reason: "not_in_text" };
+  const blocked = (creating: boolean) =>
+    autoApplyBlocked({ type, name, content, rawContent: input.memo.content, creating, memoAiAuthored: input.memoAiAuthored });
   const key = nameKey(name);
   if (input.ignoredNames.has(key)) return { action: "discard", type, name, reason: "ignored" };
   if (linked.has(key)) return { action: "discard", type, name, reason: "already_linked" };
@@ -67,9 +72,9 @@ function judgeEntity(input: JudgeInput, content: string, linked: ReadonlySet<str
   const exact = exactMatches(entries, name);
   if (exact.length === 1) {
     const target = exact[0]!;
-    return input.autoApply
-      ? { action: "auto_link", type, name, target }
-      : propose(type, name, "auto_apply_off", [linkOption(target, name), IGNORE]);
+    if (!input.autoApply) return propose(type, name, "auto_apply_off", [linkOption(target, name), IGNORE]);
+    if (blocked(false)) return propose(type, name, "auto_check_failed", [linkOption(target, name), IGNORE]);
+    return { action: "auto_link", type, name, target };
   }
   if (exact.length > 1) return propose(type, name, "homonym", [...exact.map((t) => linkOption(t, name)), IGNORE]);
 
@@ -90,9 +95,10 @@ function judgeEntity(input: JudgeInput, content: string, linked: ReadonlySet<str
       IGNORE,
     ]);
   }
-  return input.autoApply
-    ? { action: "auto_create", type, name }
-    : propose(type, name, "auto_apply_off", [{ kind: "create", name, aliasFromMemo: null }, IGNORE]);
+  const createOptions: EntityRegisterOption[] = [{ kind: "create", name, aliasFromMemo: null }, IGNORE];
+  if (!input.autoApply) return propose(type, name, "auto_apply_off", createOptions);
+  if (blocked(true)) return propose(type, name, "auto_check_failed", createOptions);
+  return { action: "auto_create", type, name };
 }
 
 function judgeSchedule(input: JudgeInput, content: string): ScheduleDecision {

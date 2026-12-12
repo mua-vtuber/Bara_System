@@ -43,12 +43,16 @@ import {
 import {
   assertPreparedExtractionFor,
   PreparedExtractionMismatchError,
+  reusedOriginResult,
   saveShortWithImmediateExtract,
   scopeSaveTextArgs,
   wantsImmediateExtraction,
 } from "./save-input-immediate.ts";
 import { runDuplicateGate } from "./save-input-duplicate-gate.ts";
+import { materializeWriteProject, resolveWriteProject } from "./save-input-project.ts";
+import { skipsAiRecordDecompose } from "./save-input-regex.ts";
 import { withMemoryWriteActivity } from "../memory/shared-memory-mutation-lock.ts";
+import { checkSavedOriginConflicts, reusedOriginConflictReport } from "./save-input-conflicts.ts";
 import {
   findServerOwnedMetadataKey,
   inputSourceOf,
@@ -99,12 +103,16 @@ export {
  *      절대다수 입력은 정규식 무매치로 통과한다(비용 무시 가능). 관문이 맨 앞인
  *      이유는 거부될 입력이 임베딩·LLM 추출 비용을 먼저 치르지 않게 하려는
  *      것이다(D-D 가장 싼 검사 먼저).
- *   0.5) 유사-중복 관문 (T16 / 결정 D-A) — 짧은 글 한정. 들어온 글이 기존 기억과
- *      임계 이상 닮았으면 DuplicateMemoryError 를 던져 저장을 막는다(호출자가
+ *   0.3) 저장 프로젝트 확정 (2026-12-08 단계 B 설계 3.4) — resolveWriteProject 가 쓰기 *전에*
+ *      저장 값(사슬 prj_ 번호 / project 인자 글자값 / null)과 같은 프로젝트 값 묶음을 정한다.
+ *      원본·청크·조각·즉시 추출 문장·일정 기록이 모두 이 저장 값을 쓴다.
+ *   0.5) 같은 본문 흡수 → 유사-중복 관문 (T16 / 결정 D-A) — 같은 프로젝트 묶음의 원본만 본다.
+ *      같은 본문 원본이 있으면 흡수(성공)하고 끝낸다. 없으면 들어온 글이 기존 원본과
+ *      임계 이상 닮았을 때 DuplicateMemoryError 를 던져 저장을 막는다(호출자가
  *      기존 기억 갱신 / force 재시도를 고를 수 있게 id·닮은 정도·발췌를 실어
- *      회신). 정확-중복은 여전히 흡수(성공)이지 거부가 아니라, 해시가 이미 있는
- *      글은 이 검사를 건너뛴다. 이 관문이 계산한 임베딩은 그대로 저장 INSERT 로
- *      흘러 재사용된다 — 검사 때문에 임베딩 호출이 늘지 않는다(단일 임베딩 불변식).
+ *      회신). 짧은 글·긴 글 모두 검사한다(설계 3.5). 이 관문이 계산한 임베딩은 그대로
+ *      저장 INSERT 로 흘러 재사용된다 — 검사 때문에 임베딩 호출이 늘지 않는다(단일 임베딩 불변식).
+ *      관문을 통과한 뒤에야 사슬의 새 프로젝트를 만든다(materializeWriteProject).
  *   1) 길이 판정(D3) — estimateTokens(content) > tokenCap 이면 "긴 글"(청크 생성),
  *      이하면 "짧은 글"(원본 한 노드). chunkDocument 청크 개수가 아니라 명시 토큰
  *      판정이라, 짧은 다문단 글도 한도 이하면 청크를 만들지 않는다(불변식: 짧은
@@ -129,7 +137,27 @@ export async function saveTextInput(
   return withMemoryWriteActivity(store, () => saveTextInputActive(store, args));
 }
 
+/**
+ * 갈래 저장 뒤 충돌 검사 대기열 넣기(2026-12-08 단계 C 4.5·16.9.4, 작업 C-3 → C-3b). 갈래가 오류로 끝나면(중복 거절
+ * DUPLICATE·비밀값 등) 여기 오지 않는다 — 원본이 만들어지지 않았다. entity_patch 는 원본이 없어 칸을 싣지 않는다.
+ * 같은 글 재입력(cacheHit)은 대기열에 넣지 않고 skipped 와 지금 열린 충돌만 싣는다(16.10.8). 그 밖(새 원본을 만든
+ * 직후)은 이 함수의 마지막 갈래 한 곳에서 대기열에 넣는다 — 판정은 저장 응답 밖에서 돈다.
+ */
 async function saveTextInputActive(
+  store: SqliteMemoryStore,
+  args: SaveTextInputArgs,
+): Promise<SaveTextInputResult> {
+  const result = await saveTextInputBranch(store, args);
+  if (result.kind !== "memory" || result.originNodeId === null) return result;
+  if (result.cacheHit) {
+    return { ...result, ...reusedOriginConflictReport(store, result.originNodeId) };
+  }
+  // ── 새 원본을 만든 직후 ──
+  const { report, warnings } = await checkSavedOriginConflicts(store, args.conflictScan, result.originNodeId);
+  return { ...result, warnings: [...result.warnings, ...warnings], ...report };
+}
+
+async function saveTextInputBranch(
   store: SqliteMemoryStore,
   args: SaveTextInputArgs,
 ): Promise<SaveTextInputResult> {
@@ -141,9 +169,14 @@ async function saveTextInputActive(
     );
   }
   const scopedArgs = scopeSaveTextArgs(args);
+  // 계획서 P1(2026-12-08 단계 B 설계 2.4) — AI 가 쓴 기록은 설정이 꺼져 있으면 다시 쪼개지 않는다.
+  // 정규식 조각 쪽은 extractRegexCandidates 가 같은 판정 함수로 거른다.
+  const skipDecompose = skipsAiRecordDecompose(scopedArgs);
+  // 설계 3.4 — 저장 프로젝트를 쓰기 전에 정한다(읽기만 한다. 새 프로젝트는 관문 뒤에 만든다).
+  const resolvedProject = await resolveWriteProject(store, scopedArgs);
   // WP-B1-08 — 잠금 밖에서 준비한 즉시 추출 결과는 같은 본문·프로젝트에만 쓴다.
   if (scopedArgs.preparedExtraction !== undefined) {
-    assertPreparedExtractionFor(scopedArgs.preparedExtraction, scopedArgs);
+    assertPreparedExtractionFor(scopedArgs.preparedExtraction, scopedArgs, resolvedProject);
   }
   const title = deriveTitle(scopedArgs.content);
   const inputSource = inputSourceOf(scopedArgs);
@@ -152,55 +185,62 @@ async function saveTextInputActive(
     return saveEntityProfilePatch(store, scopedArgs, title);
   }
   if (inputPlan.mode === "schedule_occurrence") {
-    return saveScheduleOccurrence(store, scopedArgs, inputSource);
+    // 일정 기록도 원본과 같은 저장 값을 쓴다(설계 3.4 표). 같은 일정명 흡수는 addNodeIdempotent 가 한다.
+    const projectId = await materializeWriteProject(store, resolvedProject);
+    return saveScheduleOccurrence(store, { ...scopedArgs, projectId }, inputSource);
   }
   const isLong = exceedsChunkTokenCap(scopedArgs.content, scopedArgs.chunking);
 
-  // ── 유사-중복 관문 (T16 / 결정 D-A) ──────────────────────────────────────
-  // **여기가 "짧은 글" 경계가 정해지는 자리다**(위 isLong 판정 직후). 검사는 짧은
-  // 글 경로에만 건다:
-  //   - 긴 글(isLong) 제외 — 원본이 청크로 쪼개져 저장되는 글은 관측 단위가 달라
-  //     원문 임계(EMBEDDING_STORE_DUPLICATE_THRESHOLDS, 원문 1건 기준 실측)를 그대로
-  //     적용할 근거가 없다.
-  //   - entity_patch / schedule_occurrence 제외 — 위에서 이미 return 해 여기 못 온다.
-  //     둘은 글 노드를 만드는 저장이 아니라 엔티티·일정 갱신이라 "같은 기억 중복"의
-  //     대상이 아니다.
-  // 정확-중복(content_hash 흡수)은 이 검사보다 *뒤* 단계인 addNodeIdempotent 에서
-  // 처리된다. 그런데 계약상 정확-중복은 흡수(성공)이지 거부가 아니므로, 해시가
-  // 이미 있는 글은 이 검사를 건너뛰어야 한다 — 아래 findNodeIdByContentHash 프리체크가
-  // 그 순서를 세운다(게이트 순서: 비밀값 → sanitize → 정확-중복 흡수 → 유사-중복).
-  // 잠금 밖 준비가 같은 본문으로 관문을 이미 돌렸으면 그 임베딩으로 KNN 만 다시 본다 — 준비 뒤
-  // 들어온 닮은 기억도 잡고, 임베딩은 한 번만 계산한다.
-  const duplicateEmbedding = await runDuplicateGate(
-    store,
-    scopedArgs,
-    isLong,
-    scopedArgs.preparedExtraction?.duplicateEmbedding,
-  );
-
   // enabled 와 mode 둘 다 명시 만족 + extractor 가용 + 짧은 글(청크 0)일 때만 immediate 추출.
-  const wantsImmediate = wantsImmediateExtraction(scopedArgs, isLong);
+  const wantsImmediate = wantsImmediateExtraction(scopedArgs, isLong, skipDecompose);
   if (!wantsImmediate && scopedArgs.preparedExtraction !== undefined) {
     throw new PreparedExtractionMismatchError(
       "즉시 추출 준비 결과가 있는데 저장 입력은 즉시 추출 갈래가 아닙니다 — 준비와 저장의 추출 설정이 다릅니다.",
     );
   }
 
+  // ── 같은 본문 흡수 → 유사-중복 관문 (T16 / 결정 D-A, 설계 3.4·3.5) ─────────────
+  // 비교 범위는 같은 프로젝트를 가리키는 값 묶음(comparisonProjectIds), 대상은 원본만이다. 사슬로
+  // prj_… 에 붙은 원본도 인자 없이·이름 인자로 다시 저장하면 여기서 찾는다(결점 1-5).
+  //   - entity_patch / schedule_occurrence 제외 — 위에서 이미 return 해 여기 못 온다.
+  //     둘은 글 노드를 만드는 저장이 아니라 엔티티·일정 갱신이라 "같은 기억 중복"의
+  //     대상이 아니다.
+  // 잠금 밖 준비가 같은 본문으로 관문을 이미 돌렸으면 그 임베딩으로 KNN 만 다시 본다 — 준비 뒤
+  // 들어온 닮은 기억도 잡고, 임베딩은 한 번만 계산한다.
+  const gate = await runDuplicateGate(
+    store,
+    scopedArgs,
+    resolvedProject.comparisonProjectIds,
+    scopedArgs.preparedExtraction?.duplicateEmbedding,
+  );
+  if (gate.absorbingOriginId !== null) {
+    // 같은 본문 원본 흡수 — 이 입력의 출처만 남긴다. 청크·추출·wiring 은 첫 저장 때 이미 됐다.
+    await store.absorbInput(gate.absorbingOriginId, { kind: "source", source: inputSource });
+    return reusedOriginResult(gate.absorbingOriginId, title);
+  }
+
+  // 관문 통과 뒤, 원본 INSERT 직전 — 사슬의 새 프로젝트는 여기서 만든다. 아래 갈래는 args.projectId 로
+  // 이 저장 값을 받는다(원본·청크·조각·즉시 추출 문장 모두 같은 값).
+  const writeArgs: SaveTextInputArgs = {
+    ...scopedArgs,
+    projectId: await materializeWriteProject(store, resolvedProject),
+  };
   if (wantsImmediate) {
     return saveShortWithImmediateExtract(
       store,
-      scopedArgs,
+      writeArgs,
       title,
       inputSource,
-      duplicateEmbedding,
+      resolvedProject.comparisonProjectIds,
+      gate.embedding,
     );
   }
   return saveOriginThenChunks(
     store,
-    scopedArgs,
+    writeArgs,
     title,
     isLong,
     inputSource,
-    duplicateEmbedding,
+    gate.embedding,
   );
 }

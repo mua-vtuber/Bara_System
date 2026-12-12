@@ -7,6 +7,7 @@
  * isError·결과 JSON 형태)과 REST GET /profile 과의 parity, save_preference 의
  * facet 저장 → get_profile 조회 왕복에 초점을 둔다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -27,6 +28,10 @@ import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
 import { registerProfileRoutes } from "../server-internal/routes/profile.ts";
 import { registerMcpRoutes } from "./server.ts";
 import { GLOBAL_READ_SCOPE, SCOPE_NOTE_WHEN_ABSENT } from "../memory/project-scope-resolver.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
@@ -46,9 +51,11 @@ beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
   store = new SqliteMemoryStore(db, embedder);
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],
+    getSettings: () => settings,
   };
 });
 
@@ -96,7 +103,7 @@ test("get_profile — 선호 0건이면 isError 없이 { facets: {}, note } 회�
   expect(res.isError).not.toBe(true);
   const body = toolResultJson(res);
   expect(body).toEqual({
-    facets: {}, note: "no preferences stored yet",
+    facets: {}, note: "no preferences saved with save_preference yet",
     // 범위 없이 부르면 프로젝트 없는 기억만 본다는 사실과 적용 범위를 함께 싣는다(2026-10-21 spec 10.4).
     scope: GLOBAL_READ_SCOPE, scopeNote: SCOPE_NOTE_WHEN_ABSENT,
   });

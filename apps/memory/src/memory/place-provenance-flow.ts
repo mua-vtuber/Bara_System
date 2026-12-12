@@ -46,15 +46,15 @@ import { linkEntityIdentity } from "./entity-attribute-wiring.ts";
 import { shouldCreateEntityRow } from "./entity-row-gate.ts";
 import { isMidChainNode } from "./entity-placement-loop.ts";
 import { PLACE_CLASSIFICATION_CATEGORY } from "./metadata-apply.ts";
-import type { Provenance } from "./provenance-vocabulary.ts";
+import { type Provenance, USER_INPUT_PROVENANCE } from "./provenance-vocabulary.ts";
 
 /** place 갈래의 타입 이름 — entity-type-registry 의 8 타입 중 'place'(단일 출처). */
 const PLACE_TYPE_NAME = "place";
 
-function provenanceForPlaceSource(source: FieldSource): Provenance {
+export function provenanceForPlaceSource(source: FieldSource): Provenance {
   switch (source) {
     case "direct":
-      return "user_input";
+      return USER_INPUT_PROVENANCE;
     case "system":
       return "llm_extract";
     case "inferred":

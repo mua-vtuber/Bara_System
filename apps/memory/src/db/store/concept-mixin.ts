@@ -24,6 +24,13 @@ export function ConceptMixin<TBase extends Constructor<StoreInternals>>(
       return this.conceptRepo.findOrCreateConcept(name, roles);
     }
 
+    async findOrCreateConceptReportingCreated(
+      name: string,
+      roles: ConceptRoleFlags = {},
+    ): Promise<{ conceptId: string; created: boolean }> {
+      return this.conceptRepo.findOrCreateConceptReportingCreated(name, roles);
+    }
+
     async findOrCreateTagConcept(rawTag: string): Promise<string> {
       return this.conceptRepo.findOrCreateTagConcept(rawTag);
     }

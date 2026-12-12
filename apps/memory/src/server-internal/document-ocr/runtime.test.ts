@@ -1,6 +1,7 @@
 /**
  * 서버 OCR 실행기 관리자·라우트 배선 — 실제 DB·bge-m3·자산 저장소·PDF·대역 공급자 서버 (2026-10-11 document-ocr spec T8).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -57,6 +58,7 @@ beforeEach(() => {
   // 설정 객체를 통째로 바꿔 끼우는 저장 흐름을 흉내 낸다 — getSettings 는 늘 지금 값을 읽는다.
   deps = withDocumentOcrRuntime(
     {
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -215,7 +217,7 @@ describe("재구성 — 저장 즉시 반영", () => {
     useApiMode();
     // 쪽 그림 모듈을 준비하다 예상 밖으로 던지는 경우(시험 전용 주입 — 운영 배선은 넘기지 않음).
     const failing = withDocumentOcrRuntime(
-      { store: deps.store, retriever: deps.retriever, assembler: deps.assembler, assetStore: deps.assetStore, getSettings: deps.getSettings },
+      { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store: deps.store, retriever: deps.retriever, assembler: deps.assembler, assetStore: deps.assetStore, getSettings: deps.getSettings },
       { pageImages: () => { throw new Error("쪽 그림 준비 실패(시험)"); }, setTimeoutFn: () => ({}), clearTimeoutFn: () => {} },
     ).documentOcrRuntime;
     try {
@@ -380,6 +382,7 @@ describe("수동 1회 실행·상태", () => {
 describe("실행기 관리자 미주입", () => {
   test("세 라우트가 503 과 이름 있는 사유", async () => {
     const bare = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),

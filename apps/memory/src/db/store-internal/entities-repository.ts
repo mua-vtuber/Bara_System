@@ -494,6 +494,11 @@ export class EntitiesRepository {
     typeName: string,
     name: string,
   ): Promise<EntityNameOrAliasLookup> {
+    return this.findByNameOrAliasSync(typeName, name);
+  }
+
+  /** findByNameOrAlias 의 동기판(본체 한 벌) — 동기 트랜잭션 안의 같은 프로젝트 판정(isSameProjectSync)이 쓴다. */
+  findByNameOrAliasSync(typeName: string, name: string): EntityNameOrAliasLookup {
     const trimmed = toNfc(name).trim();
     if (!trimmed) return { entity: null, ambiguous: false };
 
@@ -510,7 +515,7 @@ export class EntitiesRepository {
 
     // 별칭도 저장된 쪽을 NFC 로 통일해 비교한다 — 들어온 이름만 NFC 이고 저장 별칭이
     // NFD 면 같은 한글 별칭이 안 잡혀 새 행이 쌓인다(exact name 갈래와 같은 규칙).
-    const rows = await this.list(typeName, { limit: ENTITY_LIST_LIMIT_MAX });
+    const rows = this.listSync(typeName, { limit: ENTITY_LIST_LIMIT_MAX });
     const aliasMatches = rows.filter(
       (e) =>
         e.koAliases.some((a) => toNfc(a) === trimmed) ||
@@ -530,6 +535,11 @@ export class EntitiesRepository {
    * + type_name 칸으로 가름. limit 기본 1000·상한 5000. 0건 = 빈 배열.
    */
   async list(typeName: string, options: { limit?: number } = {}): Promise<UserEntity[]> {
+    return this.listSync(typeName, options);
+  }
+
+  /** list 의 동기판(본체 한 벌). */
+  listSync(typeName: string, options: { limit?: number } = {}): UserEntity[] {
     const limit = Math.min(options.limit ?? 1000, ENTITY_LIST_LIMIT_MAX);
     const rows = this.db
       // dynamic SQL: limit placeholder, keep prepare()
@@ -648,6 +658,11 @@ export class EntitiesRepository {
 
   /** entity_id 로 한 행 조회. 미존재는 null. */
   async get(id: string): Promise<UserEntity | null> {
+    return this.getSync(id);
+  }
+
+  /** get 의 동기판(본체 한 벌). */
+  getSync(id: string): UserEntity | null {
     const row = this.db
       .query("SELECT * FROM entities WHERE entity_id = ?")
       .get(id) as EntityRow | null;

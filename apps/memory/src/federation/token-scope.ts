@@ -105,6 +105,8 @@ export const SCOPED_HTTP_ROUTES: readonly ScopedHttpRoute[] = [
   { method: "GET", path: "/api/cleanup-runs/availability", minScope: "read-only" },
   { method: "GET", path: "/api/cleanup-runs/:id", paramKind: "segment", minScope: "read-only" },
   { method: "GET", path: "/api/entity-register/records", minScope: "read-only" },
+  // 열린 충돌 목록(2026-12-08 단계 C 6.4) — 검색 결과의 conflicts 칸과 같은 정보라 읽기 전용도 읽는다.
+  { method: "GET", path: "/conflicts", minScope: "read-only" },
 
   // ---- read-only 이상 (쓰기 POST — 조회성 연산) -------------------------
   { method: "POST", path: "/search", minScope: "read-only" },
@@ -133,6 +135,10 @@ export const SCOPED_HTTP_ROUTES: readonly ScopedHttpRoute[] = [
   { method: "POST", path: "/api/cleanup-candidates/no-finding", minScope: "mcp-standard" },
   { method: "POST", path: "/memories/:id/append", paramKind: "numeric", minScope: "mcp-standard" },
   { method: "POST", path: "/memories/:id/tags", paramKind: "numeric", minScope: "mcp-standard" },
+  // 충돌을 푸는 쓰기 세 경로(2026-12-08 단계 C 6.4) — MCP dismiss_conflict·supersede_memory·retract_memory 와 같은 권한.
+  { method: "POST", path: "/conflicts/dismiss", minScope: "mcp-standard" },
+  { method: "POST", path: "/memories/:id/supersede", paramKind: "numeric", minScope: "mcp-standard" },
+  { method: "POST", path: "/memories/:id/retract", paramKind: "numeric", minScope: "mcp-standard" },
 
   // ---- mcp-standard 이상 (쓰기 PATCH) ------------------------------------
   { method: "PATCH", path: "/memories/by-source", minScope: "mcp-standard" },

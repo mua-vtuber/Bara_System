@@ -43,12 +43,19 @@ export const EVENT_TYPES = {
    */
   GRAPH_MERGE: "graph_merge",
   /**
-   * 정보성 — 반복단어가 임계를 넘어 개념으로 창발했다(2d).
-   * payload `{ nodeId: string, fromSources: string[] }`. nodeId 는 새로 생긴/합류한
-   * 개념 노드 id(`concept:<conceptId>`), fromSources 는 그 단어가 등장한 글 id 배열.
+   * 정보성 — 반복단어가 임계를 넘어 개념으로 새로 창발했다(2d).
+   * payload `{ nodeId: string, fromSources: string[] }`. nodeId 는 이번 회차에 새로
+   * 만들어진 개념 노드 id(이미 있던 개념에 합류한 단어는 신호를 보내지 않는다)(`concept:<conceptId>`), fromSources 는 그 단어가 등장한 글 id 배열.
    * 대시보드가 출처들에서 한 점으로 모이는 수렴선 + 탄생 번쩍을 보인다.
    */
   GRAPH_EMERGE: "graph_emerge",
+  /**
+   * 알림 — 서버 백업 회차가 실패했다(단계 G 설계 3.2). payload
+   * `{ at: string, reason: string, stage: string, consecutiveFailures: number }`. at 은 ISO 시각,
+   * reason 은 오류 원문 없이 바깥용 문장·오류 코드·파일 이름으로 지은 이유(`publicBackupReason`), stage 는 멈춘 단계 이름,
+   * consecutiveFailures 는 이번 실패까지 이어진 실패 횟수. 서버 종료로 끊긴 회차는 실패가 아니라 보내지 않는다.
+   */
+  BACKUP_FAILED: "backup_failed",
 } as const;
 
 /** EVENT_TYPES 의 값 union — 발행자가 emit 할 때 type 문자열 정합용(선택). */

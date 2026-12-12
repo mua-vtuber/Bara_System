@@ -12,15 +12,18 @@
 
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { saveSharedMemoryInput, memoryEvidenceSchema, MemoryEvidenceError } from "../server-internal/shared-memory-write.ts";
+import { saveSharedMemoryInput, memoryEvidenceSchema, MemoryEvidenceError, SourceEventBodyMismatchError } from "../server-internal/shared-memory-write.ts";
 import { canUseMcpTool } from "./access.ts";
 import { readMemoryVisibility } from "../memory/shared-memory-read.ts";
 import { applyWriteGuard, SecretDetectedError } from "../server-internal/write-guard/write-guard.ts";
 import { PreparedExtractionMismatchError } from "../server-internal/save-input.ts";
+import { saveResponseConflictReport } from "../server-internal/save-input-conflicts.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING, requireLiveSettings, SettingsWiringMissingError } from "../server-internal/settings-wiring.ts";
 import { DuplicateMemoryError } from "../server-internal/write-guard/duplicate-check.ts";
 import { EVENT_TYPES } from "../server-internal/event-bus.ts";
 import { notifyMemoSaved } from "../server-internal/memo-saved-cleanup.ts";
 import type { MemoryType } from "../memory/types.ts";
+import type { InputKind } from "../memory/input-kind.ts";
 import { PROFILE_FACETS } from "../server-internal/profile.ts";
 import { TOOL_DESCRIPTIONS } from "./descriptions.ts";
 import { TOOL_ANNOTATIONS } from "./annotations.ts";
@@ -43,20 +46,22 @@ import {
  * mcp/server.test.ts 의 동기 감시 테스트가 잡는다.
  */
 export const CAPTURE_TOOLS = [
-  { name: "save_decision", tag: "결정", memoryType: "fact", duplicateCheck: true },
-  { name: "save_idea", tag: "아이디어", memoryType: "insight", duplicateCheck: true },
-  { name: "save_question", tag: "질문", memoryType: undefined, duplicateCheck: true },
+  { name: "save_decision", tag: "결정", memoryType: "fact", inputKind: "decision", duplicateCheck: true },
+  { name: "save_idea", tag: "아이디어", memoryType: "insight", inputKind: "idea", duplicateCheck: true },
+  { name: "save_question", tag: "질문", memoryType: undefined, inputKind: "question", duplicateCheck: true },
   // save_preference 는 유사-중복 검사에서 제외한다(T16 결정 D-A 확정 — 도구
   // 단위 면제는 이 한 종뿐). 선호는 같은 취향을 여러 번, 조금씩 다른 말로
   // 반복해서 말하는 것 자체가 신호다 — "이거 싫다고 했잖아"가 세 번 나오면
   // 그 세 번이 강도를 뜻한다. 중복이라고 막으면 그 반복 신호가 통째로 사라져,
   // 마지막 한 번만 남고 "얼마나 강하게 원하는가"를 잃는다. 나머지 3종(결정·
   // 아이디어·질문)은 같은 내용의 반복이 신호가 아니라 잡음이라 검사 대상이다.
-  { name: "save_preference", tag: "선호", memoryType: "preference", duplicateCheck: false },
+  { name: "save_preference", tag: "선호", memoryType: "preference", inputKind: "preference", duplicateCheck: false },
 ] as const satisfies ReadonlyArray<{
   name: keyof typeof TOOL_DESCRIPTIONS;
   tag: string;
   memoryType: MemoryType | undefined;
+  /** 원본 metadata.inputKind 로 남는 저장 종류(2026-12-08 단계 B 설계 2.5). */
+  inputKind: InputKind;
   /** 유사-중복 검사 적용 여부. false = 그 도구의 저장 경로는 KNN 검사를 아예 안 돈다. */
   duplicateCheck: boolean;
 }>;
@@ -86,10 +91,11 @@ export function registerCaptureTools(server: McpServer, ctx: McpToolContext): vo
         if (!canUseMcpTool(ctx.scope, tool.name)) return toolError("FORBIDDEN", `${tool.name} is not allowed by this token`);
         try {
           const adapterId = requireAdapterId(ctx);
-          const settings = deps.getSettings?.();
+          // 배선이 없으면 extractor.aiRecords.decompose 를 모르므로 아무것도 쓰기 전에 DISABLED(Bx1).
+          const settings = requireLiveSettings(deps.getSettings, AI_RECORDS_DECOMPOSE_SETTING);
           const facet = (args as { facet?: (typeof PROFILE_FACETS)[number] }).facet;
           // 해시태그 경고는 저장 경로와 같은 관문을 지난 글로 본다(비밀값이면 저장과 같은 오류로 끝난다).
-          const hashtagCheck = await prepareHashtagCheck(deps.store, applyWriteGuard(args.content, settings?.writeGuard), args.project);
+          const hashtagCheck = await prepareHashtagCheck(deps.store, applyWriteGuard(args.content, settings.writeGuard), args.project);
           const saved = await saveSharedMemoryInput(deps.store, {
             content: args.content,
             source: MCP_SOURCE,
@@ -101,27 +107,29 @@ export function registerCaptureTools(server: McpServer, ctx: McpToolContext): vo
             // 그 값을 읽어 닫힌 facet 아래 묶는다. save_preference 외 도구는
             // facet 이 항상 undefined 라 extraMetadata 자체가 안 실린다.
             extraMetadata: facet !== undefined ? { facet } : undefined,
-            chunking: settings?.chunking
-              ? {
-                  tokenCap: settings.chunking.tokenCap,
-                  minChunkTokens: settings.chunking.minChunkTokens,
-                }
-              : undefined,
+            chunking: {
+              tokenCap: settings.chunking.tokenCap,
+              minChunkTokens: settings.chunking.minChunkTokens,
+            },
             extractor: deps.extractor,
-            extractorSettings: settings?.llm.extractor,
+            extractorSettings: settings.llm.extractor,
             regexL0: deps.regexL0,
-            regexEnabled: settings?.extractor?.regex?.enabled === true,
+            regexEnabled: settings.extractor.regex.enabled === true,
+            aiRecordsDecompose: settings.extractor.aiRecords.decompose === true,
+            inputKind: tool.inputKind,
             trigger: deps.autoCleanupTrigger,
             // T15(결정 D-C) — 저장 관문 토글. 능동 저장 4종도 예외 없이 같은
-            // 관문을 지난다(도구별 면제 없음). 미주입이면 관문이 가동(fail-safe).
-            writeGuard: settings?.writeGuard,
+            // 관문을 지난다(도구별 면제 없음).
+            writeGuard: settings.writeGuard,
             // T16(결정 D-A) — 유사-중복 검사. save_preference 만 도구 단위로
             // 제외한다(enabled:false — 반복 자체가 신호라 보존, CAPTURE_TOOLS
             // 주석 참조). 나머지 3종은 설정값을 그대로 따르고 force 로 우회 가능.
             duplicateCheck: tool.duplicateCheck
-              ? settings?.writeGuard?.duplicateCheck
+              ? settings.writeGuard.duplicateCheck
               : { enabled: false },
             force: (args as { force?: boolean }).force === true,
+            // 단계 C 16.7.5·16.9.5 (C-3b) — 저장 뒤 충돌 검사 대기열(호출 시점에 읽는다, 구조분해 금지).
+            conflictScan: deps.conflictScan,
           }, args.evidence, projectPlanForSave(hashtagCheck));
           if (saved.kind !== "memory" || saved.originNodeId === null) {
             // 글 기억이 안 생긴 까닭(예: 쉼표가 빠져 본문이 태그 값에 먹힘)을 경고가 말해 주면 함께 싣는다.
@@ -140,9 +148,15 @@ export function registerCaptureTools(server: McpServer, ctx: McpToolContext): vo
           return toolJson({
             id: saved.originNodeId, tag: tool.tag, current: visible === undefined || visible.has(saved.originNodeId),
             ...hashtagWarningFields(hashtagCheck, "memory"),
+            // 단계 C 4.5 — 저장 경고(충돌 검사 실패 conflict check failed 등)가 있을 때만 싣는다.
+            ...(saved.warnings.length > 0 ? { warnings: saved.warnings } : {}),
+            ...saveResponseConflictReport(deps.store, saved, saved.originNodeId),
           });
         } catch (e) {
+          if (e instanceof SettingsWiringMissingError) return toolError("DISABLED", e.message);
           if (e instanceof MemoryEvidenceError) return toolError(e.code, e.message, e.details);
+          // 2026-12-08 단계 B 설계 5.2 — 같은 sourceEventId 로 다른 본문을 보낸 재전송(아무것도 저장 안 함).
+          if (e instanceof SourceEventBodyMismatchError) return toolError(e.code, e.message, e.details());
           // WP-B1-08 — 준비한 즉시 추출 결과를 쓸 수 없게 된 요청(아무것도 저장 안 함) — REST 409 와 같은
           // CONFLICT code 와 재전송 안내 메시지.
           if (e instanceof PreparedExtractionMismatchError) return toolError(e.code, e.message);

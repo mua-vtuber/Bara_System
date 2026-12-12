@@ -74,6 +74,7 @@ describe("entity-stage4-e2e — 창작자 적으면 그 작가의 다른 작품�
   /** 글 입력 통로 그대로 — extractor·regex 미주입 plain 경로(LLM 단 null). */
   async function ingest(content: string): Promise<number> {
     const args: SaveTextInputArgs = {
+      aiRecordsDecompose: false,
       content,
       source: "dashboard:manual",
       author: "owner",

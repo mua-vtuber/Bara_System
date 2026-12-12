@@ -82,12 +82,20 @@ describe("HYPHEN_SPLIT", () => {
     ]);
   });
 
-  test("태그 뜻이 없던 하이픈(이슈 번호·날짜)에는 평면 문구 — 태그가 아니었다면 # 를 빼라고 말한다", () => {
-    for (const content of ["이슈 #42-1 해결", "#2026-10-21 회의"]) {
+  test("태그 뜻이 없던 하이픈(이슈 이름·버전)에는 평면 문구 — 태그가 아니었다면 # 를 빼라고 말한다", () => {
+    for (const content of ["이슈 #bug-1 해결", "#v2-beta 회의"]) {
       const list = warnings(content);
       expect(list.map((w) => w.code)).toEqual(["HYPHEN_SPLIT"]);
       expect(list[0]!.message).toBe(HASHTAG_WARNING_MESSAGES.HYPHEN_SPLIT({ savedAs: "memory", reservedKey: false, colon: false }));
       expect(list[0]!.message).toContain("write the text without '#'");
+    }
+  });
+});
+
+describe("숫자 키(번호 인용)", () => {
+  test("숫자 키는 사슬 경고 대상이 아니다", () => {
+    for (const content of ["바라 #82 참고", "이슈 #42-1 해결", "#2026-10-21 회의", "근거 [#482] 와 (#3)"]) {
+      expect(warnings(content)).toEqual([]);
     }
   });
 });

@@ -14,6 +14,7 @@
  *     출력 한도가 엔티티 수에 비례, 한 호출 엔티티 수가 출력 상한 아래로 잘림.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   beforeAll,
   beforeEach,
@@ -77,6 +78,7 @@ beforeEach(() => {
   events = new EventRepository(db);
   eventBus = new EventBus(events);
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],

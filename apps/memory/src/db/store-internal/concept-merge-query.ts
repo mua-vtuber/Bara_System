@@ -110,6 +110,90 @@ export async function findSimilarConceptsQuery(
   });
 }
 
+/** repointConceptInFkZeroTables 가 개념 끝점을 옮기는 FK 0 다형 엣지 표. */
+export const FK_ZERO_REPOINT_TABLES = ["hierarchy_edges", "entity_relation_edges"] as const;
+
+/** 행을 다시 넣을 때 먼저 있어야 하는 부모 행(외래 키). */
+export interface MergeRowParent {
+  column: string;
+  refTable: string;
+  refColumn: string;
+}
+
+/**
+ * 별칭 합치기(mergeConceptAlias)가 원천 개념을 지우기 전후로 바꾸거나 지우는 표 하나.
+ * 합치기 되돌리기 스냅샷(concept-alias-merge-snapshot.ts)이 이 목록대로 지켜볼 행을 읽는다.
+ *   - watchWhere: 합치기가 옮기거나 지울 수 있는 행의 조건. 자리표시자 값은 watchParams(원천 id, 대상 id).
+ *   - keyColumns: 그 표의 기본 키 칸(되돌릴 때 행을 찾는 열쇠).
+ *   - parents: 지운 행을 다시 넣기 전에 살아 있어야 하는 부모 행.
+ *   - how: 합치기 안에서 그 표를 만지는 자리(보고·주석용 설명).
+ */
+export interface AliasMergeTouchedTable {
+  table: string;
+  keyColumns: readonly string[];
+  watchWhere: string;
+  watchParams(sourceId: string, targetId: string): string[];
+  parents: readonly MergeRowParent[];
+  how: string;
+}
+
+const POLYMORPHIC_EDGE_KEY = ["source_type", "source_id", "target_type", "target_id", "relation"] as const;
+const CONCEPT_PARENT = (column: string): MergeRowParent => ({
+  column, refTable: "concept_nodes", refColumn: "concept_id",
+});
+
+/**
+ * 합치기가 만지는 표 전부. 호출처(resolveAliasSuggestion → mergeConceptAlias) → 데이터 흐름
+ * (appendAliasAndRebuildVec 의 extraTxWork) → 출구(원천 개념 행 DELETE 와 그 외래 키 연쇄 삭제·트리거) 순서로
+ * 추적했다. concept_nodes·concept_vec·concept_siglip_vec 와 FTS 두 색인은 개념 행 자체라 스냅샷이 따로 담는다
+ * (FTS 는 concept_nodes 트리거가 따라온다).
+ */
+export const ALIAS_MERGE_TOUCHED_TABLES: readonly AliasMergeTouchedTable[] = [
+  {
+    table: "node_concept_edges",
+    keyColumns: ["node_id", "concept_id", "role"],
+    watchWhere: "concept_id = ?",
+    watchParams: (sourceId) => [sourceId],
+    parents: [{ column: "node_id", refTable: "knowledge_nodes", refColumn: "id" }, CONCEPT_PARENT("concept_id")],
+    how: "mergeConceptAlias (3a) UPDATE OR IGNORE 로 옮기고 남은 행 DELETE",
+  },
+  {
+    table: "concept_edges",
+    keyColumns: ["source_concept_id", "target_concept_id", "relation"],
+    // 합치기의 정리 DELETE 는 표 전체의 자기 루프(source = target)를 지우므로 그 행도 지켜본다.
+    watchWhere: "source_concept_id = ? OR target_concept_id = ? OR source_concept_id = target_concept_id",
+    watchParams: (sourceId) => [sourceId, sourceId],
+    parents: [],
+    how: "mergeConceptAlias (3b) 양 끝 UPDATE OR IGNORE 뒤 원천 끝·자기 루프 DELETE",
+  },
+  ...FK_ZERO_REPOINT_TABLES.map((table): AliasMergeTouchedTable => ({
+    table,
+    keyColumns: POLYMORPHIC_EDGE_KEY,
+    watchWhere:
+      "(source_type = 'concept' AND source_id = ?) OR (target_type = 'concept' AND target_id = ?)" +
+      " OR (source_type = 'concept' AND target_type = 'concept' AND source_id = target_id AND source_id IN (?, ?))",
+    watchParams: (sourceId, targetId) => [sourceId, sourceId, sourceId, targetId],
+    parents: [],
+    how: "repointConceptInFkZeroTables UPDATE OR IGNORE 뒤 원천 끝·이번 자기 루프 DELETE",
+  })),
+  {
+    table: "entity_concept_edges",
+    keyColumns: ["entity_id", "concept_id", "role"],
+    watchWhere: "concept_id = ?",
+    watchParams: (sourceId) => [sourceId],
+    parents: [{ column: "entity_id", refTable: "entities", refColumn: "entity_id" }, CONCEPT_PARENT("concept_id")],
+    how: "원천 개념 행 DELETE 의 외래 키 연쇄 삭제(옮기지 않음)",
+  },
+  {
+    table: "concept_alias_suggestions",
+    keyColumns: ["suggestion_id"],
+    watchWhere: "new_concept_id = ? OR candidate_concept_id = ?",
+    watchParams: (sourceId) => [sourceId, sourceId],
+    parents: [CONCEPT_PARENT("new_concept_id"), CONCEPT_PARENT("candidate_concept_id")],
+    how: "원천 개념 행 DELETE 의 외래 키 연쇄 삭제(합친 제안 행 포함)",
+  },
+];
+
 /**
  * 개념 한 개를 가리키는 끝점을 다른 개념 id 로 갈아끼우는, FK 0 다형 엣지 테이블
  * 전용 재연결 헬퍼(합류 source 삭제 직전 호출 — mergeConceptAlias 의 extraTxWork
@@ -141,7 +225,7 @@ export function repointConceptInFkZeroTables(
   oldId: string,
   newId: string,
 ): void {
-  for (const table of ["hierarchy_edges", "entity_relation_edges"] as const) {
+  for (const table of FK_ZERO_REPOINT_TABLES) {
     // (1) source/target 끝점 중 'concept' 종류로 oldId 를 가리키는 행만 newId 로.
     db
       .query(

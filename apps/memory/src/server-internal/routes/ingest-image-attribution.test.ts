@@ -16,6 +16,7 @@
  * WP-B1-19R).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -72,6 +73,7 @@ afterEach(() => {
 function buildApp() {
   const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
   return buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../../db/migrations.ts";
 import { recordStageSuccess, recordStageTerminal } from "../stage-results-ledger.ts";
-import { collectEntityRegisterCandidates, listAlreadyLinkedNames, readMemoEventAt } from "./candidate-query.ts";
+import { collectEntityRegisterCandidates, isMemoAiAuthored, listAlreadyLinkedNames, readMemoEventAt } from "./candidate-query.ts";
 
 let db: Database;
 beforeEach(() => { db = openMemoryDatabase(":memory:", { embeddingDim: 8 }); });
@@ -88,4 +88,16 @@ test("already linked names cover mentioned people, tag concepts and identity ent
   db.run("INSERT INTO entities (entity_id, type_name, name) VALUES ('plc_1', 'place', '무지개의원')");
   db.run("INSERT INTO entity_concept_edges (entity_id, concept_id, role, provenance) VALUES ('plc_1', 'cpt_2', 'identity', 'hashtag')");
   expect(listAlreadyLinkedNames(db, id).sort()).toEqual(["무지개의원", "민수", "피부과"]);
+});
+
+test("isMemoAiAuthored: mcp platform and the ai기록 tag count, a plain memo follows the rule and a missing row is null (unknown)", () => {
+  const plain = memo("금목서를 키우고 있다");
+  const viaTag = memo("금목서를 키우고 있다", { metadata: { tags: ["#AI기록"] } });
+  const viaPlatform = memo("금목서를 키우고 있다");
+  db.run("UPDATE knowledge_nodes SET platform = 'mcp' WHERE id = ?", [viaPlatform]);
+  expect(isMemoAiAuthored(db, plain)).toBe(false);
+  expect(isMemoAiAuthored(db, viaTag)).toBe(true);
+  expect(isMemoAiAuthored(db, viaPlatform)).toBe(true);
+  // 행이 없으면 AI 기록으로 치지 않고 "알 수 없음"(null)으로 돌려, 부르는 쪽이 메모 없음 실패로 처리하게 한다.
+  expect(isMemoAiAuthored(db, 999_999)).toBeNull();
 });

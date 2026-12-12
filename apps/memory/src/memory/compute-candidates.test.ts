@@ -143,6 +143,19 @@ describe("resolveComputeCandidates — 칸 교집합 후보(D3)", () => {
     expect(r.candidates).toEqual(new Set([inMay]));
   });
 
+  test("집계는 사건 날짜만 본다 — 저장 날짜로 넓히지 않는다(단계 E 설계 6.1, 판정 R52)", async () => {
+    // "어제" = 2026-12-09. 어제 저장·다음 주 사건 글은 집계에서 빠지고, 한 달 전 저장·어제 사건 글만 든다.
+    const savedYesterday = await nodeWithConcept("다음 주 화요일 회비 3만 원", "가계부", "2026-12-15");
+    db.query("UPDATE knowledge_nodes SET created_at = ? WHERE id = ?").run("2026-12-09 15:00:00", savedYesterday);
+    const eventYesterday = await nodeWithConcept("어제 회비 2만 원", "가계부", "2026-12-09");
+    db.query("UPDATE knowledge_nodes SET created_at = ? WHERE id = ?").run("2026-11-09 10:00:00", eventYesterday);
+
+    const dateOnly = resolveComputeCandidates(store, { since: "2026-12-09", until: "2026-12-09" });
+    expect(dateOnly.candidates).toEqual(new Set([eventYesterday]));
+    const withConcept = resolveComputeCandidates(store, { conceptValue: "가계부", since: "2026-12-09", until: "2026-12-09" });
+    expect(withConcept.candidates).toEqual(new Set([eventYesterday]));
+  });
+
   test("(f) 칸 0개 → 빈 Set + needsCondition(전 노드 폭주 차단·정직)", async () => {
     await store.addNode({ content: "아무 글" });
     const r = resolveComputeCandidates(store, {});

@@ -10,6 +10,7 @@
  * mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -54,6 +55,7 @@ function makeHarness(): Harness {
   const assetStore = new AssetStore(dir);
   const settings = getMemorySettings("/nonexistent-default-ingest-pdf-bytes-test", "/nonexistent-default-ingest-pdf-bytes-test.secrets.json");
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), assetStore,
     getSettings: () => settings,
   });

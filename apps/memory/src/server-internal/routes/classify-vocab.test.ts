@@ -17,6 +17,7 @@
  * 분류 판정은 실제 classifyEntityTypeDeterministic 를 거친다(LLM 미사용 / 결정 단만).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -116,6 +117,7 @@ function makeHarness(withRepo = true): Harness {
   resetClassifierCache();
 
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

@@ -8,7 +8,7 @@ import ts from "typescript";
 // what an empty cause becomes. This scan finds every message-module text that writes a parameter inside
 // parentheses, whatever the parameter is called (`cause`, `detail`, `reason`, ...), and makes each one either
 // a cause writer or a value named below as needing no empty-cause rule.
-const MESSAGE_MODULES = ["messages.ts", "messages-service-core.ts", "messages-service-ai.ts", "messages-service-install.ts", "messages-service-release.ts", "messages-self-update.ts", "messages-install-lock.ts"];
+const MESSAGE_MODULES = ["messages.ts", "messages-service-core.ts", "messages-service-ai.ts", "messages-service-install.ts", "messages-service-release.ts", "messages-self-update.ts", "messages-install-lock.ts", "messages-offsite.ts"];
 
 /** The only functions that write a cause sentence in parentheses: `<function>: <parameter>`. */
 const CAUSE_WRITERS = ["withCause: cause", "withCauseThen: cause"];
@@ -23,7 +23,7 @@ const NEEDS_NO_CAUSE_RULE: Record<string, string[]> = {
     "connectionErrors.REMOTE_PORT_BUSY: port", "installService.stepFailed: exitCode",
     "downloadProgress.models: part", "downloadProgress.models: parts",
     "backup.done: memories", "backup.done: attachments",
-    "tunnelPort.inUse: preferred", "tunnelPort.reserved: preferred", "tunnelPort.bindFailed: preferred",
+    "tunnelPort.inUse: preferred", "tunnelPort.reserved: preferred", "tunnelPort.bindFailed: preferred", "feedback.duplicateRecordFailed: existingId",
   ],
   "process ids read from the system": [
     "connectionErrors.REMOTE_PORT_BUSY: owners", "installService.localPortTaken: others", "installService.tunnelPortTaken: others",
@@ -41,6 +41,7 @@ const NEEDS_NO_CAUSE_RULE: Record<string, string[]> = {
     "restore.last.interrupted: backupName", "restore.last.rolled-back: backupName",
     "serverUpdate.devBuild: commit",
   ],
+  "the similarity (0 to 1) a near-duplicate refusal reports, written to two decimals": ["feedback.duplicateDetail: similarity"],
   "a failure code": ["errors.withCode: code"],
   "a squirrel file name, with its HTTP status for `ASSET_HTTP` (`squirrel-assets.ts`)": [
     "pet.errors.ASSET_HTTP: fileAndStatus", "pet.errors.IMAGE_DECODE: file", "pet.errors.ASSET_MISSING: file",

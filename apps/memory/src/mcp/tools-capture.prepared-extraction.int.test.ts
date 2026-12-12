@@ -6,6 +6,7 @@
  * (tools-capture.int.test.ts 와 같은 조립). 추출기는 실제 OllamaClient 가 테스트 안 Bun.serve
  * (Ollama /api/chat 형식)를 부른다 — 이 경우에는 부르지 않아야 한다. mock 0.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -31,6 +32,7 @@ import {
   type DelayedOllamaChatServer,
 } from "../test-utils/delayed-ollama-chat-server.ts";
 import { registerMcpRoutes } from "./server.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 /** 여러 절이 있는 글 — 짧은 단일 의미 입력은 추출기가 LLM 을 건너뛴다(shouldSkipExtraction). */
 const CAPTURE_TEXT =
@@ -65,12 +67,16 @@ beforeEach(async () => {
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   settings.llm.extractor.enabled = true;
   settings.llm.extractor.mode = "immediate";
+  // MCP 저장은 기본으로 작은 모델 재분해를 건너뛴다. 이 시험은 MCP 저장의 즉시 추출을 보므로
+  // "AI 기록도 조각내기" 설정을 켠다.
+  settings.extractor.aiRecords.decompose = true;
   const inner = new Hono({ strict: false });
   registerMcpRoutes(inner, {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
-    extractor: new MemoryExtractor(new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder),
+    extractor: new MemoryExtractor(new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder, { conflictScan: createTestConflictScan(store, embedder) }),
     getSettings: () => settings,
   });
   const sseTokens = new SseTokenStore(join(tmpDir, "tokens.json"));

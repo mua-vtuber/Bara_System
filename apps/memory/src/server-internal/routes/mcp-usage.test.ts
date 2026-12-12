@@ -2,6 +2,7 @@
  * routes/mcp-usage + summarizeMcpUsage — 요약 순수 함수(fixture 줄)와 실제 SQLite·실제 Hono·실제 인증 문 위의 라우트
  * (2026-10-21 mcp-usage-and-guidance spec 9.1, A-T5). 모델은 부르지 않는다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -28,8 +29,14 @@ import {
   type McpUsageResponse,
 } from "./mcp-usage.ts";
 
-const row = (day: string, client: string, kind: "tool" | "handshake", name: string, outcome: "ok" | "error", calls: number): McpUsageRow =>
-  ({ day, client, kind, name, outcome, calls });
+const row = (
+  day: string, client: string, kind: "tool" | "handshake", name: string, outcome: "ok" | "error", calls: number,
+  quality: Partial<Pick<McpUsageRow, "timed_calls" | "duration_ms_sum" | "duration_ms_max" | "result_measured_calls" | "result_rows_sum" | "empty_result_calls">> = {},
+): McpUsageRow => ({
+  day, client, kind, name, outcome, calls,
+  timed_calls: 0, duration_ms_sum: 0, duration_ms_max: 0, result_measured_calls: 0, result_rows_sum: 0, empty_result_calls: 0,
+  ...quality,
+});
 
 describe("summarizeMcpUsage", () => {
   const rows: McpUsageRow[] = [
@@ -54,6 +61,21 @@ describe("summarizeMcpUsage", () => {
     expect(claude!.recallDayShare).toBe(0.5); // 이틀 중 첫날만 찾기가 있었다.
     expect(claude!.recallPerHandshake).toBe(1);
     expect(claude!.guidePerHandshake).toBe(0);
+  });
+
+  test("도구별 질 지표: 평균·최대 시간, 평균 결과 건수, 빈 결과 비율, 재지 않은 줄은 null (H1)", () => {
+    const [summary] = summarizeMcpUsage([
+      row("2026-12-10", "c", "tool", "search_memory", "ok", 4, { timed_calls: 4, duration_ms_sum: 400, duration_ms_max: 250, result_measured_calls: 4, result_rows_sum: 6, empty_result_calls: 1 }),
+      row("2026-12-11", "c", "tool", "search_memory", "ok", 2, { timed_calls: 2, duration_ms_sum: 100, duration_ms_max: 90, result_measured_calls: 2, result_rows_sum: 4, empty_result_calls: 1 }),
+      row("2026-12-11", "c", "tool", "search_memory", "error", 1, { timed_calls: 1, duration_ms_sum: 20, duration_ms_max: 20 }),
+      row("2026-12-01", "c", "tool", "list_recent", "ok", 5), // v54 이전 줄 — 재지 않음
+    ], TOOL_USAGE_CATEGORY);
+    expect(summary!.quality.search_memory).toEqual({
+      timedCalls: 7, avgDurationMs: 520 / 7, maxDurationMs: 250, resultMeasuredCalls: 6, avgResultRows: 10 / 6, emptyResultShare: 2 / 6,
+    });
+    expect(summary!.quality.list_recent).toEqual({
+      timedCalls: 0, avgDurationMs: null, maxDurationMs: null, resultMeasuredCalls: 0, avgResultRows: null, emptyResultShare: null,
+    });
   });
 
   test("분모가 0 이면 0 이 아니라 null 이다", () => {
@@ -108,7 +130,7 @@ describe("GET /api/mcp-usage", () => {
     db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     const embedder = new Bgem3Embedder();
     const store = new SqliteMemoryStore(db, embedder);
-    const deps: MemoryApiDeps = { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
+    const deps: MemoryApiDeps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
     sseTokens = new SseTokenStore(join(tmpDir, "tokens.json"));
     recorder = new McpUsageRecorder(() => db);
     app = new Hono();
@@ -143,6 +165,21 @@ describe("GET /api/mcp-usage", () => {
     expect(body.summary).toHaveLength(1);
     expect(body.summary[0]).toMatchObject({ client: "claude-code", activeDays: 2, handshakes: 1, recallPerSave: 2 });
     expect(body.notCounted).toEqual([...MCP_USAGE_NOT_COUNTED]);
+  });
+
+  test("오류 표 줄이 같은 날짜 범위로 걸러져 errors 로 실리고, 옛 줄은 질 지표가 null 이다 (H1)", async () => {
+    db.run(`INSERT INTO mcp_tool_error_daily (day, client, name, code, calls) VALUES
+      ('2026-10-21', 'claude-code', 'get_memory', 'NOT_FOUND', 3),
+      ('2026-10-21', 'claude-code', 'store_memory', 'DUPLICATE', 1),
+      ('2026-09-01', 'claude-code', 'get_memory', 'NOT_FOUND', 8)`);
+    const body = (await (await get("?from=2026-10-01&to=2026-10-31")).json()) as McpUsageResponse;
+    expect(body.errors).toEqual([
+      { day: "2026-10-21", client: "claude-code", name: "get_memory", code: "NOT_FOUND", calls: 3 },
+      { day: "2026-10-21", client: "claude-code", name: "store_memory", code: "DUPLICATE", calls: 1 },
+    ]);
+    expect(body.rows[0]).toMatchObject({ timed_calls: 0, result_measured_calls: 0 });
+    expect(body.summary[0]!.quality.search_memory).toMatchObject({ avgDurationMs: null, avgResultRows: null, emptyResultShare: null });
+    expect(body.notCounted.some((line) => line.includes("v54 이전"))).toBe(true);
   });
 
   test("counterHealth 에 기록 실패가 같은 응답으로 실린다", async () => {

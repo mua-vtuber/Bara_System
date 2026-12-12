@@ -30,6 +30,7 @@ import type { MemoryNode, MemoryType } from "../../memory/types.ts";
 import { EVENT_TYPES } from "../event-bus.ts";
 import { notifyMemoSaved } from "../memo-saved-cleanup.ts";
 import { normalizeProjectId } from "../../memory/project-scope.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING, requireLiveSettings, SettingsWiringMissingError } from "../settings-wiring.ts";
 import {
   optionalTrimmedString,
   parseClientMetadata,
@@ -88,8 +89,15 @@ export function registerMemoriesAppendRoutes(app: Hono, deps: MemoryApiDeps): vo
     const reason = optionalTrimmedString(body.reason);
     const requestedProjectId = normalizeProjectId(body.projectId ?? body.project);
     const projectId = requestedProjectId ?? target!.projectId;
-    const settings = deps.getSettings?.();
-    const extractorSlot = settings?.llm.extractor;
+    // 배선이 없으면 extractor.aiRecords.decompose 를 모르므로 아무것도 쓰기 전에 503(Bx1).
+    let settings;
+    try {
+      settings = requireLiveSettings(deps.getSettings, AI_RECORDS_DECOMPOSE_SETTING);
+    } catch (e) {
+      if (e instanceof SettingsWiringMissingError) return err(c, 503, e.message);
+      throw e;
+    }
+    const extractorSlot = settings.llm.extractor;
     const importance =
       typeof body.importance === "number" && Number.isFinite(body.importance)
         ? Math.max(0, Math.min(1, body.importance))
@@ -113,19 +121,22 @@ export function registerMemoriesAppendRoutes(app: Hono, deps: MemoryApiDeps): vo
         ...(reason ? { appendReason: reason } : {}),
       },
       projectId,
-      chunking: settings?.chunking
-        ? {
-            tokenCap: settings.chunking.tokenCap,
-            minChunkTokens: settings.chunking.minChunkTokens,
-          }
-        : undefined,
+      chunking: {
+        tokenCap: settings.chunking.tokenCap,
+        minChunkTokens: settings.chunking.minChunkTokens,
+      },
       extractor: deps.extractor,
       extractorSettings: extractorSlot,
       regexL0: deps.regexL0,
-      regexEnabled: settings?.extractor?.regex?.enabled === true,
+      regexEnabled: settings.extractor.regex.enabled === true,
+      // 2026-12-08 단계 B 설계 2.4·2.5 — AI 기록 분해 설정과 저장 종류(이어 쓰기 = memo).
+      aiRecordsDecompose: settings.extractor.aiRecords.decompose === true,
+      inputKind: "memo",
+      // 2026-12-08 단계 C 16.7.5 (C-3b) — 저장 뒤 문장 단위 충돌 검사 대기열. deps.conflictScan 동적 lookup.
+      conflictScan: deps.conflictScan,
       trigger: deps.autoCleanupTrigger,
-      // T15(결정 D-C) — 저장 관문 토글. 미주입이면 관문이 가동(fail-safe).
-      writeGuard: settings?.writeGuard,
+      // T15(결정 D-C) — 저장 관문 토글.
+      writeGuard: settings.writeGuard,
     };
 
     // 잠금 밖 — 즉시 추출 갈래면 LLM 까지 준비한다. 즉시 추출이 아니면 undefined.

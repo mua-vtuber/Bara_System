@@ -1423,6 +1423,7 @@ describe("entity-placement-wiring — 일반 분류 콜론 위계 (Task 7 / DCL-
     // 입력 통로 합류 회귀 — 한 글 입력이 생물 → 동물 타입 배치 위계 + 고양이 creature 행을 만든다.
     // 결정 D(2026-06-27 M7) — '고양이'(명시 선언·creature seed)는 1급 creature 엔티티가 된다.
     await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#생물:동물 #동물:고양이",
       source: "dashboard:manual",
       author: "owner",
@@ -1826,6 +1827,7 @@ describe("entity-placement-wiring — 입력 통로 합류 회귀 (saveTextInput
     // extractor 미주입 plain 경로 — wireHashtagConceptsSafe(개념) 직후
     // wireEntityPlacementSafe(타입 배치)가 같은 origin·content 로 합류했는지 본다.
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#작품:데못죽 #장르:판타지, 감상 기록",
       source: "dashboard:manual",
       author: "owner",

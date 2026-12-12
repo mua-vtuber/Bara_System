@@ -1,3 +1,4 @@
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { beforeAll, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { join, resolve } from "node:path";
@@ -67,7 +68,7 @@ function startBaraMcpServer() {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const deps: MemoryApiDeps = { store, retriever, assembler };
+  const deps: MemoryApiDeps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler };
 
   const sseTokens = new SseTokenStore(join(tmpDir, "tokens.json"));
   const token = sseTokens.issueToken("connection-check-client");

@@ -188,3 +188,20 @@ test("the auto-applied memo date is labelled as filled", () => {
   const review = createEntityRegisterReview(withNote as CleanupProposalDetail, () => {});
   expect(review.root.textContent).toContain("2027-01-05 (메모 날짜 채움)");
 });
+
+test("an auto_check_failed item shows its own reason text, not the raw reason value", () => {
+  const checked: CleanupProposalDetail = {
+    ...detail, id: "cp_c",
+    payload: {
+      ...(detail.payload as Record<string, unknown>), schedule: null, autoApplied: [],
+      items: [{ itemKey: "entity:0", type: "creature", name: "콩", reason: "auto_check_failed", options: [
+        { kind: "create", name: "콩", aliasFromMemo: null }, { kind: "ignore" },
+      ] }],
+    },
+  };
+  const review = createEntityRegisterReview(checked, () => {});
+  document.body.append(review.root);
+  expect(S.reasonLabels.auto_check_failed).toBeTruthy();
+  expect(review.root.textContent).toContain(S.reasonLabels.auto_check_failed!);
+  expect(review.root.textContent).not.toContain("auto_check_failed");
+});

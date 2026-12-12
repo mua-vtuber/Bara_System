@@ -15,6 +15,7 @@
  *   (e) 상태 판정 — 전건/일부/0건 각각 applied·partially_applied·needs_revision.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../db/migrations.ts";
@@ -64,6 +65,7 @@ beforeEach(() => {
   store = new SqliteMemoryStore(db, embedder);
   repo = new CleanupProposalsRepository(db);
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],

@@ -15,6 +15,7 @@
  *   - 정기 tick(ctx 없음이 아니라 runId 만 있는 실행)도 run 행을 남긴다
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../db/migrations.ts";
@@ -22,10 +23,18 @@ import { SqliteMemoryStore } from "../../db/store.ts";
 import { Bgem3Embedder } from "../../embedding/bge-m3.ts";
 import { EventBus } from "../../server-internal/event-bus.ts";
 import { EventRepository } from "../../db/store-internal/event-repository.ts";
+import type { CycleStage } from "./cycle-budget.ts";
 import { CleanupRunsLedger } from "./cleanup-runs-ledger.ts";
 import { createRunCycle, type RunCycleDeps } from "./run-cycle-runner.ts";
 import type { LlmChatResult, ObservableLlmClient } from "../../llm/types.ts";
 import { LlmRequestError } from "../../llm/errors.ts";
+import { HybridRetriever } from "../retriever.ts";
+import { ContextAssembler } from "../context-assembler.ts";
+import { resolveConflictBand } from "../conflict-band.ts";
+import { EMBEDDING_CONFLICT_THRESHOLDS } from "../../embedding/factory.ts";
+import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+import { createConflictMergeCycleSink } from "../../server-internal/cleanup-external/conflict-merge-cycle-sink.ts";
 
 let embedder: Bgem3Embedder;
 
@@ -56,6 +65,16 @@ function makeStore(): { db: Database; store: SqliteMemoryStore } {
   return { db, store };
 }
 
+/** 서버와 같은 제안 넣기 묶음(server-internal createConflictMergeCycleSink) — 실제 저장소·제출 함수. */
+function sinkFor(store: SqliteMemoryStore) {
+  const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+  return createConflictMergeCycleSink({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
+    store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings,
+    conflictBand: resolveConflictBand(settings.search, EMBEDDING_CONFLICT_THRESHOLDS["bge-m3"]),
+  });
+}
+
 function makeDeps(store: SqliteMemoryStore, ledger: CleanupRunsLedger): RunCycleDeps {
   const eventBus = new EventBus(new EventRepository(store.getRawDb()));
   return {
@@ -77,6 +96,8 @@ function makeDeps(store: SqliteMemoryStore, ledger: CleanupRunsLedger): RunCycle
         personLink: 0.2,
         lensDraft: 0.2,
         entityRegister: 0.2,
+        conflictResolve: 0,
+        duplicateMerge: 0,
       },
     },
     reliability: {
@@ -96,6 +117,9 @@ function makeDeps(store: SqliteMemoryStore, ledger: CleanupRunsLedger): RunCycle
     personLinkStage: { batchSize: 50, autoApply: true },
     lensDraftStage: { batchSize: 20 },
     entityRegisterStage: { batchSize: 10, autoApply: true },
+    conflictResolveStage: { batchSize: 10 },
+    duplicateMergeStage: { batchSize: 10 },
+    conflictMergeSink: sinkFor(store),
     relationAutoApply: true,
     // regexL0 부재라 regex 단계는 실질 OFF, summary·personLink·lensDraft 는 ON(빈 DB 라 후보 0).
     regexStageOn: false,
@@ -103,6 +127,8 @@ function makeDeps(store: SqliteMemoryStore, ledger: CleanupRunsLedger): RunCycle
     personLinkStageOn: true,
     lensDraftStageOn: true,
     entityRegisterStageOn: true,
+    conflictResolveStageOn: true,
+    duplicateMergeStageOn: true,
   };
 }
 
@@ -148,10 +174,10 @@ describe("createRunCycle — 실 실행 (빈 DB · LLM 미호출)", () => {
     await runCycle({ runId, dryRun: true });
     const row = ledger.getRun(runId);
     expect(row?.status).toBe("completed");
-    // 켜진 단계(summary·entityRegister·personLink·lensDraft)마다 dryRunEstimate 항목이 잡히고, 빈 DB 라 후보 0.
+    // 켜진 단계(summary·entityRegister·personLink·lensDraft·conflictResolve·duplicateMerge)마다 dryRunEstimate 항목이 잡히고, 빈 DB 라 후보 0.
     const stages = row?.aggregates?.stageAggregates ?? [];
     const stageNames = stages.map((s) => s.stage).sort();
-    expect(stageNames).toEqual(["entityRegister", "lensDraft", "personLink", "summary"]);
+    expect(stageNames).toEqual(["conflictResolve", "duplicateMerge", "entityRegister", "lensDraft", "personLink", "summary"]);
     for (const s of stages) {
       expect(s.processed).toBe(0);
       expect(s.estimatedInputTokens).toBe(0);
@@ -354,6 +380,99 @@ describe("createRunCycle — 실 실행 (빈 DB · LLM 미호출)", () => {
     const names = (row?.aggregates?.stageAggregates ?? []).map((s) => s.stage);
     expect(names).not.toContain("personLink");
     expect(names).not.toContain("lensDraft");
+    db.close();
+  });
+
+  test("처리를 시도한 단계가 전부 실패하면(설정 결함 아님) run 은 failed 로 남고 원인이 적힌다", async () => {
+    const { db, store } = makeStore();
+    const ledger = new CleanupRunsLedger(db);
+    await store.addNode({ content: "민수가 왔다", sourceType: "auto_capture" });
+    const deps = makeDeps(store, ledger);
+    deps.reliability = { ...deps.reliability, retryMaxPerCall: 0, retryBaseDelayMs: 0 };
+    deps.cleanupObservable = {
+      name: "fixture",
+      chat: async () => "unused",
+      chatDetailed: async () => {
+        throw new LlmRequestError({ provider: "anthropic", message: "503 overloaded", status: 503, code: "overloaded", retryAfterMs: null, timedOut: false });
+      },
+    } as ObservableLlmClient;
+    const runCycle = createRunCycle(deps);
+
+    const { runId } = ledger.startRun({ trigger: "scheduled", options: {} });
+    await runCycle({ runId });
+    const row = ledger.getRun(runId);
+    expect(row?.status).toBe("failed");
+    const er = row?.aggregates?.stageAggregates.find((s) => s.stage === "entityRegister");
+    expect(er?.failures).toBeGreaterThan(0);
+    expect(er?.completed).toBe(0);
+    expect(row?.aggregates?.stopReason).toContain("entityRegister");
+    // 정기 전체 실행이라 다음 자정에 다시 도는 것이 사실이다.
+    expect(row?.aggregates?.stopReason).toContain("다음 자정에 다시 시도한다");
+    // failed 회차는 정기 실행 기준점에 안 센다 — 다음 자정에 다시 시도된다.
+    expect(ledger.lastFullRunStartedAt()).toBeNull();
+    db.close();
+  });
+
+  /** 처리를 시도한 단계가 전부 503 으로 실패하는 회차를 trigger·옵션만 바꿔 돌리고 원인 문장을 돌려준다. */
+  async function allFailedStopReason(
+    trigger: "scheduled" | "manual",
+    options: { stages?: CycleStage[]; nodeIds?: number[] },
+  ): Promise<string> {
+    const { db, store } = makeStore();
+    const ledger = new CleanupRunsLedger(db);
+    const nodeId = await store.addNode({ content: "민수가 왔다", sourceType: "auto_capture" });
+    const deps = makeDeps(store, ledger);
+    deps.reliability = { ...deps.reliability, retryMaxPerCall: 0, retryBaseDelayMs: 0 };
+    deps.cleanupObservable = {
+      name: "fixture",
+      chat: async () => "unused",
+      chatDetailed: async () => {
+        throw new LlmRequestError({ provider: "anthropic", message: "503 overloaded", status: 503, code: "overloaded", retryAfterMs: null, timedOut: false });
+      },
+    } as ObservableLlmClient;
+    const runCycle = createRunCycle(deps);
+    const runOptions = options.nodeIds ? { ...options, nodeIds: [nodeId] } : options;
+    const { runId } = ledger.startRun({ trigger, options: runOptions });
+    await runCycle({ runId, ...runOptions });
+    const row = ledger.getRun(runId);
+    expect(row?.status).toBe("failed");
+    const reason = row?.aggregates?.stopReason;
+    db.close();
+    if (reason === undefined) throw new Error("failed 회차인데 stopReason 이 비어 있음");
+    return reason;
+  }
+
+  test("전부 실패한 회차의 원인 문장: 정기 전체 실행에만 '다음 자정에 다시 시도한다'가 붙는다", async () => {
+    expect(await allFailedStopReason("scheduled", {})).toContain("다음 자정에 다시 시도한다");
+    // 수동 실행(전체든 단계 지정이든)은 스스로 되풀이되지 않는다.
+    expect(await allFailedStopReason("manual", {})).not.toContain("다음 자정");
+    expect(await allFailedStopReason("manual", { stages: ["entityRegister"] })).not.toContain("다음 자정");
+    // 메모 저장 직후 정리(메모 지정)도 마찬가지다.
+    expect(await allFailedStopReason("manual", { stages: ["entityRegister"], nodeIds: [] })).not.toContain("다음 자정");
+    // 정기 trigger 라도 단계·메모를 정한 회차면 전체 실행이 아니다.
+    expect(await allFailedStopReason("scheduled", { stages: ["entityRegister"] })).not.toContain("다음 자정");
+  });
+
+  test("전부 실패해도 취소된 회차는 cancelled 로 남는다", async () => {
+    const { db, store } = makeStore();
+    const ledger = new CleanupRunsLedger(db);
+    await store.addNode({ content: "민수가 왔다", sourceType: "auto_capture" });
+    const deps = makeDeps(store, ledger);
+    deps.reliability = { ...deps.reliability, retryMaxPerCall: 0, retryBaseDelayMs: 0 };
+    const controller = new AbortController();
+    deps.cleanupObservable = {
+      name: "fixture",
+      chat: async () => "unused",
+      chatDetailed: async () => {
+        controller.abort();
+        throw new LlmRequestError({ provider: "anthropic", message: "503 overloaded", status: 503, code: "overloaded", retryAfterMs: null, timedOut: false });
+      },
+    } as ObservableLlmClient;
+    const runCycle = createRunCycle(deps);
+
+    const { runId } = ledger.startRun({ trigger: "manual", options: {} });
+    await runCycle({ runId, cancelSignal: controller.signal });
+    expect(ledger.statusOf(runId)).toBe("cancelled");
     db.close();
   });
 });

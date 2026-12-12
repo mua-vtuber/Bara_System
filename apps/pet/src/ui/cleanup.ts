@@ -1,5 +1,5 @@
 import { messages } from "./messages.ts";
-import { connectionAudience, type CleanupFailure, type CleanupProvider, type CleanupRejection, type CleanupResult } from "../shared/contracts.ts";
+import { CONFLICT_JUDGE_SETTING_KEY, connectionAudience, type CleanupFailure, type CleanupJudgeOff, type CleanupProvider, type CleanupRejection, type CleanupResult } from "../shared/contracts.ts";
 import { command, errorMessage, onProgress, request } from "./bridge.ts";
 import { button, element, type Notice } from "./dom.ts";
 import { isInstallRunning } from "./error-text.ts";
@@ -36,14 +36,55 @@ export function cleanupRejectionReason(rejection: CleanupRejection): string {
   return messages.cleanup.failureWithCause(rejection.reason, rejection.detail);
 }
 
+/** The Pet's own cause and fix sentences for one judge-off cause kind. The server's `reason` text is never used.
+ * `setting_off` is known only for the setting the Pet names (`CONFLICT_JUDGE_SETTING_KEY`); any other cause kind,
+ * or a `setting_off` for another key, is named as unknown and gets no guessed fix. */
+function judgeOffWords(off: Pick<CleanupJudgeOff, "cause" | "settingKey">): { cause: string; fix?: string } {
+  const words = messages.cleanup.judgeOff;
+  if (off.cause === "setting_off" && off.settingKey === CONFLICT_JUDGE_SETTING_KEY)
+    return { cause: words.cause.setting_off(CONFLICT_JUDGE_SETTING_KEY), fix: words.fix.setting_off(CONFLICT_JUDGE_SETTING_KEY) };
+  if (off.cause === "client_unavailable" || off.cause === "provider_none") return { cause: words.cause[off.cause], fix: words.fix[off.cause] };
+  return { cause: words.cause.unknown(off.cause) };
+}
+
+/** The judge-off notices of a run, merged per distinct cause: the two stages report the same judge, so their
+ * notices become one (the larger waiting-memory count, and duplicateMerge's pair count). */
+function mergedJudgeOff(notices: readonly CleanupJudgeOff[]): CleanupJudgeOff[] {
+  const byCause = new Map<string, CleanupJudgeOff>();
+  for (const off of notices) {
+    const key = `${off.cause}\u001f${off.settingKey ?? ""}`;
+    const seen = byCause.get(key);
+    byCause.set(key, seen === undefined ? off : {
+      ...seen, pendingMemories: Math.max(seen.pendingMemories, off.pendingMemories),
+      ...(off.pendingPairs !== undefined ? { pendingPairs: off.pendingPairs } : {}),
+    });
+  }
+  return [...byCause.values()];
+}
+
+/** The judge-off sentences of the result paragraph: per cause, the counts, the cause and its fix (when known). */
+function judgeOffText(notices: readonly CleanupJudgeOff[]): string[] {
+  return mergedJudgeOff(notices).flatMap((off) => {
+    const { cause, fix } = judgeOffWords(off);
+    const lines = [messages.cleanup.judgeOff.summary(off.pendingMemories, off.pendingPairs), messages.cleanup.judgeOff.causeLine(cause)];
+    return fix === undefined ? lines : [...lines, fix];
+  });
+}
+
 /** The notice text and severity for a finished cleanup.run() result (WP-P2-02): a run that skipped
- * candidates with a known cause shows an error notice instead of a bare success banner. The causes
- * themselves stand once, in the result paragraph (`cleanupResultText`), so the screen does not say them twice. */
-export function cleanupRunNotice(result: CleanupResult): { text: string; kind: "success" | "error" } {
+ * candidates with a known cause shows an error notice instead of a bare success banner, and a run whose
+ * conflict-cleanup and duplicate-merge stages could not make candidates because the server's judge is off shows
+ * a warning (확인 필요) with that cause, never a success (R112 Jx4-1). The other causes stand once, in the result
+ * paragraph (`cleanupResultText`), so the screen does not say them twice. */
+export function cleanupRunNotice(result: CleanupResult): { text: string; kind: "success" | "warning" | "error" } {
   if (result.skipped > 0 && result.failures?.length)
     return { text: result.rejected
       ? messages.cleanup.submittedWithFailuresAndRejections(result.submitted, result.skipped, result.rejected)
       : messages.cleanup.submittedWithFailures(result.submitted, result.skipped), kind: "error" };
+  if (result.judgeOff?.length) {
+    const causes = [...new Set(mergedJudgeOff(result.judgeOff).map((off) => judgeOffWords(off).cause))].join(" / ");
+    return { text: messages.cleanup.judgeOff.notice(result.submitted, causes), kind: "warning" };
+  }
   // A proposal the server's quality checks turned down is an honest outcome of the run, not a failure.
   if (result.rejected)
     return { text: messages.cleanup.submittedWithRejections(result.submitted, result.rejected), kind: "success" };
@@ -61,6 +102,7 @@ export function cleanupResultText(result: CleanupResult): string {
     parts.push(messages.cleanup.resultRejected(result.rejected, reasons));
   }
   if (result.skipped > 0) parts.push(messages.cleanup.resultSkipped(result.skipped, result.failures?.length ? failureReasons(result.failures) : undefined));
+  if (result.judgeOff?.length) parts.push(...judgeOffText(result.judgeOff));
   return parts.join(" ");
 }
 

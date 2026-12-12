@@ -5,6 +5,7 @@
  * 도구로 저장한 뒤 분류 뿌리·자식, 프로젝트 번호·이름·옛 글자값이 응답에 실리는지 본다. 상한 확인용
  * 개념·위계 줄은 데이터 fixture 로 표에 직접 넣는다(저장 경로를 흉내 내는 가짜 구현이 아니다).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -27,7 +28,16 @@ import { CLASSIFICATION_VOCABULARY_LIMITS, type ClassificationVocabulary } from 
 import type { MemoryApiDeps } from "../server-internal/types.ts";
 import { buildBaraMcpServer, registerMcpRoutes } from "./server.ts";
 import { McpUsageRecorder } from "./usage-recorder.ts";
-import { buildUsageGuideText } from "./usage-guide.ts";
+import { buildUsageGuideText, type UsageGuideBehavior } from "./usage-guide.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+
+/** 처리기가 설정에서 만드는 것과 같은 안내 입력(단계 E 설계 8.2). */
+function behaviorOf(s: MemorySettings): UsageGuideBehavior {
+  return { conflictMode: s.search.conflictMode, aiRecordsDecompose: s.extractor.aiRecords.decompose === true };
+}
 
 let embedder: Bgem3Embedder;
 let tmpDir: string;
@@ -52,7 +62,7 @@ beforeEach(() => {
     remoteAddrOf: () => "127.0.0.1",
     getMcpBodyLimit: () => MEMORY_DEFAULTS.security.maxTextBytes,
   }));
-  registerMcpRoutes(app, { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  registerMcpRoutes(app, { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings });
   server = Bun.serve({ port: 0, fetch: app.fetch, idleTimeout: 60 });
 });
 afterEach(async () => {
@@ -91,7 +101,7 @@ test("실제 사슬 저장 → 분류 뿌리·자식과 프로젝트 번호·이
   const res = await call(client, "get_usage_guide");
   expect(res.error).toBe(false);
   const body = res.data as GuideResponse;
-  expect(body.guide).toBe(buildUsageGuideText("mcp-standard"));
+  expect(body.guide).toBe(buildUsageGuideText("mcp-standard", behaviorOf(settings)));
   expect(body.limits).toEqual({ ...CLASSIFICATION_VOCABULARY_LIMITS });
 
   const roots = new Map(body.classifications.roots.map((root) => [root.name, root.children.map((c) => c.name)]));
@@ -141,8 +151,38 @@ test("읽기 전용 토큰도 부를 수 있고 읽기 전용 안내를 받는�
   const listed = (await client.listTools()).tools.map((t) => t.name);
   expect(listed).toContain("get_usage_guide");
   const body = (await call(client, "get_usage_guide")).data as GuideResponse;
-  expect(body.guide).toBe(buildUsageGuideText("read-only"));
+  expect(body.guide).toBe(buildUsageGuideText("read-only", behaviorOf(settings)));
   expect(Array.isArray(body.projects.values)).toBe(true);
+});
+
+test("안내의 설정 의존 문장은 호출 때의 지금 설정을 따른다(단계 E 설계 8.2)", async () => {
+  const client = await connect();
+  const before = (await call(client, "get_usage_guide")).data as GuideResponse;
+  expect(before.guide).toContain("both memories stay active and each lists the other in conflicts");
+  settings.search.conflictMode = "hide";
+  settings.extractor.aiRecords.decompose = true;
+  try {
+    const after = (await call(client, "get_usage_guide")).data as GuideResponse;
+    expect(after.guide).toBe(buildUsageGuideText("mcp-standard", { conflictMode: "hide", aiRecordsDecompose: true }));
+    expect(after.guide).toContain("the newer one becomes disputed and default search hides it");
+  } finally {
+    settings.search.conflictMode = MEMORY_DEFAULTS.search.conflictMode;
+    settings.extractor.aiRecords.decompose = MEMORY_DEFAULTS.extractor.aiRecords.decompose;
+  }
+});
+
+test("설정 배선(getSettings)이 없으면 DISABLED — 한 설정의 문장으로 조용히 굳지 않는다", async () => {
+  const usage = new McpUsageRecorder(() => db);
+  const noSettings = buildBaraMcpServer({ deps: { store } as unknown as MemoryApiDeps, adapterId: "t", scope: "full", usage });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await noSettings.connect(serverTransport);
+  const client = new Client({ name: "t", version: "0.0.1" });
+  await client.connect(clientTransport);
+  clients.push(client);
+  const res = await call(client, "get_usage_guide");
+  expect(res.error).toBe(true);
+  expect(res.data.code).toBe("DISABLED");
+  expect(res.data.message).toContain("search.conflictMode");
 });
 
 test("저장소가 주입되지 않으면 도구 오류 INTERNAL — 빈 목록으로 가리지 않는다", async () => {

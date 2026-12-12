@@ -9,8 +9,11 @@
  * 실제 OllamaClient 로 테스트 안 Bun.serve 루프백 LLM 을 부른다) + 실제 자동 정리 본체(runAutoCleanup) +
  * 실제 MemoryApiClient(봇 /forget 이 쓰는 클라이언트)를 루프백 Bun.serve 의 실제 앱에 붙인다. mock 0.
  * 가치 점수를 낮추는 것은 실제 노드 행의 importance·last_accessed_at 칸을 SQL 로 바꾸는 데이터 픽스처다.
+ * 2026-12-08 단계 B 설계 3.2·3.3 (B2) 뒤로 직접 저장은 원본에만 흡수되므로, 대시보드 저장의 출처 행을 가진 추출 자식은
+ * B2 앞 자료의 모양이다. 그 상태는 예전 저장 경로가 부르던 저장소 흡수 함수(absorbInput)로 만든다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -20,19 +23,19 @@ import { EMBEDDING_CONFLICT_THRESHOLDS } from "../../embedding/factory.ts";
 import { openMemoryDatabase } from "../../db/migrations.ts";
 import { SqliteMemoryStore } from "../../db/store.ts";
 import { OllamaClient } from "../../llm/ollama-client.ts";
-import { ConflictChecker } from "../../memory/conflict-checker.ts";
 import { ContextAssembler } from "../../memory/context-assembler.ts";
 import { MemoryExtractor } from "../../memory/extractor.ts";
 import { HybridRetriever } from "../../memory/retriever.ts";
 import { runAutoCleanup } from "../../memory/auto-cleanup-runner.ts";
 import { withMemoryMutationLock } from "../../memory/shared-memory-mutation-lock.ts";
 import { readSharedMemory } from "../../memory/shared-memory-contract.ts";
-import { archivedLineageKeyOf, sourceKeyOf } from "../../memory/node-sources/source-ref.ts";
+import { archivedLineageKeyOf, describeInputSource, sourceKeyOf } from "../../memory/node-sources/source-ref.ts";
 import { MemoryApiClient } from "../../api-client.ts";
 import { buildMemoryApi } from "../../server.ts";
 import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import { lineageOrphans } from "../../test-utils/lineage-invariant.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 import {
   startPromptOllamaChatServer,
   type ExtractionReply,
@@ -88,23 +91,25 @@ function makeHarness(): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
   const llm = startPromptOllamaChatServer(EXTRACTION);
-  const conflictChecker = new ConflictChecker(store, { simLow: BGE.conflictLow, simHigh: BGE.conflictHigh });
+  // 운영 조립처럼 저장 뒤 충돌 검사 대기열을 넘긴다(판정 R84) — 판정기는 꺼져 있어 판정 호출·배경 작업이 없다.
+  const conflictScan = createTestConflictScan(store, embedder);
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: llm.url, model: "test-model" }),
     store,
     embedder,
-    { conflictChecker, duplicateSim: BGE.dedupSim },
+    { conflictScan, duplicateSim: BGE.dedupSim },
   );
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   settings.llm.extractor.enabled = true;
   settings.llm.extractor.mode = "immediate";
   settings.extractor.regex.enabled = false;
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
     extractor,
-    conflictChecker,
+    conflictScan,
     getSettings: () => settings,
   });
   const h = { app, db, store, llm };
@@ -188,6 +193,14 @@ function makeLowValue(db: Database, id: number): void {
   db.query("UPDATE knowledge_nodes SET importance = ?, last_accessed_at = ? WHERE id = ?").run(LOW_IMPORTANCE, LONG_AGO, id);
 }
 
+/**
+ * 저장된 원문 행을 정규식 조각 모양(metadata.source='regex')으로 바꾸는 데이터 픽스처. 직접 저장한 원본은 자동 정리가
+ * 고르지 않으므로(단계 D3), "고른 노드가 마지막 계보 부모인" 상황을 만들려면 고르는 쪽이 파생물이어야 한다.
+ */
+function markAsRegexFragment(db: Database, id: number): void {
+  db.query("UPDATE knowledge_nodes SET metadata_json = json_set(metadata_json, '$.source', 'regex') WHERE id = ?").run(id);
+}
+
 const messageKey = (messageId: string) => sourceKeyOf({ kind: "message", platform: PLATFORM, messageId });
 const ascending = (ids: number[]) => [...ids].sort((a, b) => a - b);
 
@@ -195,6 +208,7 @@ describe("자동 정리(selected_only) — QA 재현 1", () => {
   test("원문만 가치 미달이면 원문·자식 모두 남고(nodesKeptForLineage 1), 메시지 삭제가 둘 다 지운다", async () => {
     const h = makeHarness();
     const { origin, child } = await saveDiscordMessage(h, "m-auto");
+    markAsRegexFragment(h.db, origin);
     makeLowValue(h.db, origin);
 
     const summary = await runAutoCleanup(h.store, { valueThreshold: VALUE_THRESHOLD });
@@ -216,6 +230,7 @@ describe("자동 정리(selected_only) — QA 재현 1", () => {
   test("원문·자식 모두 가치 미달이면 함께 휴지통 — 자식은 archived_lineage 를 받고, 메시지 삭제가 보관표에서 둘 다 지운다", async () => {
     const h = makeHarness();
     const { origin, child } = await saveDiscordMessage(h, "m-auto-both");
+    markAsRegexFragment(h.db, origin);
     makeLowValue(h.db, origin);
     makeLowValue(h.db, child);
     const revisionBefore = h.store.getDbRevision();
@@ -235,11 +250,11 @@ describe("자동 정리(selected_only) — QA 재현 1", () => {
     expect(textCount(h.db, CHILD)).toEqual(NO_TEXT);
   }, 300_000);
 
-  test("고르지 않은 자식이 자기 출처(대시보드 저장)를 가지면 막지 않고 원문만 옮긴다", async () => {
+  test("고르지 않은 자식이 자기 출처(대시보드 저장, 예전 자료)를 가지면 막지 않고 원문만 옮긴다", async () => {
     const h = makeHarness();
     const { origin, child } = await saveDiscordMessage(h, "m-auto-held");
-    const dashboard = await call(h, "POST", "/memories", { content: CHILD, author: OWNER, platform: "dashboard" });
-    expect(dashboard.body.id).toBe(child);
+    await h.store.absorbInput(child, { kind: "source", source: describeInputSource({ source: "dashboard", author: OWNER }) });
+    markAsRegexFragment(h.db, origin);
     makeLowValue(h.db, origin);
 
     const summary = await runAutoCleanup(h.store, { valueThreshold: VALUE_THRESHOLD });
@@ -296,11 +311,10 @@ describe("단건 영구 삭제(DELETE /memories/:id, 봇 /forget) — QA 재현 
     expect(await client.forget(origin)).toBeNull();
   }, 300_000);
 
-  test("자식에 대시보드 저장이 흡수돼 있으면 원문을 지워도 자식이 남고, 메시지 삭제 뒤에도 남는다", async () => {
+  test("자식에 대시보드 저장이 흡수돼 있으면(예전 자료) 원문을 지워도 자식이 남고, 메시지 삭제 뒤에도 남는다", async () => {
     const h = makeHarness();
     const { origin, child } = await saveDiscordMessage(h, "m-forget-held");
-    const dashboard = await call(h, "POST", "/memories", { content: CHILD, author: OWNER, platform: "dashboard" });
-    expect(dashboard.body.id).toBe(child);
+    await h.store.absorbInput(child, { kind: "source", source: describeInputSource({ source: "dashboard", author: OWNER }) });
 
     const removed = await call(h, "DELETE", `/memories/${origin}`);
     expect(removed).toEqual({

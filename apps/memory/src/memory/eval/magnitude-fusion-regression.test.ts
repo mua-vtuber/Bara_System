@@ -62,6 +62,13 @@ import {
 } from "../search-tuning.ts";
 import { runHarness, SWEEP_VARIANTS } from "./harness.ts";
 
+/**
+ * 검색 기준 시각(RetrieveOptions.now, D2). 모든 저장 시각보다 앞선 고정 시각이라 최근성은 1, 유효 중요도는
+ * 감쇠 없이 그대로다 — 언제 저장·검색했는지와 무관하게 같은 입력의 두 검색 점수가 같다(D2 부터 최근성은
+ * 실제 시각을 따라 두 검색 사이 몇 ms 에도 마지막 자릿수가 바뀐다).
+ */
+const SEARCH_NOW = new Date("2000-01-01T00:00:00Z");
+
 /** 운영 default 정밀 강도 tuning — T5 측정이 강도 코어를 켠 상태를 재현할 때 쓴다. */
 const ADOPTED_PRECISION_TUNING: RetrieveTuning = {
   precisionStrengthWeight: PRECISION_STRENGTH_WEIGHT,
@@ -78,6 +85,13 @@ const FLAT_FULL_RRF_FLOOR = 0.8882 - 1e-3;
 
 /** q8 임베딩 경로의 flat recall floor — 현재 실측 0.975, 큰 회귀만 잡는다. */
 const FLAT_RECALL_FLOOR = 0.97;
+
+/**
+ * λ=0(정밀 강도 미적용) 교차 확인용 floor. 최종 정렬의 동점을 노드 번호 오름차순으로 고정한(D1a)
+ * 뒤 이 코퍼스의 λ=0 글 nDCG 가 0.8882 에서 0.8737 로 내려갔다 — 같은 점수 글끼리의 순서가 옛
+ * 채널 도착 순서에서 노드 번호 순으로 바뀐 것이고, 점수식은 그대로다. 채택 default(λ>0)는 0.9414 로 영향 없음.
+ */
+const LAMBDA0_NDCG_FLOOR = 0.8737 - 1e-3;
 
 /** 측정 창 — T1 baseline 과 같은 20. */
 const FLAT_LIMIT = 20;
@@ -504,8 +518,8 @@ describe("T4 — 이미지 0건 글-only 검색이 강도 통합 후에도 유�
       expect(adopted.avgNdcg).toBeGreaterThanOrEqual(neutral.avgNdcg - 1e-9);
       expect(adopted.avgNdcg).toBeGreaterThanOrEqual(FLAT_FULL_RRF_FLOOR);
       expect(adopted.avgRecall).toBeGreaterThanOrEqual(FLAT_RECALL_FLOOR);
-      // λ=0 이 현행 baseline(0.8882) 과 같음을 교차 확인(정밀 강도 미적용 = T1 동작).
-      expect(neutral.avgNdcg).toBeGreaterThanOrEqual(FLAT_FULL_RRF_FLOOR);
+      // λ=0(정밀 강도 미적용 = T1 동작)이 동점 순서 고정 뒤 값에서 더 내려가지 않음을 교차 확인.
+      expect(neutral.avgNdcg).toBeGreaterThanOrEqual(LAMBDA0_NDCG_FLOOR);
     },
     600_000,
   );
@@ -944,6 +958,7 @@ describe("D-N2 (A) — baseline floor 가 junk 정밀 강도를 실제로 0 으�
         try {
           const results = await ctx.retriever.retrieve(QUERY, {
             limit: FLAT_LIMIT,
+            now: SEARCH_NOW,
             tuning: {
               ...PRECISION_BASE,
               baselineFloorMode: mode,
@@ -1177,10 +1192,12 @@ describe("D-N2 — baseline floor OFF / baseline=0 은 도입 전과 finalScore 
         };
         const offResults = await ctx.retriever.retrieve(QUERY, {
           limit: FLAT_LIMIT,
+          now: SEARCH_NOW,
           tuning: { ...base, baselineFloorMode: "off" },
         });
         const zeroResults = await ctx.retriever.retrieve(QUERY, {
           limit: FLAT_LIMIT,
+          now: SEARCH_NOW,
           tuning: {
             ...base,
             baselineFloorMode: "gate",

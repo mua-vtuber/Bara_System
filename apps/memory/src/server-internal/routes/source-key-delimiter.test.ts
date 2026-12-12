@@ -12,6 +12,7 @@
  * SDK 클라이언트(mcp/tools-memory.int.test.ts 와 같은 조립). mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -72,6 +73,7 @@ function makeHarness(): Harness {
   const assetStore = new AssetStore(dir);
   const settings = getMemorySettings("/nonexistent-default-source-key-delimiter-test", "/nonexistent-default-source-key-delimiter-test.secrets.json");
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), assetStore,
     getSettings: () => settings,
   };

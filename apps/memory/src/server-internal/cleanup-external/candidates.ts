@@ -16,18 +16,21 @@
  *                        evidenceNodeIds, lens }  (LensDraftCandidate 에서 원장 키 3열쇠를 분리)
  *   - entityRegister:  { nodeId, content, createdAt, alreadyLinked, allowedTypes }
  *                      + 응답 top-level shared { instruction }(서버 원본 지시문, 메모 하나용)
+ *   - conflictResolve·duplicateMerge: { pairKey, left, right, similarity, detectedAt? } + shared { instruction }
+ *                      (conflict-merge-candidates.ts, 2026-12-08 단계 F 설계 5.3·5.4)
  *
  * nodeIds 는 메모 단위 단계(personLink·entityRegister)에서만 받는다. 다른 단계에 주면 무시하지 않고
  * CleanupExternalInputError 로 멈춘다(라우트 400, MCP INVALID_INPUT).
  *
  * 원장 필터는 각 검출 함수 안에서 이미 적용된다(collectPersonLinkCandidates·
- * detectLensDraftCandidates). regexStrengthen 만 findRegexMissedCandidates 가 원장 미적용이라
- * 여기서 probe → filterCandidatesByLedger 를 명시로 건다.
+ * detectLensDraftCandidates·findRegexMissedCandidates·collectEntityRegisterCandidates).
  */
 
 import type { MemoryApiDeps } from "../types.ts";
 import type { ExternalCandidateStage } from "./stage-map.ts";
 import { externalStageContractOf } from "./stage-map.ts";
+import { CleanupExternalDisabledError, CleanupExternalInputError } from "./external-common.ts";
+import type { ExternalCandidate, ExternalCandidateList } from "./external-candidate.ts";
 import { findRegexMissedCandidates } from "../../memory/cleanup-deep-pass/candidate-query.ts";
 import {
   regexFingerprint,
@@ -35,7 +38,6 @@ import {
   lensDraftFingerprint,
   entityRegisterFingerprint,
 } from "../../memory/cleanup-deep-pass/stage-fingerprint.ts";
-import { filterCandidatesByLedger } from "../../memory/cleanup-deep-pass/stage-results-ledger.ts";
 import {
   detectLensDraftCandidates,
   serializeLens,
@@ -56,6 +58,11 @@ import {
   ENTITY_REGISTER_EXTERNAL_STAGE,
   entityRegisterTypeNames,
 } from "../../memory/cleanup-deep-pass/entity-register/constants.ts";
+import {
+  isConflictMergeExternalStage,
+  listConflictMergeCandidates,
+  recomputeConflictMergeFingerprint,
+} from "./conflict-merge-candidates.ts";
 import { buildEntityRegisterInstruction } from "../../memory/cleanup-deep-pass/entity-register/prompt.ts";
 import { buildRegexStrengthenInstruction } from "../../memory/cleanup-deep-pass/regex-strengthen-cycle.ts";
 import { isCleanupExcludedNode } from "../../memory/cleanup-deep-pass/cleanup-eligibility.ts";
@@ -66,28 +73,6 @@ import {
   PERSON_LINK_PREFILTER_TOP_K,
 } from "../../memory/person-link-candidate-query.ts";
 
-/**
- * 의존 부재(정직한 비활성) — 라우트가 503 + 이 메시지(누락 식별자 포함)로 매핑한다.
- * silent fallback(빈 목록으로 위장) 금지 — 어느 설정이 꺼져 후보를 낼 수 없는지 드러낸다.
- */
-export class CleanupExternalDisabledError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "CleanupExternalDisabledError";
-  }
-}
-
-/**
- * 호출자 입력 오류(정직한 거부) — 라우트가 400, MCP 가 INVALID_INPUT 으로 옮긴다. 메모 단위가 아닌 단계에
- * nodeIds 를 준 경우처럼, 무시하면 호출자가 "그 메모만 받았다"고 오해하는 입력을 막는다.
- */
-export class CleanupExternalInputError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "CleanupExternalInputError";
-  }
-}
-
 /** 한 번에 받는 nodeIds 최대 개수 — REST 쿼리와 MCP 입력 스키마가 같이 쓴다. */
 export const EXTERNAL_NODE_IDS_MAX = 100;
 
@@ -96,24 +81,6 @@ const MEMO_SCOPED_STAGES: ReadonlySet<ExternalCandidateStage> = new Set<External
   "personLink",
   ENTITY_REGISTER_EXTERNAL_STAGE,
 ]);
-
-/** 한 외부 후보 — 원장 키 3열쇠 + content(검출 함수 산출 그대로). */
-export interface ExternalCandidate {
-  targetKey: string;
-  inputFingerprint: string;
-  stageVersion: number;
-  content: Record<string, unknown>;
-}
-
-/** 외부 후보 목록 회신 — personLink 는 shared { people }, entityRegister·regexStrengthen 은 shared { instruction } 를 동봉한다. */
-export interface ExternalCandidateList {
-  stage: ExternalCandidateStage;
-  stageVersion: number;
-  count: number;
-  candidates: ExternalCandidate[];
-  /** personLink — 사람 명단 { people }, entityRegister·regexStrengthen — 지시문 { instruction }(후보마다 반복하지 않고 한 번 동봉). */
-  shared?: Record<string, unknown>;
-}
 
 /**
  * 한 stage 의 후보를 원장 필터 적용 후 회신한다(spec 6.1). completed/noop/terminal 제외,
@@ -137,6 +104,9 @@ export async function listExternalCandidates(
   }
   // nodeIds 를 주면 그 메모를 모두 본다 — limit 이 더 작아 일부를 조용히 잘라 내지 않는다.
   const effectiveLimit = nodeIds !== undefined ? Math.max(limit, nodeIds.length) : limit;
+
+  // 충돌 정리·중복 합치기 — 설정 켜짐·배선 확인과 원장 거르기는 conflict-merge-candidates.ts 안에서 한다.
+  if (isConflictMergeExternalStage(stage)) return listConflictMergeCandidates(deps, stage, limit);
 
   if (stage === ENTITY_REGISTER_EXTERNAL_STAGE) {
     // 원장 필터는 collectEntityRegisterCandidates 안에서 이미 적용된다.
@@ -163,22 +133,16 @@ export async function listExternalCandidates(
         "정리 후보 조회 비활성 — regexL0 미주입 (settings.extractor.regex.enabled=false)",
       );
     }
-    const missed = findRegexMissedCandidates(db, deps.regexL0, limit);
-    const probes = missed.map((m) => ({
-      targetKey: String(m.id),
-      inputFingerprint: regexFingerprint({ content: m.content }),
-      stageVersion,
-      candidate: m,
-    }));
-    const kept = filterCandidatesByLedger(db, "regex_strengthen", probes);
+    // 원장 거르기는 findRegexMissedCandidates 안에서 쪽마다 걸린다(자르기 전에 거름).
+    const kept = findRegexMissedCandidates(db, deps.regexL0, limit, stageVersion);
     const candidates: ExternalCandidate[] = kept.map((p) => ({
       targetKey: p.targetKey,
       inputFingerprint: p.inputFingerprint,
       stageVersion,
       content: {
-        id: p.candidate.id,
-        content: p.candidate.content,
-        atomics: p.candidate.atomics,
+        id: p.id,
+        content: p.content,
+        atomics: p.atomics,
       },
     }));
     return {
@@ -254,6 +218,8 @@ export async function recomputeExternalFingerprint(
   targetKey: string,
 ): Promise<string | null> {
   const db = deps.store.getRawDb();
+
+  if (isConflictMergeExternalStage(stage)) return recomputeConflictMergeFingerprint(deps, stage, targetKey);
 
   if (stage === ENTITY_REGISTER_EXTERNAL_STAGE) {
     const nodeId = Number(targetKey);

@@ -13,7 +13,10 @@ import { rowToNode } from "./helpers.ts";
 import type { Constructor, NodeRepoInternals } from "./node-repo-base.ts";
 import {
   activeChunkSql,
+  activeDocumentChunkRowSql,
+  aiAuthoredBackfillExclusionSql,
   backfillEligibilitySql,
+  chunkLineageEdgeSql,
   extractionPendingSql,
   lineageInvalidatedChunkSql,
 } from "./extraction-state-sql.ts";
@@ -23,11 +26,26 @@ import { backfillBlockedSql } from "./backfill-attempts-sql.ts";
 const CANDIDATE_ALIAS = "candidate";
 const ELIGIBLE_BY_ID_SQL = `SELECT 1 FROM knowledge_nodes ${CANDIDATE_ALIAS}
   WHERE ${CANDIDATE_ALIAS}.id = ? AND ${backfillEligibilitySql(CANDIDATE_ALIAS)}`;
+/** AI 가 쓴 기록(과 그 청크)을 뺀 같은 단건 확인(계획서 P1 — extractor.aiRecords.decompose 꺼짐). */
+const ELIGIBLE_BY_ID_EXCLUDING_AI_SQL = `${ELIGIBLE_BY_ID_SQL}
+  AND NOT ${aiAuthoredBackfillExclusionSql(CANDIDATE_ALIAS)}`;
 const ORIGIN_CHUNK_STATE_SQL = `SELECT
     ${extractionPendingSql(CANDIDATE_ALIAS)} AS pending,
     ${activeChunkSql(CANDIDATE_ALIAS)} AS active_chunk,
     ${lineageInvalidatedChunkSql(CANDIDATE_ALIAS)} AS invalidated_chunk
   FROM knowledge_nodes ${CANDIDATE_ALIAS} WHERE ${CANDIDATE_ALIAS}.id = ?`;
+/** listOriginsWithActiveChunks 가 한 번에 묻는 id 수. */
+const ORIGIN_CHUNK_BATCH = 500;
+/**
+ * 살아 있는 문서 청크 자식이 있는 원본 id — 뒤에 "(?, ?, …)" 를 붙여 쓴다. 관계·종류·활성 조건은
+ * extraction-state-sql.ts 의 조각을 쓴다. 휴지통 행은 knowledge_nodes 에 없어 JOIN 에서 빠진다.
+ */
+const ACTIVE_CHUNK_ORIGINS_SQL = `SELECT DISTINCT chunk_edge.target_id AS id
+  FROM knowledge_edges chunk_edge
+  JOIN knowledge_nodes chunk_row ON chunk_row.id = chunk_edge.source_id
+  WHERE ${chunkLineageEdgeSql("chunk_edge")}
+    AND ${activeDocumentChunkRowSql("chunk_row")}
+    AND chunk_edge.target_id IN`;
 const AWAITING_AUTO_CAPTION_SQL =
   "SELECT 1 FROM images WHERE asset_sha256 = ? AND has_caption_auto = 0";
 
@@ -106,9 +124,9 @@ export function NodeRepoReadMixin<
      * 같은 글이 청크·atomic 추출·캡션으로 여러 줄 허브에 매달리는 도배를 막는다.
      * idx_knowledge_nodes_project 인덱스를 타고 created_at DESC, id DESC 로 최신을 앞세운다.
      *
-     * 검색·RRF 와 무관하다. 이름이 검색 채널의 getNodesByProjectId(search-repository.ts·id
-     * 배열 반환·RRF 1-hop)와 갈린 것은 의도다 — 그 함수는 그대로 두고 여기는 자식을
-     * 거른 MemoryNode 목록을 그래프 표시용으로 돌려준다.
+     * 검색·RRF 와 무관하다. 이름이 집계 후보(compute-candidates.ts)가 쓰는
+     * getNodesByProjectId(search-repository.ts·id 배열 반환)와 갈린 것은 의도다 — 그 함수는
+     * 그대로 두고 여기는 자식을 거른 MemoryNode 목록을 그래프 표시용으로 돌려준다.
      *
      * limit≤0·빈 projectId·없는 프로젝트는 빈 배열(가짜 0 아닌 정직한 빈 결과).
      */
@@ -197,15 +215,22 @@ export function NodeRepoReadMixin<
      *                            가능성 → 백필 우선순위 낮음).
      * @param opts.excludeBlockedAt 지금 시각(설정 시간대 문자열). 주면 실패 기록 표(v50)에서 막힌 대상(멈춤·재시도 시각 전)을
      *                            SQL 안에서 뺀다 — 백필 스케줄러만 넘긴다. 수동 POST /cleanup 은 넘기지 않는다.
+     * @param opts.excludeAiAuthored 참이면 AI 가 쓴 기록(MCP 저장·#AI기록 태그)과, 계보 부모가 그런 기록인 청크를
+     *                            뺀다(계획서 P1, 2026-12-08 단계 B 설계 2.4). 호출자는
+     *                            `settings.extractor.aiRecords.decompose !== true` 를 넘긴다.
      */
     async getBackfillCandidates(opts: {
       limit: number;
       since?: string;
       minImportance?: number;
       excludeBlockedAt?: string;
+      excludeAiAuthored?: boolean;
     }): Promise<MemoryNode[]> {
       if (opts.limit <= 0) return [];
       const conditions: string[] = [backfillEligibilitySql(CANDIDATE_ALIAS)];
+      if (opts.excludeAiAuthored === true) {
+        conditions.push(`NOT ${aiAuthoredBackfillExclusionSql(CANDIDATE_ALIAS)}`);
+      }
       const params: Array<string | number> = [];
       if (opts.since) {
         conditions.push(`${CANDIDATE_ALIAS}.created_at >= ?`);
@@ -243,9 +268,14 @@ export function NodeRepoReadMixin<
      * 한 노드가 지금 백필 추출 후보의 구조 조건(종류·추출 상태·청크·문서 파싱 상태)을
      * 만족하는가. getBackfillCandidates 와 같은 SQL 조각이다. 가시성·since·minImportance 는
      * 보지 않는다 — 백필이 잠금 안에서 후보를 다시 확인할 때 가시성은 따로 본다(WP-B1-07).
+     *
+     * opts.excludeAiAuthored 가 참이면 getBackfillCandidates 의 같은 옵션처럼 AI 가 쓴 기록을 뺀다.
+     * 필수 인자다 — 기본값을 두면 넘기는 것을 빠뜨려도 조용히 "AI 기록 포함"이 된다(2026-12-08 판정 R50).
+     * 호출자는 후보를 뽑을 때 쓴 값(`settings.extractor.aiRecords.decompose !== true`)을 그대로 넘긴다.
      */
-    isBackfillCandidateEligible(id: number): boolean {
-      return this.db.query(ELIGIBLE_BY_ID_SQL).get(id) !== null;
+    isBackfillCandidateEligible(id: number, opts: { excludeAiAuthored: boolean }): boolean {
+      const sql = opts.excludeAiAuthored ? ELIGIBLE_BY_ID_EXCLUDING_AI_SQL : ELIGIBLE_BY_ID_SQL;
+      return this.db.query(sql).get(id) !== null;
     }
 
     /**
@@ -255,6 +285,26 @@ export function NodeRepoReadMixin<
      */
     isImageAwaitingAutoCaption(assetSha256: string): boolean {
       return this.db.query(AWAITING_AUTO_CAPTION_SQL).get(assetSha256) !== null;
+    }
+
+    /**
+     * 주어진 노드 id 가운데 살아 있는 문서 청크 자식(parent_of 로 이어진 document_chunk, 휴지통에 가지 않았고
+     * active)이 하나 이상 있는 원본 id. getOriginChunkState 의 activeChunk(종류를 가리지 않는 활성 청크 자식)와
+     * 달리 document_chunk 만 센다 — 이미지 캡션처럼 parent_of 로 이어진 다른 종류는 본문을 나눠 맡지 않는다. 리랭커가 그 원본은 첫 창만 채점한다(단계 D 설계 5.3 — 본문 길이가 아니라 계보로 판정).
+     * 자리표시자 수 한도를 넘지 않게 ORIGIN_CHUNK_BATCH 개씩 묻는다. 읽기 전용.
+     */
+    listOriginsWithActiveChunks(ids: readonly number[]): Set<number> {
+      const found = new Set<number>();
+      const unique = [...new Set(ids)];
+      for (let i = 0; i < unique.length; i += ORIGIN_CHUNK_BATCH) {
+        const batch = unique.slice(i, i + ORIGIN_CHUNK_BATCH);
+        const rows = this.db
+          // dynamic SQL: placeholder count varies, keep prepare()
+          .prepare(`${ACTIVE_CHUNK_ORIGINS_SQL} (${batch.map(() => "?").join(",")})`)
+          .all(...batch) as { id: number }[];
+        for (const row of rows) found.add(row.id);
+      }
+      return found;
     }
 
     /** 원문 한 건의 추출 대기 표시와 청크 자식 상태. 노드가 없으면 null. */

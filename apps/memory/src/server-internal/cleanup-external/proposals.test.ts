@@ -13,6 +13,7 @@
  * content 를 읽어 같은 지문을 재계산하므로 9단 대조가 일치한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../db/migrations.ts";
@@ -41,6 +42,7 @@ beforeEach(() => {
   } as unknown as SqliteMemoryStore;
   settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store: storeStub,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],
@@ -93,9 +95,10 @@ function seedRegexCandidate(content: string): {
 // ── validateProposalPayload — kind 4종 × 정상/결손 표 주도 ────────────────────
 
 describe("validateProposalPayload — 구조 검증(승인 경로와 공유)", () => {
-  test("KNOWN_KINDS 는 5종 정확", () => {
+  // 2026-12-08 단계 F 설계 4.1 — 충돌 정리(conflict_resolve)·중복 합치기(memory_merge)가 더해져 7종.
+  test("KNOWN_KINDS 는 7종 정확", () => {
     expect([...KNOWN_KINDS].sort()).toEqual(
-      ["entity_register", "lens_draft", "metadata_fill", "person_link", "regex_pattern_add"].sort(),
+      ["conflict_resolve", "entity_register", "lens_draft", "memory_merge", "metadata_fill", "person_link", "regex_pattern_add"].sort(),
     );
   });
 

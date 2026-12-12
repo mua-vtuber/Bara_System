@@ -4,6 +4,7 @@
  * getProfile 자체의 facet 분류 로직은 server-internal/profile.test.ts 권위 — 여기서는
  * 라우트 표면(등록·200·400·공개 경로 아님·쿼리 파라미터 파싱)만 확인한다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -30,7 +31,7 @@ let app: Hono;
 beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
   store = new SqliteMemoryStore(db, embedder);
-  deps = { store, retriever: {} as never, assembler: {} as never };
+  deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: {} as never, assembler: {} as never };
   app = new Hono({ strict: false });
   registerProfileRoutes(app, deps);
 });
@@ -47,7 +48,7 @@ test("GET /profile — facet 미지정, 선호 0건이면 200 + note", async () 
   expect(res.status).toBe(200);
   const body = (await res.json()) as ProfileResponse;
   expect(body).toEqual({
-    facets: {}, note: "no preferences stored yet",
+    facets: {}, note: "no preferences saved with save_preference yet",
     // 범위 없이 부르면 프로젝트 없는 기억만 본다는 사실과 적용 범위를 함께 싣는다(2026-10-21 spec 10.4).
     scope: GLOBAL_READ_SCOPE, scopeNote: SCOPE_NOTE_WHEN_ABSENT,
   });

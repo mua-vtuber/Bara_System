@@ -1,3 +1,4 @@
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -10,7 +11,13 @@ import { HybridRetriever } from "../../memory/retriever.ts";
 import { ContextAssembler } from "../../memory/context-assembler.ts";
 import { AssetStore } from "../../assets/asset-store.ts";
 import { registerIngestRoutes } from "./ingest.ts";
-import { MCP_ADAPTER_ID_VAR } from "../auth-gate.ts";
+import { MCP_ADAPTER_ID_VAR, MCP_TOKEN_SCOPE_VAR } from "../auth-gate.ts";
+import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING } from "../settings-wiring.ts";
+
+/** POST /ingest 글 갈래가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 let db: ReturnType<typeof openMemoryDatabase>;
 let store: SqliteMemoryStore;
@@ -18,12 +25,21 @@ let dir: string;
 let app: Hono;
 const text = "Exact existing fixture with an explicit vector";
 const requestId = "ab020f72-b34b-4ba5-8f47-c0a5564b3219";
-function createApp(): Hono {
+/** wired=false 는 설정 배선(getSettings) 없는 조립 — Bx1 의 503 시험만 쓴다. */
+function createApp(wired = true): Hono {
   const result = new Hono();
-  result.use("*", async (c, next) => { c.set(MCP_ADAPTER_ID_VAR, c.req.header("X-Test-Caller") ?? "owner"); await next(); });
+  // The real auth gate sets the token scope with the adapter id; /ingest decides the author from both
+  // (2026-12-08 stage B design 5.3). These callers stand for full-scope tokens.
+  result.use("*", async (c, next) => {
+    c.set(MCP_ADAPTER_ID_VAR, c.req.header("X-Test-Caller") ?? "owner");
+    c.set(MCP_TOKEN_SCOPE_VAR, "full");
+    await next();
+  });
   registerIngestRoutes(result, {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, new Bgem3Embedder()), assembler: new ContextAssembler(),
     assetStore: new AssetStore(dir),
+    ...(wired ? { getSettings: () => settings } : {}),
   });
   return result;
 }
@@ -72,4 +88,15 @@ test("pre-write validation explicitly permits a corrected retry", async () => {
   const response = await post("");
   expect(response.status).toBe(400);
   expect(response.headers.get("X-Ingest-Retryable")).toBe("true");
+});
+
+test("설정 배선(getSettings)이 없으면 글 입력은 503 — 설정 이름을 밝히고 아무것도 쓰지 않는다 (Bx1)", async () => {
+  app = createApp(false);
+  const nodesBefore = (db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n;
+  const sourcesBefore = (db.query("SELECT COUNT(*) AS n FROM memory_node_sources").get() as { n: number }).n;
+  const response = await post("배선 없는 조립으로 보낸 새 글");
+  expect(response.status).toBe(503);
+  expect(((await response.json()) as { error: string }).error).toContain(AI_RECORDS_DECOMPOSE_SETTING);
+  expect((db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n).toBe(nodesBefore);
+  expect((db.query("SELECT COUNT(*) AS n FROM memory_node_sources").get() as { n: number }).n).toBe(sourcesBefore);
 });

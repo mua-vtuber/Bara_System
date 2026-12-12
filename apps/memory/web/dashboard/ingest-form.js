@@ -535,10 +535,10 @@ export function mountIngestForm(ctx) {
   /** 한 건 결과 블록을 그린다(성공·실패 공용). 외부 문자열은 전부 escape. */
   function renderResultBlock(label, state, lines) {
     const block = document.createElement("div");
-    block.className = `ingest-result-block ${state === "saved" ? "ok" : state === "failed" ? "fail" : "pending"}`;
+    block.className = `ingest-result-block ${state === "saved" ? "ok" : state === "failed" ? "fail" : state === "duplicate" ? "duplicate" : "pending"}`;
     const head = document.createElement("div");
     head.className = "ingest-result-head";
-    head.textContent = `${state === "saved" ? "저장됨" : state === "failed" ? "실패" : state === "unknown" ? "결과 확인 필요" : "처리 중"} · ${label}`;
+    head.textContent = `${state === "saved" ? "저장됨" : state === "failed" ? "실패" : state === "unknown" ? "결과 확인 필요" : state === "duplicate" ? "저장 안 함 · 비슷한 메모 있음" : "처리 중"} · ${label}`;
     block.appendChild(head);
     for (const line of lines) {
       const p = document.createElement("div");

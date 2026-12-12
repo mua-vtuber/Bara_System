@@ -24,6 +24,7 @@ import { wireHashtagConceptsSafe } from "../memory/hashtag-wiring.ts";
 import { wireEntityPlacementSafe } from "../memory/entity-placement-wiring.ts";
 import { wireHashtagEntitiesSafe } from "../memory/hashtag-entity-wiring.ts";
 import { AUTO_CAPTURE_SOURCE_TYPE, isCurrentMemory } from "../memory/shared-memory-contract.ts";
+import { INPUT_KIND_METADATA_KEY } from "../memory/input-kind.ts";
 import {
   extractRegexCandidates,
   linkRegexAtomicsSafe,
@@ -82,6 +83,8 @@ export function deriveTitle(content: string): string {
  * 합류시킨다. 원문에 "2026년 12월" 같은 보호 기한이 있으면 metadata.protectUntil 로
  * 보존해 trash-manager 가 그 시점까지 자동 삭제하지 않게 한다. /memories·/ingest 글
  * 둘 다 같은 규칙을 받는다(D1).
+ *
+ * inputKind(저장 도구의 종류, 2026-12-08 단계 B 설계 2.5)도 서버 칸이라 extraMetadata 뒤에 둔다.
  */
 export function buildOriginMetadata(
   args: SaveTextInputArgs,
@@ -91,6 +94,7 @@ export function buildOriginMetadata(
   return {
     ...(args.extraMetadata ?? {}),
     ...(args.sharedMemory !== undefined ? { sharedMemory: args.sharedMemory } : {}),
+    ...(args.inputKind !== undefined ? { [INPUT_KIND_METADATA_KEY]: args.inputKind } : {}),
     title,
     ...(args.hashtags && args.hashtags.length > 0
       ? { tags: args.hashtags }
@@ -213,7 +217,7 @@ export async function saveOriginThenChunks(
     store,
     originNodeId,
     extractRegexCandidates(args),
-    args.memoryType,
+    args.inputKind,
     args.projectId ?? null,
   );
 

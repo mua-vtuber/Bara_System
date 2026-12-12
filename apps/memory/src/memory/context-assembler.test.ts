@@ -71,6 +71,8 @@ function makeResult(
       mentionBoost: 0,
       supersedePenalty: 1.0,
       precisionStrength: 0,
+      relevance: 0.05,
+      relevanceScaled: 1,
       cueGraphBoost: 1.0,
     },
   };

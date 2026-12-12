@@ -16,7 +16,8 @@ import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../embedding/bge-m3.ts";
 import { openMemoryDatabase } from "../db/migrations.ts";
 import { SqliteMemoryStore } from "../db/store.ts";
-import { runAutoCleanup } from "./auto-cleanup-runner.ts";
+import { autoTrashExemptionOf, runAutoCleanup } from "./auto-cleanup-runner.ts";
+import type { MemoryNode } from "./types.ts";
 
 // bge-m3 임베딩 dim — 기준 스키마 vec_nodes float[1024] 와 정합.
 const DIM = 1024;
@@ -86,9 +87,12 @@ describe("runAutoCleanup", () => {
       .toISOString()
       .slice(0, 19)
       .replace("T", " ");
+    // 직접 저장한 원본은 자동으로 휴지통에 가지 않으므로 후보는 정규식 조각으로 쓴다
     const id = await store.addNode({
       content: "낡은 메모",
       memoryType: "fact",
+      sourceType: "auto_capture",
+      metadata: { source: "regex" },
       importance: 0.3,
       embedding: basisVector(0),
     });
@@ -332,6 +336,8 @@ describe("runAutoCleanup", () => {
         await store.addNode({
           content: `노드 ${i}`,
           memoryType: "fact",
+          sourceType: "auto_capture",
+          metadata: { source: "regex" },
           importance: 0.9,
           embedding: basisVector(i * 2),
         }),
@@ -389,5 +395,281 @@ describe("runAutoCleanup", () => {
     await expect(runAutoCleanup(store, { pageSize: 1.5 })).rejects.toThrow(
       /pageSize must be a positive integer/,
     );
+  });
+});
+
+// ── 단계 D3 — 원본·청크·AI 프로젝트 파생물은 자동 휴지통 후보가 아니다 ─────────────────────
+
+const OLD_ACCESS = new Date(Date.now() - 365 * 24 * 3600 * 1000)
+  .toISOString()
+  .slice(0, 19)
+  .replace("T", " ");
+
+/** 가치 점수가 임계값 아래인 오래된 노드를 만든다. 서로 직교 벡터라 클러스터 엣지는 없다. */
+let basisCursor = 0;
+async function addOldNode(args: {
+  sourceType?: "auto_capture" | "llm_extract" | "document" | "document_chunk" | "image_asset" | "image_caption" | "user_explicit";
+  metadata?: Record<string, unknown>;
+  platform?: string;
+}): Promise<number> {
+  const id = await store.addNode({
+    content: `오래된 노드 ${basisCursor}`,
+    memoryType: "fact",
+    importance: 0.3,
+    embedding: basisVector(basisCursor * 2),
+    ...(args.sourceType ? { sourceType: args.sourceType } : {}),
+    ...(args.metadata ? { metadata: args.metadata } : {}),
+    ...(args.platform ? { platform: args.platform } : {}),
+  });
+  basisCursor += 1;
+  db.prepare("UPDATE knowledge_nodes SET last_accessed_at = ? WHERE id = ?").run(OLD_ACCESS, id);
+  return id;
+}
+
+async function link(childId: number, parentId: number, relation: "parent_of" | "merged_into"): Promise<void> {
+  await store.addEdge({
+    sourceId: childId,
+    targetId: parentId,
+    relation,
+    provenance: "system",
+    sourceNodeId: null,
+    weight: 1,
+  });
+}
+
+describe("runAutoCleanup — 자동 휴지통 보호 (단계 D3)", () => {
+  beforeEach(() => {
+    basisCursor = 0;
+  });
+
+  test("직접 쓴 메모는 가치가 낮아도 안 가고, 같은 나이의 정규식 조각은 간다", async () => {
+    const origin = await addOldNode({});
+    const fragment = await addOldNode({ sourceType: "auto_capture", metadata: { source: "regex" } });
+
+    const summary = await runAutoCleanup(store, { valueThreshold: 0.05 });
+
+    expect(await store.getNode(origin)).not.toBeNull();
+    expect(await store.getNode(fragment)).toBeNull();
+    expect(summary.nodesArchived).toBe(1);
+    expect(summary.exemptCounts).toEqual({ protected: 0, origin: 1, chunk: 0, aiProject: 0 });
+  });
+
+  test("문서·이미지 원본도 안 가고, 추출 문장과 캡션은 가치대로 간다", async () => {
+    const doc = await addOldNode({ sourceType: "document" });
+    const image = await addOldNode({ sourceType: "image_asset" });
+    const sentence = await addOldNode({ sourceType: "llm_extract" });
+    const caption = await addOldNode({ sourceType: "image_caption" });
+
+    const summary = await runAutoCleanup(store, { valueThreshold: 0.05 });
+
+    expect(await store.getNode(doc)).not.toBeNull();
+    expect(await store.getNode(image)).not.toBeNull();
+    expect(await store.getNode(sentence)).toBeNull();
+    expect(await store.getNode(caption)).toBeNull();
+    expect(summary.exemptCounts.origin).toBe(2);
+    expect(summary.nodesArchived).toBe(2);
+  });
+
+  test("AI 프로젝트 기억의 추출 문장은 안 가고, 개인 MCP 메모의 추출 문장은 간다", async () => {
+    const aiOrigin = await addOldNode({ platform: "mcp" });
+    db.prepare("UPDATE knowledge_nodes SET project_id = 'p' WHERE id = ?").run(aiOrigin);
+    const aiSentence = await addOldNode({ sourceType: "llm_extract" });
+    await link(aiSentence, aiOrigin, "merged_into");
+
+    const personalOrigin = await addOldNode({ platform: "mcp" });
+    const personalSentence = await addOldNode({ sourceType: "llm_extract" });
+    await link(personalSentence, personalOrigin, "merged_into");
+
+    const summary = await runAutoCleanup(store, { valueThreshold: 0.05 });
+
+    expect(await store.getNode(aiSentence)).not.toBeNull();
+    expect(await store.getNode(personalSentence)).toBeNull();
+    expect(await store.getNode(aiOrigin)).not.toBeNull();
+    expect(summary.exemptCounts.aiProject).toBe(1);
+    expect(summary.exemptCounts.origin).toBe(2);
+    expect(summary.nodesArchived).toBe(1);
+  });
+
+  test("AI 프로젝트 보호: 정규식 조각·parent_of 연결·여러 단계 조상도 안 가고 각각 aiProject 로 센다", async () => {
+    const aiOrigin = await addOldNode({ platform: "mcp" });
+    db.prepare("UPDATE knowledge_nodes SET project_id = 'p' WHERE id = ?").run(aiOrigin);
+    // 정규식 조각(auto_capture + metadata.source=regex)이 merged_into 로 AI 원본에 달림
+    const regexFragment = await addOldNode({ sourceType: "auto_capture", metadata: { source: "regex" } });
+    await link(regexFragment, aiOrigin, "merged_into");
+    // parent_of 로 달린 추출 문장
+    const parentOfSentence = await addOldNode({ sourceType: "llm_extract" });
+    await link(parentOfSentence, aiOrigin, "parent_of");
+    // 세 단계: 손자 문장 -> 자식 문장 -> AI 원본
+    const child = await addOldNode({ sourceType: "llm_extract" });
+    await link(child, aiOrigin, "merged_into");
+    const grandchild = await addOldNode({ sourceType: "llm_extract" });
+    await link(grandchild, child, "merged_into");
+    // 비교용: 개인 메모에 달린 추출 문장은 간다
+    const personalOrigin = await addOldNode({ platform: "mcp" });
+    const personalSentence = await addOldNode({ sourceType: "llm_extract" });
+    await link(personalSentence, personalOrigin, "merged_into");
+
+    const summary = await runAutoCleanup(store, { valueThreshold: 0.05 });
+
+    for (const id of [regexFragment, parentOfSentence, child, grandchild]) {
+      expect(await store.getNode(id)).not.toBeNull();
+    }
+    expect(await store.getNode(personalSentence)).toBeNull();
+    expect(summary.exemptCounts.aiProject).toBe(4);
+    expect(summary.nodesArchived).toBe(1);
+  });
+
+  test("aiProject 는 후보로 올랐다가 그 사이 지워진 노드를 세지 않는다", async () => {
+    const aiOrigin = await addOldNode({ platform: "mcp" });
+    db.prepare("UPDATE knowledge_nodes SET project_id = 'p' WHERE id = ?").run(aiOrigin);
+    const aiSentence = await addOldNode({ sourceType: "llm_extract" });
+    await link(aiSentence, aiOrigin, "merged_into");
+    const personalOrigin = await addOldNode({ platform: "mcp" });
+    const kept = await addOldNode({ sourceType: "llm_extract" });
+    await link(kept, personalOrigin, "merged_into");
+    const vanishing = await addOldNode({ sourceType: "llm_extract" });
+    await link(vanishing, personalOrigin, "merged_into");
+
+    // 실제 store 를 그대로 쓰되, 후보 판정 직전에 한 후보 행이 지워지는 상황(다른 요청이 같은 사이에 지움)을 만든다.
+    const racing = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === "filterAutoTrashEligibleIds") {
+          return async (ids: readonly number[]) => {
+            db.prepare("DELETE FROM knowledge_edges WHERE source_id = ?").run(vanishing);
+            db.prepare("DELETE FROM knowledge_nodes WHERE id = ?").run(vanishing);
+            return target.filterAutoTrashEligibleIds(ids);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const summary = await runAutoCleanup(racing, { valueThreshold: 0.05 });
+
+    expect(await store.getNode(aiSentence)).not.toBeNull();
+    expect(await store.getNode(kept)).toBeNull();
+    // 지워진 노드는 AI 프로젝트 보호가 아니다 — aiProject 는 AI 문장 하나뿐.
+    expect(summary.exemptCounts.aiProject).toBe(1);
+    expect(summary.nodesArchived).toBe(1);
+  });
+
+  test("청크 셋(긴 메모·문서·AI 기록)은 오래돼도 안 간다", async () => {
+    const memo = await addOldNode({});
+    const memoChunk = await addOldNode({ sourceType: "document_chunk" });
+    await link(memoChunk, memo, "parent_of");
+    const doc = await addOldNode({ sourceType: "document" });
+    const docChunk = await addOldNode({ sourceType: "document_chunk" });
+    await link(docChunk, doc, "parent_of");
+    const ai = await addOldNode({ platform: "mcp" });
+    const aiChunk = await addOldNode({ sourceType: "document_chunk" });
+    await link(aiChunk, ai, "parent_of");
+
+    const summary = await runAutoCleanup(store, { valueThreshold: 0.05 });
+
+    for (const id of [memoChunk, docChunk, aiChunk]) expect(await store.getNode(id)).not.toBeNull();
+    expect(summary.nodesArchived).toBe(0);
+    expect(summary.exemptCounts).toEqual({ protected: 0, origin: 3, chunk: 3, aiProject: 0 });
+  });
+
+  test("사용자가 원본을 휴지통에 보내면 청크도 함께 간다(cascade 경로 확인)", async () => {
+    const memo = await addOldNode({});
+    const chunk = await addOldNode({ sourceType: "document_chunk" });
+    await link(chunk, memo, "parent_of");
+
+    const result = await store.trashNodes([memo], "cascade");
+
+    expect(result.movedIds).toContain(chunk);
+    expect(await store.getNode(chunk)).toBeNull();
+  });
+
+  test("손 보호 파생물은 안 가고(protected +1), disputed 원본은 안 가고, disputed 개인 파생물은 가치대로 간다", async () => {
+    const protectedFragment = await addOldNode({
+      sourceType: "auto_capture",
+      metadata: { source: "regex", is_protected: true },
+    });
+    const disputedOrigin = await addOldNode({ metadata: { sharedMemory: { status: "disputed" } } });
+    const disputedFragment = await addOldNode({
+      sourceType: "auto_capture",
+      metadata: { source: "regex", sharedMemory: { status: "disputed" } },
+    });
+
+    const summary = await runAutoCleanup(store, { valueThreshold: 0.05 });
+
+    expect(await store.getNode(protectedFragment)).not.toBeNull();
+    expect(await store.getNode(disputedOrigin)).not.toBeNull();
+    expect(await store.getNode(disputedFragment)).toBeNull();
+    expect(summary.exemptCounts).toEqual({ protected: 1, origin: 1, chunk: 0, aiProject: 0 });
+  });
+
+  test("가치가 충분한 보호 노드는 exemptCounts 에 세지 않는다(후보가 될 뻔한 것만 센다)", async () => {
+    await store.addNode({ content: "방금 쓴 메모", importance: 0.9, embedding: basisVector(100) });
+
+    const summary = await runAutoCleanup(store, { valueThreshold: 0.05 });
+
+    expect(summary.exemptCounts).toEqual({ protected: 0, origin: 0, chunk: 0, aiProject: 0 });
+  });
+});
+
+describe("runAutoCleanup — 읽을 수 없는 보호 기한 (단계 E 설계 6.2)", () => {
+  beforeEach(() => {
+    basisCursor = 0;
+  });
+
+  test("읽을 수 없는 protectUntil 조각은 보호되고, 회차마다 경고는 노드 id 와 값을 담은 한 줄뿐이다", async () => {
+    const broken1 = await addOldNode({ sourceType: "auto_capture", metadata: { source: "regex", protectUntil: "내년쯤" } });
+    const broken2 = await addOldNode({ sourceType: "auto_capture", metadata: { source: "regex", protectUntil: 12345 } });
+    const expired = await addOldNode({ sourceType: "auto_capture", metadata: { source: "regex", protectUntil: "2020-01-31" } });
+    const warnings: string[] = [];
+    const realWarn = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+    try {
+      const summary = await runAutoCleanup(store, { valueThreshold: 0.05 });
+      expect(await store.getNode(broken1)).not.toBeNull();
+      expect(await store.getNode(broken2)).not.toBeNull();
+      expect(await store.getNode(expired)).toBeNull();
+      expect(summary.exemptCounts.protected).toBe(2);
+    } finally {
+      console.warn = realWarn;
+    }
+    const lines = warnings.filter((w) => w.includes("[auto-cleanup]"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`${broken1}="내년쯤"`);
+    expect(lines[0]).toContain(`${broken2}=12345`);
+  });
+});
+
+describe("filterAutoTrashEligibleIds", () => {
+  test("500개 묶음을 넘는 id 목록도 존재하는 노드만 오름차순으로 돌려준다(없는 id 는 빠진다)", async () => {
+    const ids: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      ids.push(await store.addNode({ content: `묶음 시험 ${i}`, embedding: basisVector(i * 2) }));
+    }
+    const asked = Array.from({ length: 1_100 }, (_, i) => i + 1);
+    expect(await store.filterAutoTrashEligibleIds(asked)).toEqual(ids);
+    expect(await store.filterAutoTrashEligibleIds([])).toEqual([]);
+  });
+});
+
+describe("autoTrashExemptionOf", () => {
+  const now = new Date("2026-12-10T00:00:00Z");
+  function nodeOf(over: { sourceType: MemoryNode["sourceType"]; metadata?: Record<string, unknown> }): MemoryNode {
+    return { sourceType: over.sourceType, metadata: over.metadata ?? {} } as MemoryNode;
+  }
+
+  test("설계 11.2 표의 각 줄", () => {
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "auto_capture", metadata: { source: "regex", is_protected: true } }), now)).toBe("protected");
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "user_explicit" }), now)).toBe("protected");
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "auto_capture" }), now)).toBe("origin");
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "document" }), now)).toBe("origin");
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "image_asset" }), now)).toBe("origin");
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "document_chunk" }), now)).toBe("chunk");
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "auto_capture", metadata: { source: "regex" } }), now)).toBeNull();
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "llm_extract" }), now)).toBeNull();
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "image_caption" }), now)).toBeNull();
+  });
+
+  test("보호가 청크·원본 판정보다 먼저다", () => {
+    expect(autoTrashExemptionOf(nodeOf({ sourceType: "document_chunk", metadata: { is_protected: true } }), now)).toBe("protected");
   });
 });

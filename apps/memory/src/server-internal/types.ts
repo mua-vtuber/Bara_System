@@ -19,9 +19,11 @@ import type { ClassifyVocabOverrideRepo } from "../memory/classify-vocab/classif
 import type { RelationNameUserRepo } from "../memory/relation-vocab/relation-name-user-repo.ts";
 import type { ConceptTypeVocabulary } from "../memory/concept-type-vocabulary.ts";
 import type { AutoCleanupTriggerHandle } from "../memory/auto-cleanup-trigger.ts";
-import type { ConflictChecker } from "../memory/conflict-checker.ts";
+import type { ConflictScanQueue } from "../memory/conflict-scan-queue.ts";
+import type { ConflictBand } from "../memory/conflict-band.ts";
 import type { SearchCache } from "../memory/search-cache.ts";
 import type { Reranker } from "../memory/reranker.ts";
+import type { RerankerFloorSetting } from "./routes/search-result-floor.ts";
 import type { MemorySettings } from "../settings/memory-settings.ts";
 import type { LlmProvider } from "../llm/provider-registry.ts";
 import type { AssetStore } from "../assets/asset-store.ts";
@@ -43,6 +45,13 @@ export type { AppliedFilters };
  * 직렬화되고 results 는 byte 동일하다.
  */
 export type { EntitySearchHit };
+
+/** 정기 정리 일정 한 장면 — state "off" 면 reason 에 안 켜진 이유(켜졌으면 null), intervalDays 는 설정 주기(일). */
+export interface CleanupScheduleView {
+  state: "on" | "off";
+  reason: string | null;
+  intervalDays: number;
+}
 
 // ── buildMemoryApi 의존 주입 계약 ──────────────────────────────────────────
 
@@ -143,15 +152,18 @@ export interface MemoryApiDeps {
    */
   autoCleanupTrigger?: AutoCleanupTriggerHandle;
   /**
-   * 편집 후 충돌 재검사 — PATCH /memories/:id 와 /memories/by-source 가 본문
-   * 변경 편집 직후 recheckAfterEdit 를 호출해 편집이 만든 새 충돌 후보를 contradicts
-   * 엣지 + 편집한 기억의 disputed 로 기록한다(기존 엣지는 지우지 않는다). 저장 경로
-   * (extractor)가 쓰는 것과 *같은 인스턴스*를 createMemoryApi 가 채워 임계
-   * (simLow/simHigh)가 두 경로에서 한 값이다. undefined 면 두 라우트가
-   * 재검사 단계를 건너뛴다(extractor 미주입과 같은 옵션 기능 관례 — buildMemoryApi
-   * 직호출 테스트·외부 호출자 흐름 보존).
+   * 2026-12-08 단계 C 16.7.5·16.9.5 (C-3b, 판정 R83) — 저장 뒤 충돌 검사 대기열(서버마다 하나). 저장 경로(MCP 저장 도구·
+   * /ingest 글·POST /memories·이어 쓰기·나누기)가 saveTextInput 에 넘기고, 편집 경로(PATCH /memories/:id·by-source·
+   * 나누기 편집)가 고친 기억을 넣는다(C-3c, recheckEditedNodeConflicts). 운영 조립(server.ts)은 반드시 만든다.
+   * 선택 칸이지만 빠지면 저장 응답이 conflictCheck "failed" 와 `conflict check failed: conflict scan queue not wired`
+   * 경고로 알리고, 설정 화면 상태(GET /api/backfill-attempts/status?kind=conflict_scan)는 503 이다.
    */
-  conflictChecker?: ConflictChecker;
+  conflictScan?: ConflictScanQueue;
+  /**
+   * 2026-12-08 단계 F 설계 4.5(R80, 판정 R97) — 충돌 1차 거름 하한(checkMin)과 중복 합치기 하한(mergeSim). 운영 조립
+   * (server.ts)이 resolveConflictBand 로 설정 칸·모델별 맵에서 한 번 풀어 넣는다. 중복 합치기 후보(F1b)가 mergeSim 을 쓴다.
+   */
+  conflictBand?: ConflictBand;
   /**
    * Phase 5.7.3 W4 — 휴지통 관리 설정 (어댑터 polling GET 라우트가 참조).
    * undefined 면 GET /admin/trash/soon-to-purge 는 schema default (30/7)
@@ -212,6 +224,12 @@ export interface MemoryApiDeps {
    */
   reranker?: Reranker;
   /**
+   * 리랭커 점수 하한과 출처(단계 D 설계 6.5). createMemoryApi 가 리랭커를 만들 때 한 번
+   * resolveRerankerResultFloor 로 정해 넣는다. AI 경로에서 리랭커가 실제로 채점했는데 이 칸이
+   * 없으면 검색이 이름 붙은 오류로 멈춘다(조용히 하한을 건너뛰지 않는다).
+   */
+  rerankerFloor?: RerankerFloorSetting;
+  /**
    * Phase 7 2차 Task 3 — in-process 이벤트 버스. emit(type, payload) 가 events 큐에
    * 적재하고 열린 SSE 연결에 fan-out 한다. GET /events/stream 라우트가 구독하고,
    * 갈래 2 사이클(Task 6) 등 발행자가 emit 한다. undefined 면 GET /events/stream·
@@ -237,13 +255,7 @@ export interface MemoryApiDeps {
    * 정합 — 정직한 비활성). createMemoryApi 가 dbPath·backupDir·settingsFilePath +
    * 버전 2종으로 채운다. dbPath 는 스냅샷 원천이라 라우트가 :memory: 를 400 거부한다.
    */
-  backup?: {
-    backupDir: string;
-    dbPath: string;
-    settingsFilePath: string;
-    appVersion: string;
-    schemaVersion: number;
-  };
+  backup?: import("../backup/server-backup-deps.ts").ServerBackupRouteDeps;
   /**
    * 데이터 정리 AI 효율 가동 5.B-1 — 깊은 패스 실행 단위(run) API 배선. POST/GET/cancel
    * (routes/cleanup-runs.ts)가 이 묶음으로 run 원장·스케줄러 트리거·취소 신호에 접근한다.
@@ -252,6 +264,13 @@ export interface MemoryApiDeps {
    * 부팅이거나 테스트 buildMemoryApi 직호출). index.ts 가 스케줄러 기동 시점에 채운다.
    */
   cleanupRuns?: import("./routes/cleanup-runs.ts").CleanupRunsRouteDeps;
+  /**
+   * 정기 정리(깊은 패스) 일정이 켜졌는지와 꺼진 이유(단계 G 설계 10.2·판정 R46 — 필수 칸). doctor 의 cleanup 단계가
+   * "꺼짐(정상 + 알림)"과 "켜졌는데 예정보다 오래 안 돎(비정상)"을 가르는 근거다. 스케줄러를 만드는 쪽(index.ts)의
+   * 게이트 계산(shouldRunCleanupDeepPass·cleanupDeepPassGateReasons)에서 한 번 정한 값을 돌려준다 — 여기서
+   * 설정을 다시 읽어 판정을 따로 만들지 않는다. 스케줄러는 createMemoryApi 반환 뒤에 만들어지므로 함수로 받는다.
+   */
+  cleanupSchedule: () => CleanupScheduleView;
   /**
    * 데이터 초기화가 물러날지 보는 단일 기준 — DB 에 결과를 쓰는 백그라운드 작업(추출 백필·이미지 분석 백필·정리 깊은 패스
    * 스케줄러, 정기·수동 모두) 중 하나라도 사이클을 돌고 있으면 true. 진행 중 작업은 초기화가 지운 뒤에도 옛 글 번호로
@@ -342,6 +361,22 @@ export interface SearchBody {
    */
   since?: unknown;
   until?: unknown;
+  /**
+   * Optional 질의의 날짜 말 자동 날짜 필터 토글(단계 E 5장). 부재·true 는 지금 동작(since/until 이
+   * 없을 때 질의에서 닫힌 시간 표현을 읽어 거름), false 면 읽지 않는다. 명시 since/until 은 영향 없다.
+   * boolean 이 아니면 입력 오류.
+   */
+  autoDateRange?: unknown;
+  /**
+   * Optional 저장 종류 한정(단계 E 5장). INPUT_KINDS 값의 비어 있지 않은 배열 — 원본의 inputKind 가
+   * 목록에 드는 원본과 그 파생물만. 값 없는 옛 데이터는 어느 값에도 안 든다. 모르는 값·빈 배열은 입력 오류.
+   */
+  inputKind?: unknown;
+  /**
+   * Optional 공유 기억 상태 한정(단계 E 5장). SHARED_MEMORY_STATUSES 값의 비어 있지 않은 배열 — 맞은
+   * 노드 자신의 상태(칸 없음 = active). active 가 아닌 값이 있으면 보기를 includeInactive 로 넓힌다.
+   */
+  status?: unknown;
   /**
    * Optional 장소 칸 *소프트* 가산 신호(활용 단계4 T2·T3 / search-field-filter D6).
    * 문자열이고 공백 제거 후 1자 이상일 때만 retriever 에 placeValue 로 전달한다 —
@@ -495,6 +530,53 @@ export interface ProcessingInfo {
   afterFiltering: number;
   returned: number;
   trimmedByBudget: number;
+  /**
+   * AI 경로 리랭커 앞 관련도 판정에서 뺀 수와 식별자 예외 수(단계 D 설계 6.5). 판정이 돈 응답에만.
+   * droppedUnmeasured 는 저장 글 벡터가 없는 글 노드, droppedUnmeasuredImages 는 이미지 cosine 이 없는 이미지 노드.
+   */
+  relevanceGate?: {
+    droppedBelowFloor: number;
+    droppedUnmeasured: number;
+    droppedUnmeasuredImages: number;
+    lexicalExemptions: number;
+  };
+  /** 리랭커 점수 하한에서 뺀 수. 하한이 걸린 응답(AI 경로 + 리랭커가 채점함)에만. */
+  rerankerFloorDropped?: number;
+  /** 쓴 리랭커 점수 하한과 출처. 하한이 걸린 응답에만. */
+  rerankerFloor?: { value: number; source: "model-map" | "user-setting" };
+  /** 리랭커가 실제로 채점한 응답의 채점 수(단계 D 설계 7.2). 리랭커가 꺼졌거나 채점하지 않았으면 칸이 없다. */
+  rerank?: RerankProcessingInfo;
+}
+
+/**
+ * processing_info.rerank(단계 D 설계 7.2, 판정 R41·R48).
+ *   - scoredCandidates : 쌍을 하나 이상 받은 글 후보 수(하한·건수 자르기 전).
+ *   - pairs            : 채점한 (질의, 창) 쌍 수.
+ *   - partialCandidates: 창 일부만 채점한 후보 수.
+ *   - unscoredReturned : 응답에 실은 상한 밖 줄(rerankScored:false) 수. full 은 상한 밖으로 채우지 않아 늘 0.
+ */
+export interface RerankProcessingInfo {
+  scoredCandidates: number;
+  pairs: number;
+  partialCandidates: number;
+  unscoredReturned: number;
+}
+
+/** 응답 줄 `score` 가 어느 값인지(설계 7.4). 한 응답 안에서 섞이지 않는다. */
+export type ScoreBasis = "reranker" | "retrieval";
+
+/**
+ * 한 응답 줄의 순서 근거 칸(설계 7.4). index·full 줄이 같은 칸을 쓴다.
+ *   - score            : 그 줄의 순서를 정한 값. scoreBasis 가 "reranker" 면 리랭커 점수(0~1), "retrieval" 면 검색기 최종 점수.
+ *   - positionPreserved: 채점 구역 안 이미지가 검색기 자리를 지킨 줄. score 없음.
+ *   - rerankScored     : false = 채점 구역 뒤(상한 밖) 줄. score 없음. index 에만.
+ *   - rerankPartial    : 창 일부만 채점한 줄. score 는 채점한 창의 최댓값.
+ */
+export interface RowRankFields {
+  score?: number;
+  positionPreserved?: true;
+  rerankScored?: false;
+  rerankPartial?: true;
 }
 
 // ── /search enriched 응답 — 인접 청크 묶음 (Phase 14b T3 / 14.5) ────────────
@@ -594,7 +676,11 @@ export interface SearchEnrichedResult {
   memoryType: string;
   importance: number;
   confidence: number;
-  score: number;
+  /** 그 줄의 순서를 정한 값(설계 7.4 — RowRankFields.score). 자리만 지킨 이미지 줄은 칸이 없다. */
+  score?: number;
+  /** RowRankFields 의 표시 칸(설계 7.4). 해당하는 줄에만 실린다. */
+  positionPreserved?: true;
+  rerankPartial?: true;
   sources: string[];
   components: Record<string, number>;
   createdAt: string;

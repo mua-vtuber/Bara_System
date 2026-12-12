@@ -1,0 +1,6 @@
+# 무거운 종단 검사용 작은 확인 문항(답 없음, 단계 H2).
+questions:
+  - id: ehu1
+    query: 남극 기지에서 겨울을 나는 대원 수
+    category: off_topic
+    why: 극지 주제는 자료에 없다.

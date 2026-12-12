@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { SqliteMemoryStore } from "../db/store.ts";
 import { nowKst } from "../db/store-internal/helpers.ts";
+import { contentHash } from "../memory/content-hash.ts";
 import { normalizeProjectId } from "../memory/project-scope.ts";
 import { planEntityInput } from "../memory/entity-input-plan.ts";
 import { isCurrentMemory, readSharedMemory, sharedMemorySchema } from "../memory/shared-memory-contract.ts";
@@ -13,6 +14,7 @@ import {
   type PreparedImmediateExtraction, type SaveTextInputArgs, type SaveTextInputResult,
 } from "./save-input.ts";
 import { PreparedExtractionMismatchError } from "./save-input-immediate.ts";
+import { resolveWriteProject } from "./save-input-project.ts";
 import { applyWriteGuard, SecretDetectedError, type WriteGuardOptions } from "./write-guard/write-guard.ts";
 import {
   predictWriteProject, type ProjectAttachmentPlan, type WriteProjectPrediction,
@@ -109,8 +111,49 @@ function guardedEvidence(input: MemoryEvidenceInput | undefined, options?: Write
   return parsed.data;
 }
 
-const recordedEvidenceSchema = memoryEvidenceSchema.extend({ producer: z.string().nullable().default(null) });
-export type MemoryEvidenceRecord = z.output<typeof recordedEvidenceSchema> & { createdAt: string };
+/**
+ * A memory_source_events.evidence_json row. bodyHash (stage B design 5.2) is contentHash of the
+ * guarded body that event delivered; a resend compares against it. Rows written before it have
+ * none. The base schema is strict, so the key must be declared here or such rows would be
+ * dropped from evidence reads as malformed.
+ */
+const recordedEvidenceSchema = memoryEvidenceSchema.extend({
+  producer: z.string().nullable().default(null),
+  bodyHash: z.string().optional(),
+});
+/** Evidence as shown to callers. bodyHash is the server's resend check, not evidence, so it is left out. */
+export type MemoryEvidenceRecord = Omit<z.output<typeof recordedEvidenceSchema>, "bodyHash"> & { createdAt: string };
+
+/** Wording of SourceEventBodyMismatchError (stage B design 5.2). */
+export const SOURCE_EVENT_BODY_MISMATCH_MESSAGES = {
+  differentBody: "같은 sourceEventId 로 다른 본문을 보냈습니다",
+  comparedWithCurrentBody: "기록된 본문 지문이 없어 현재 기억 본문과 비교했습니다",
+} as const;
+
+/**
+ * A resend of a recorded source event carried a different body (stage B design 5.2). Nothing is
+ * written and the earlier result is not replayed: the caller learns which memory holds that event.
+ * The body itself is never put in the error.
+ */
+export class SourceEventBodyMismatchError extends Error {
+  readonly code = "CONFLICT";
+  constructor(
+    readonly nodeId: number,
+    readonly sourceEventId: string,
+    /** True when no recorded body hash existed and the memory's current body was compared instead. */
+    readonly comparedWithCurrentBody: boolean,
+  ) {
+    super(comparedWithCurrentBody
+      ? `${SOURCE_EVENT_BODY_MISMATCH_MESSAGES.differentBody}. ${SOURCE_EVENT_BODY_MISMATCH_MESSAGES.comparedWithCurrentBody}`
+      : SOURCE_EVENT_BODY_MISMATCH_MESSAGES.differentBody);
+    this.name = "SourceEventBodyMismatchError";
+  }
+
+  /** Fields REST and MCP add next to the message. */
+  details(): { nodeId: number; sourceEventId: string } {
+    return { nodeId: this.nodeId, sourceEventId: this.sourceEventId };
+  }
+}
 
 /**
  * Rows listMemoryEvidence dropped, by cause (WP-B1-16 / SA-8). Never the row's own content —
@@ -144,7 +187,7 @@ export function listMemoryEvidence(store: SqliteMemoryStore, nodeId: number): Li
       continue;
     }
     try {
-      const { producer, ...evidence } = parsed;
+      const { producer, bodyHash: _resendCheckOnly, ...evidence } = parsed;
       records.push({ ...guardedEvidence(evidence), producer: producer === null ? null : applyWriteGuard(producer), createdAt: row.created_at });
     } catch (e) {
       if (e instanceof SecretDetectedError) { omitted.unsafe += 1; continue; }
@@ -209,6 +252,12 @@ interface CheckedSharedMemoryInput {
   metadata: Record<string, unknown>;
   evidence: ReturnType<typeof guardedEvidence>;
   projectId: string | null;
+  /**
+   * The stored values that name the same project as this save (resolveWriteProject, stage B design
+   * 3.4/3.6); null = outside any project. Resend recovery and content absorption look here, because
+   * a chained origin is stored under its prj_ id while the argument may be a name or absent.
+   */
+  comparisonProjectIds: readonly string[] | null;
   /** Resend key; null without a sourceEventId. */
   eventKey: string | null;
 }
@@ -256,12 +305,15 @@ async function checkSharedMemoryInput(
   if (evidenceInput && planEntityInput(content).mode !== "memory_text") {
     throw new MemoryEvidenceError("evidence requires memory text, not an entity-only update");
   }
+  // The key formula is unchanged (stage B design 3.6): it uses the normalized argument, so
+  // already recorded memory_source_events rows keep matching.
   const eventKey = evidence.sourceEventId
     ? createHash("sha256")
       .update(JSON.stringify([projectId, evidence.sourceEventId, evidence.claimKey ?? ""]))
       .digest("hex")
     : null;
-  return { content, metadata, evidence, projectId, eventKey };
+  const { comparisonProjectIds } = await resolveWriteProject(store, { ...args, content, projectId }, projectPlan);
+  return { content, metadata, evidence, projectId, comparisonProjectIds, eventKey };
 }
 
 /** The saveTextInput input: preparing and writing use the same content and project. */
@@ -277,16 +329,69 @@ function findResentOrigin(
   store: SqliteMemoryStore,
   eventKey: string,
   checked: CheckedSharedMemoryInput,
-): { nodeId: number; recorded: boolean } | null {
+): ResentOrigin | null {
   const db = store.getRawDb();
-  const recorded = db.query("SELECT node_id FROM memory_source_events WHERE event_key = ?")
-    .get(eventKey) as { node_id: number } | null;
-  if (recorded) return { nodeId: recorded.node_id, recorded: true };
-  const recovered = db.query(`SELECT id AS node_id FROM knowledge_nodes
-    WHERE source_type = 'auto_capture' AND project_id IS ? AND json_extract(metadata_json, '$.sharedMemory.sourceEventId') = ?
+  // A row whose JSON does not parse has no readable body hash; it is compared like a row written
+  // before bodyHash existed (against the memory's current body), never skipped.
+  const recorded = db.query(`SELECT node_id,
+      CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json, '$.bodyHash') END AS body_hash
+    FROM memory_source_events WHERE event_key = ?`)
+    .get(eventKey) as { node_id: number; body_hash: unknown } | null;
+  if (recorded) {
+    return {
+      nodeId: recorded.node_id,
+      recorded: true,
+      bodyHash: typeof recorded.body_hash === "string" ? recorded.body_hash : null,
+    };
+  }
+  // The interrupted origin is looked up in the same project group as absorption (stage B design 3.6):
+  // a chained origin carries its prj_ id, not the argument value. An empty group has no rows.
+  const projectIds = checked.comparisonProjectIds;
+  if (projectIds !== null && projectIds.length === 0) return null;
+  const projectCondition = projectIds === null
+    ? "project_id IS NULL"
+    : `project_id IN (${projectIds.map(() => "?").join(", ")})`;
+  const recovered = db
+    // dynamic SQL: placeholder count varies, keep prepare()
+    .prepare(`SELECT id AS node_id FROM knowledge_nodes
+    WHERE source_type = 'auto_capture' AND ${projectCondition} AND json_extract(metadata_json, '$.sharedMemory.sourceEventId') = ?
     AND COALESCE(json_extract(metadata_json, '$.sharedMemory.claimKey'), '') = ? ORDER BY id LIMIT 1`)
-    .get(checked.projectId, checked.evidence.sourceEventId ?? null, checked.evidence.claimKey ?? "") as { node_id: number } | null;
-  return recovered ? { nodeId: recovered.node_id, recorded: false } : null;
+    .get(...(projectIds ?? []), checked.evidence.sourceEventId ?? null, checked.evidence.claimKey ?? "") as { node_id: number } | null;
+  return recovered ? { nodeId: recovered.node_id, recorded: false, bodyHash: null } : null;
+}
+
+interface ResentOrigin {
+  nodeId: number;
+  /** True when a memory_source_events row exists; false for an origin whose recording was interrupted. */
+  recorded: boolean;
+  /** The recorded row's bodyHash; null when the row predates it or there is no row. */
+  bodyHash: string | null;
+}
+
+/**
+ * Refuse a resend whose body differs from the one the source event first delivered (stage B
+ * design 5.2). Without a recorded hash, the origin's current body is the comparison: the same
+ * value as its content_hash column, from the same function (memory/content-hash.ts).
+ */
+function assertSameResentBody(
+  resent: ResentOrigin,
+  origin: { id: number; content: string },
+  bodyHash: string,
+  sourceEventId: string,
+): void {
+  const compared = resent.bodyHash ?? contentHash(origin.content);
+  if (compared !== bodyHash) {
+    throw new SourceEventBodyMismatchError(origin.id, sourceEventId, resent.bodyHash === null);
+  }
+}
+
+/** The sourceEventId of a checked input that has a resend key. */
+function requireSourceEventId(checked: CheckedSharedMemoryInput): string {
+  const sourceEventId = checked.evidence.sourceEventId;
+  if (sourceEventId === undefined) {
+    throw new MemoryEvidenceError("a resend key exists without evidence.sourceEventId");
+  }
+  return sourceEventId;
 }
 
 async function saveSharedMemoryInputLocked(
@@ -303,7 +408,7 @@ async function saveSharedMemoryInputLocked(
   skippedPreparationAsResend: boolean,
 ): Promise<SaveTextInputResult> {
   const checked = await checkSharedMemoryInput(store, args, evidenceInput);
-  const { content, metadata, evidence, projectId } = checked;
+  const { content, metadata, evidence } = checked;
   const state = { ...readSharedMemory({}), ...evidence, status: "active" as const, revision: 0 };
   const write = () => saveTextInput(store, {
     ...writeArgs(args, checked),
@@ -323,29 +428,35 @@ async function saveSharedMemoryInputLocked(
         "(원래 기억이 잠금을 기다리는 사이 지워짐). 쓰기 잠금 안에서는 LLM 을 부르지 않습니다.",
     );
   }
+  // Stage B design 5.2: the guarded body's hash is recorded with the event and checked on resend.
+  const bodyHash = contentHash(content);
   if (resent?.recorded) {
     const node = await store.getNode(resent.nodeId);
     if (!node) throw new MemoryEvidenceError("source event points to a missing memory");
+    assertSameResentBody(resent, node, bodyHash, requireSourceEventId(checked));
     return replayResult(node.id, String(node.metadata.title ?? ""));
   }
   // A new origin already contains its complete original evidence. Recover that
   // evidence and producer after interruption, not the retry's possibly different claims.
+  // The retry must carry the same body as that origin.
   if (resent) {
-    const node = (await store.getNode(resent.nodeId))!;
+    const node = await store.getNode(resent.nodeId);
+    if (!node) throw new MemoryEvidenceError("source event points to a missing memory");
+    assertSameResentBody(resent, node, bodyHash, requireSourceEventId(checked));
     const originalState = readSharedMemory(node.metadata);
     const originalEvidence = Object.fromEntries(Object.keys(memoryEvidenceSchema.shape)
       .map((field) => [field, originalState[field as keyof typeof originalState]]));
     const original = guardedEvidence(originalEvidence, args.writeGuard);
     db.query("INSERT INTO memory_source_events(event_key,node_id,evidence_json,created_at) VALUES (?,?,?,?)")
-      .run(key, node.id, JSON.stringify({ ...original, producer: node.author ?? null }), nowKst());
+      .run(key, node.id, JSON.stringify({ ...original, producer: node.author ?? null, bodyHash }), nowKst());
     return replayResult(node.id, String(node.metadata.title ?? ""));
   }
 
-  const evidenceJson = JSON.stringify({ ...evidence, producer: args.author ?? null });
+  const evidenceJson = JSON.stringify({ ...evidence, producer: args.author ?? null, bodyHash });
   // Preserve the repository's existing content/project absorption semantics. An
   // absorbed origin cannot carry a second event in its single sharedMemory object,
   // so event recording and its one reinforcement must be one synchronous commit.
-  const existingId = store.nodeRepo.findNodeIdByContentHashSync(content, projectId);
+  const existingId = store.nodeRepo.findAbsorbingOriginIdInProjects(content, checked.comparisonProjectIds);
   if (existingId !== null) {
     const node = (await store.getNode(existingId))!;
     // WP-B1-20T design 3.3, 5.1: this save's source row (MCP: save:mcp:<actor>) holds the absorbing

@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { openMemoryDatabase } from "../../db/migrations.ts";
 import { RegexUserRepo } from "./user-repo.ts";
-import { RegexL0Extractor } from "./extractor.ts";
+import { REGEX_FRAGMENT_MAX_CHARS, RegexL0Extractor, splitSentences } from "./extractor.ts";
 
 /** builtin yaml 의 실제 경로 (import.meta 기준 절대 경로 — 로더 테스트 선례 정합). */
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -188,6 +188,74 @@ describe("RegexL0Extractor — userRepo 병합 + reload", () => {
     // decision base 3 + 사용자 booster 3 = 6 → auto_store.
     const stored = r.candidates.filter((c) => c.decision === "auto_store");
     expect(stored.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("RegexL0Extractor — 문장 단위 조각 (2026-12-08 단계 B 설계 2.2)", () => {
+  test("조각 후보는 매치가 든 문장 전체", () => {
+    const ex = makeKoExtractor();
+    const r = ex.extract("회의를 마쳤다. 다음 주 배포는 금요일로 정했다.");
+    const decision = r.candidates.find((c) => c.category === "decision");
+    expect(decision).toBeDefined();
+    expect(decision!.sentence).toBe("다음 주 배포는 금요일로 정했다.");
+    expect(decision!.patternId.length).toBeGreaterThan(0);
+  });
+
+  test("가산 단어는 그 문장 안에서만 센다", () => {
+    const ex = makeKoExtractor();
+    const r = ex.extract("앞으로 확정 사항이 많다. 점심은 국수로 정했다.");
+    // 첫 문장의 앞으로·확정은 전체 결과의 합집합에는 들어간다.
+    expect(r.boostersHit).toContain("앞으로");
+    expect(r.boostersHit).toContain("확정");
+    const second = r.candidates.find((c) => c.sentence === "점심은 국수로 정했다.");
+    expect(second).toBeDefined();
+    // 첫 문장의 가산 단어는 둘째 문장 점수에 들어가지 않는다. 둘째 문장 자신의 가산 단어
+    // (사전의 "정했다")만 센다 — 그 문장만 따로 넣었을 때와 점수가 같다.
+    expect(second!.boostersHit).not.toContain("앞으로");
+    expect(second!.boostersHit).not.toContain("확정");
+    const alone = ex.extract("점심은 국수로 정했다.").candidates[0]!;
+    expect(second!.boosterScore).toBe(alone.boosterScore);
+    expect(second!.finalScore).toBe(second!.baseScore + alone.boosterScore);
+    expect(second!.metadata!.boosters_hit).toEqual(alone.boostersHit);
+    // 가산 단어가 없는 문장은 가산 0, 최종 = 양식 점수.
+    const plain = ex.extract("앞으로 확정 사항이 많다. RRF 합산 방식을 채택했어").candidates
+      .find((c) => c.sentence === "RRF 합산 방식을 채택했어")!;
+    expect(plain.boosterScore).toBe(0);
+    expect(plain.finalScore).toBe(plain.baseScore);
+  });
+
+  test("상한을 넘는 문장은 건너뛴다", () => {
+    const ex = makeKoExtractor();
+    // 양식이 맞는 꼬리. 같은 꼬리로 길이만 상한 그대로·상한+1 로 바꿔 대조한다 — 상한 조건이
+    // 없으면 둘째 단언이 깨진다(양식이 길이 때문에 안 맞아서 0 이 나오는 경우를 막는다).
+    const tail = " 배포는 금요일로 정했다.";
+    const sentenceOf = (length: number): string => `${"가".repeat(length - tail.length)}${tail}`;
+    const atLimit = sentenceOf(REGEX_FRAGMENT_MAX_CHARS);
+    const overLimit = sentenceOf(REGEX_FRAGMENT_MAX_CHARS + 1);
+    expect(atLimit.length).toBe(REGEX_FRAGMENT_MAX_CHARS);
+    expect(overLimit.length).toBe(REGEX_FRAGMENT_MAX_CHARS + 1);
+    const kept = ex.extract(atLimit).candidates;
+    expect(kept.length).toBe(1);
+    expect(kept[0]!.sentence).toBe(atLimit);
+    expect(ex.extract(overLimit).candidates.length).toBe(0);
+  });
+
+  test("한 문장에 두 패턴이 맞으면 첫 패턴만", () => {
+    const ex = makeKoExtractor();
+    const sentence = "앞으로 Bun 런타임으로 결정했어 그리고 수채화 톤이 좋아";
+    const r = ex.extract(sentence);
+    // 이 문장에는 decision_ko_002·decision_ko_007·preference_ko_001·preference_ko_005 네 양식이
+    // 맞는다. 패턴 목록 순서상 처음인 decision_ko_002 하나만 조각 후보가 된다.
+    expect(r.candidates.length).toBe(1);
+    expect(r.candidates[0]!.patternId).toBe("decision_ko_002");
+    expect(r.candidates[0]!.category).toBe("decision");
+  });
+
+  test("splitSentences 는 줄바꿈과 문장 끝 표지 뒤 공백에서 나눈다", () => {
+    expect(splitSentences("첫 문장이다. 둘째 문장!\n셋째 줄\n\n  넷째?  다섯째")).toEqual([
+      "첫 문장이다.", "둘째 문장!", "셋째 줄", "넷째?", "다섯째",
+    ]);
+    expect(splitSentences("버전 1.5 를 쓴다")).toEqual(["버전 1.5 를 쓴다"]);
   });
 });
 

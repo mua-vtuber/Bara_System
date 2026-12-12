@@ -22,13 +22,23 @@
  * 표면이 같은 문구·같은 순서를 갖는다는 계약은 이 단일 출처에서 자동으로 나온다.
  */
 
-import { accessSync, constants, statfsSync } from "node:fs";
-import { dirname } from "node:path";
 import type { MemoryApiDeps } from "./types.ts";
 import { embeddingDimensionOf, type EmbedderModel } from "../embedding/factory.ts";
-import { listValidRounds } from "../backup/backup-manifest.ts";
-import { getConfiguredTimeZone, nowInZone } from "../db/store-internal/helpers.ts";
+import { getBackupStatus } from "../backup/backup-status.ts";
+import {
+  collectStateCounts,
+  conflictJudgeOffNotice,
+  DOCTOR_NOTICE_CODES,
+  DOCTOR_PROBLEMS,
+  evaluateBackupStage,
+  evaluateCleanupStage,
+  evaluateDiskStage,
+  processStartedAtMs,
+  repairNeededNotice,
+} from "./doctor-stages-health.ts";
 import { KEEP_OLD_MEMORY_ASSET_FOLDER_GUIDANCE } from "../db/migration-stop-guidance.ts";
+import { describeRerankerFloor, type RerankerFloorSetting } from "./routes/search-result-floor.ts";
+import { isReadableProtectUntil } from "../memory/protect-until.ts";
 
 /** 한 진단 단계의 결과. detail 은 사람이 읽는 부연 — healthy=true 여도 참고 정보로 실을 수 있다. */
 export interface DoctorStageResult {
@@ -52,49 +62,71 @@ export interface DoctorReport {
     vecNodes: number;
     ftsRows: number;
   };
+  /**
+   * AI 검색 리랭커 점수 하한과 출처(단계 D 설계 6.5) — 서버 시작 때 정한 값. label 은
+   * "리랭커 하한 <값> (모델 등록값)" 같은 한 줄(값은 factory.ts RERANKER_RESULT_FLOORS 또는 사용자 설정). 리랭커가 꺼져 있으면(reranker.enabled=false) null.
+   */
+  rerankerFloor: (RerankerFloorSetting & { label: string }) | null;
+  /**
+   * 읽을 수 없는 metadata.protectUntil 을 가진 노드 수(단계 E 설계 6.2·15장 Q4). 자동 정리는 그런 노드를
+   * 보호로 둔다 — 조용히 지워지지 않는 대신 영영 정리되지 않으므로 여기서 드러낸다. 조회 자체가 실패하면
+   * null 이고 그 원인이 warnings 에 실린다. 검색을 막는 문제가 아니라서 단계(stages)로 넣지 않는다.
+   */
+  unreadableProtectUntil: number | null;
+  /** 검색을 막지는 않지만 사람이 볼 것(한 줄씩). 없으면 빈 배열. */
+  warnings: string[];
+  /**
+   * 막지 않는 알림(단계 G 설계 10.2) — 정상이지만 알아 둘 것(정기 정리·백업이 꺼짐, 서버 밖 사본 오래됨, 수리 필요).
+   * 판정(stages·firstBlockingCause)에 들어가지 않는다. code 로 거를 수 있다. 없으면 빈 배열.
+   */
+  notices: DoctorNotice[];
+  /** 상태 건수 일곱 개 — 세기만 하고 판정에 넣지 않는다. */
+  stateCounts: DoctorStateCounts;
 }
 
 /**
- * "YYYY-MM-DD HH:MM:SS" 형태로 저장된 시각(nowInZone 이 쓰는 설정 시간대 기준
- * 문자열)이 지금으로부터 몇 ms 지났는지 계산한다.
- *
- * 리뷰 High 2 근거 — cleanup_runs.started_at 은 nowInZone()/nowKst() 로 설정
- * 시간대(default Asia/Seoul, KST) 문자열로 저장된다. 이 문자열을 `Date.parse(s +
- * "Z")` 로 UTC 파싱하면 A1(KST) 운영에서 항상 9시간 어긋난다 — helpers.ts 가 이미
- * 문서화한 정확히 그 함정이다(datetime('now','localtime') 이 UTC 로 떨어지는 것과
- * 쌍을 이루는 반대 방향 오류: 여기서는 KST 문자열을 UTC 로 잘못 해석한다).
- *
- * `Date.parse(s)`(zone 표기 없이 로컬 파싱)도 정답이 아니다 — Node/Bun 의 로컬
- * zone 은 프로세스가 도는 OS 설정이지 애플리케이션 settings.time.zone 이 아니라서,
- * 서버가 UTC 로 도는 A1 인스턴스라면 또 어긋난다. 그래서 "지금 UTC epoch"과 "지금을
- * 설정 시간대로 찍은 같은 포맷 문자열"의 오프셋을 실측해, 그 오프셋을 저장된
- * 문자열에 적용하는 방식으로 설정 시간대를 명시적으로 반영한다(nowInZone 이 저장에
- * 쓰는 것과 대칭 계산 — 리뷰가 요구한 "configured-timezone parser symmetric with
- * nowInZone()").
- *
- * 옛 레거시 행(setTimeZone 도입 전 datetime('now','localtime') 로 적힌 모호한
- * 문자열)은 이 함수로도 완전히 복구되지 않을 수 있다 — 그 시절 문자열이 실제로 어느
- * zone 이었는지는 저장 당시 OS TZ 에 달려 있어 사후 판별이 불가능하다. 이 함수는
- * "현재 설정 시간대가 저장 시간대와 같다"는 전제로 최선을 다해 계산할 뿐, 그
- * 전제가 깨진 과거 행에 대한 완벽한 보정은 하지 않는다(정직한 한계 기록).
+ * 막지 않는 알림 한 건. code 는 doctor-stages-health.ts `DOCTOR_NOTICE_CODES`. CONFLICT_JUDGE_OFF 알림은 같은 두 칸에 더해
+ * cause·reason·pendingMemories(설정 꺼짐이면 settingKey 도)를 싣는다(memory/conflict-judge-off.ts ConflictJudgeOffNotice).
  */
-function ageMsSinceZoneString(stored: string): number {
-  const zone = getConfiguredTimeZone();
-  const nowMs = Date.now();
-  const nowInZoneStr = nowInZone(zone);
-  // "YYYY-MM-DD HH:MM:SS" 를 UTC 로 강제 파싱해 오프셋 계산용 기준점을 만든다 —
-  // 이 값 자체는 시간대상 틀리지만, storedAsUtc 와 nowInZoneAsUtc 양쪽에 *같은*
-  // 틀린 해석을 적용하므로 차이(오프셋)는 정확하다.
-  const nowInZoneAsUtcMs = Date.parse(nowInZoneStr.replace(" ", "T") + "Z");
-  const storedAsUtcMs = Date.parse(stored.replace(" ", "T") + "Z");
-  if (!Number.isFinite(nowInZoneAsUtcMs) || !Number.isFinite(storedAsUtcMs)) {
-    return Number.POSITIVE_INFINITY;
-  }
-  // offset = (설정 zone 문자열을 UTC 로 잘못 읽은 값) - (진짜 UTC now)
-  //        = 설정 zone 이 UTC 보다 얼마나 앞서 있는지(KST 라면 +9h).
-  const offsetMs = nowInZoneAsUtcMs - nowMs;
-  const storedAsUtcCorrected = storedAsUtcMs - offsetMs;
-  return nowMs - storedAsUtcCorrected;
+export interface DoctorNotice {
+  code: string;
+  message: string;
+}
+
+/**
+ * 상태 건수. 조회가 실패한 건수는 null 이고 그 원인이 warnings 에 실린다(0 으로 숨기지 않는다 — unreadableProtectUntil 과
+ * 같은 정직 규칙). `originsWithoutInputKind`·`derivedProjectMismatch` 는 단계 I 수리 도구를 돌려야 한다는 신호다.
+ */
+export interface DoctorStateCounts {
+  /** 바꿀 수 있는 옛 규칙 파생물(다시 만들기 도구가 처리할 일의 크기). */
+  oldRuleDerivatives: number | null;
+  /** 열린 충돌 쌍. */
+  openConflicts: number | null;
+  /** 화면에 보이는 대기 정리 제안. */
+  pendingProposals: number | null;
+  /** 정리 대상 거름에 걸려 화면에서 숨은 대기 정리 제안. */
+  hiddenPendingProposals: number | null;
+  /** 가장 최근 전체 정리 실행부터 이어진 실패 수. */
+  consecutiveFailedCleanupRuns: number | null;
+  /** 원본 중 저장 종류 기록(inputKind)이 없는 것. */
+  originsWithoutInputKind: number | null;
+  /** 파생물 중 프로젝트가 원본과 다르고 맞출 수 있는 것(원본이 여럿이면 원본들이 모두 같을 때만 센다). */
+  derivedProjectMismatch: number | null;
+}
+
+/**
+ * 읽을 수 없는 보호 기한 수를 센다. SQL 한 번으로 값이 있는 행만 가져오고, 읽을 수 있는지는 자동 정리와 같은
+ * 함수(isReadableProtectUntil)로 판정한다 — SQL 로 따로 흉내 내면 두 판정이 어긋날 수 있다.
+ */
+function countUnreadableProtectUntil(store: MemoryApiDeps["store"]): number {
+  const rows = store
+    .getRawDb()
+    .query(
+      `SELECT metadata_json ->> '$.protectUntil' AS value FROM knowledge_nodes
+        WHERE metadata_json ->> '$.protectUntil' IS NOT NULL`,
+    )
+    .all() as Array<{ value: unknown }>;
+  return rows.filter((row) => !isReadableProtectUntil(row.value)).length;
 }
 
 /**
@@ -311,122 +343,25 @@ export function runDoctor(deps: MemoryApiDeps): DoctorReport {
     };
   });
 
-  // ── 6) cleanup — run 원장 stalled 감지 ──────────────────────────────────
-  // "stalled" = status='running' 인데 시작 후 1시간 넘게 안 끝난 run. 정상 사이클은
-  // 분 단위로 끝나므로(cycle-budget maxCalls 상한), 1시간은 "죽은 프로세스가 남긴
-  // running 행"을 가리키는 충분히 넉넉한 문턱이다.
-  const STALLED_THRESHOLD_MS = 60 * 60 * 1000;
-  const cleanupStage = runStage("cleanup", () => {
-    const db = store.getRawDb();
-    let hasTable = false;
-    try {
-      db.query("SELECT 1 FROM cleanup_runs LIMIT 1").get();
-      hasTable = true;
-    } catch {
-      hasTable = false;
-    }
-    if (!hasTable) {
-      return { name: "cleanup", healthy: true, detail: "cleanup_runs 테이블 없음(구 스키마) — 점검 대상 아님" };
-    }
-    const stalled = db
-      .query(
-        `SELECT run_id, started_at FROM cleanup_runs
-         WHERE status = 'running'
-         ORDER BY started_at ASC LIMIT 1`,
-      )
-      .get() as { run_id: string; started_at: string } | null;
-    if (!stalled) {
-      return { name: "cleanup", healthy: true, detail: "진행 중인 run 없음" };
-    }
-    const ageMs = ageMsSinceZoneString(stalled.started_at);
-    if (ageMs > STALLED_THRESHOLD_MS) {
-      return {
-        name: "cleanup",
-        healthy: false,
-        detail: `run_id=${stalled.run_id} 가 ${Math.round(ageMs / 60000)}분째 running 상태 — 정체된 run으로 추정`,
-      };
-    }
-    return { name: "cleanup", healthy: true, detail: `run_id=${stalled.run_id} 진행 중(정상 범위)` };
-  });
+  // ── 6) cleanup — 일정 켜짐·꺼짐, 정체된 run, 연속 실패, 예정보다 오래 안 돎 ─────────
+  // 판정 본체는 doctor-stages-health.ts(단계 G 설계 10.3). 시각은 여기서 한 번 잡아 세 단계가 같은 지금을 본다.
+  const nowMs = Date.now();
+  const notices: DoctorNotice[] = [];
+  const cleanupStage = runStage("cleanup", () =>
+    evaluateCleanupStage(store.getRawDb(), deps.cleanupSchedule(), nowMs, processStartedAtMs(nowMs), notices),
+  );
 
-  // ── 7) backup — 마지막 백업 시각 vs 기대 주기 ───────────────────────────
-  // "기대"는 24시간 — backup cron(T3)의 정기 주기가 하루 1회이므로, 24시간을 넘겨도
-  // 성공 기록이 없으면 회차가 밀렸거나 cron 자체가 죽었다는 신호다.
-  const BACKUP_STALE_THRESHOLD_MS = 24 * 60 * 60 * 1000;
+  // ── 7) backup — 꺼짐은 정상 + 알림, 켜졌으면 검증 회차·주기·연속 실패·건강 기록 ──────
   const backupStage = runStage("backup", () => {
     const backup = deps.backup;
     if (!backup) {
       return { name: "backup", healthy: true, detail: "backup 미배선 — 점검 대상 아님(정직한 비활성)" };
     }
-    // getBackupStatus(프로세스 메모리 싱글턴 — 재시작 시 null)는 "이번 가동 중 이력"만
-    // 알려줘 doctor 판정 근거로는 약하다 — 디스크의 회차 manifest 를 직접 스캔하는
-    // listValidRounds 가 재시작과 무관한 진실을 준다(backup.ts 라우트와 같은 근거).
-    const rounds = listValidRounds(backup.backupDir);
-    if (rounds.length === 0) {
-      return {
-        name: "backup",
-        healthy: false,
-        detail: `backupDir=${backup.backupDir} 안에 유효한 백업 회차 없음`,
-      };
-    }
-    const latest = rounds[rounds.length - 1]!;
-    // manifest.timestamp(zone 표기 문자열)를 파싱하지 않는다 — manifest 는 이미
-    // epochMs(UTC epoch ms, retention 만료 판정용으로 backup-manifest.ts 가 애초에
-    // 마련한 필드)를 갖고 있어 시간대 가정 자체가 필요 없다(리뷰 High 2 — cleanup
-    // 단계의 zone 불일치와 별개로, backup 단계는 파싱 없는 산술 비교로 근본 회피).
-    const ageMs = Date.now() - latest.manifest.epochMs;
-    if (ageMs > BACKUP_STALE_THRESHOLD_MS) {
-      return {
-        name: "backup",
-        healthy: false,
-        detail: `마지막 백업이 ${Math.round(ageMs / 3600000)}시간 전(${latest.manifest.timestamp}) — 24시간 주기 초과`,
-      };
-    }
-    return { name: "backup", healthy: true, detail: `마지막 백업 ${latest.manifest.timestamp}` };
+    return evaluateBackupStage(backup, nowMs, getBackupStatus().healthWriteError, notices);
   });
 
-  // ── 8) disk — 데이터 디렉토리 쓰기 가능 + 여유 공간 ─────────────────────
-  // "cheap fs call" — du 같은 재귀 스캔이 아니라 accessSync(W_OK) + statfs 한 번으로
-  // writable·여유 공간을 확인한다(asset-disk.ts 의 du 는 여기서 안 쓴다 — 그쪽은
-  // 자산 디렉토리 전체 크기 측정용 무거운 호출이라 doctor 의 "가벼운 체크" 계약과
-  // 안 맞는다). accessSync 는 실제 파일을 만들지 않는 권한 비트 확인이라 read-only
-  // 파일시스템에 마운트된 경우까지 statfs 단독보다 더 정확히 잡는다.
-  const DISK_FREE_THRESHOLD_BYTES = 500 * 1024 * 1024; // 500MB
-  const diskStage = runStage("disk", () => {
-    const backup = deps.backup;
-    if (!backup || backup.dbPath === ":memory:" || backup.dbPath === "") {
-      return { name: "disk", healthy: true, detail: "파일 DB 아님(:memory:) — 점검 대상 아님" };
-    }
-    const dataDir = dirname(backup.dbPath);
-    try {
-      accessSync(dataDir, constants.W_OK);
-    } catch (e) {
-      return {
-        name: "disk",
-        healthy: false,
-        detail: `데이터 디렉토리 쓰기 불가 — dataDir=${dataDir}, cause=${e instanceof Error ? e.message : String(e)}`,
-      };
-    }
-    let free: number;
-    try {
-      const fs = statfsSync(dataDir);
-      free = fs.bfree * fs.bsize;
-    } catch (e) {
-      return {
-        name: "disk",
-        healthy: false,
-        detail: `statfs 실패 — dataDir=${dataDir}, cause=${e instanceof Error ? e.message : String(e)}`,
-      };
-    }
-    if (free < DISK_FREE_THRESHOLD_BYTES) {
-      return {
-        name: "disk",
-        healthy: false,
-        detail: `여유 공간 ${(free / 1e6).toFixed(1)}MB — 500MB 미만`,
-      };
-    }
-    return { name: "disk", healthy: true, detail: `여유 공간 ${(free / 1e9).toFixed(2)}GB` };
-  });
+  // ── 8) disk — 데이터 폴더 쓰기 가능 + 데이터·백업 폴더의 실제 쓸 수 있는 여유 ────────
+  const diskStage = runStage("disk", () => evaluateDiskStage(deps.backup));
 
   const stages: DoctorStageResult[] = [
     dbStage,
@@ -467,7 +402,39 @@ export function runDoctor(deps: MemoryApiDeps): DoctorReport {
     // dbStage 가 이미 unhealthy 로 원인을 기록했다 — 여기서는 표시값만 0 으로 둔다.
   }
 
-  return { stages, firstBlockingCause, counters };
+  const rerankerFloor = deps.rerankerFloor
+    ? { ...deps.rerankerFloor, label: describeRerankerFloor(deps.rerankerFloor) }
+    : null;
+
+  const warnings: string[] = [];
+  let unreadableProtectUntil: number | null = null;
+  try {
+    unreadableProtectUntil = countUnreadableProtectUntil(store);
+    if (unreadableProtectUntil > 0) {
+      warnings.push(
+        `읽을 수 없는 metadata.protectUntil ${unreadableProtectUntil}건 — 자동 정리가 보호로 두어 휴지통에 보내지 않는다. ` +
+          `값을 "YYYY-MM-DD" 날짜로 고치거나 지우면 다시 정리 대상이 된다(자동 정리 로그 [auto-cleanup] 줄에 노드 id 와 값이 있다)`,
+      );
+    }
+  } catch (e) {
+    warnings.push(`보호 기한(metadata.protectUntil) 점검 실패 — ${e instanceof Error ? e.message : String(e)}`);
+  }
+
+  // 상태 건수는 세기만 한다. 한 건수의 조회 실패는 그 건수만 null 로 두고 원인을 경고로 남긴다.
+  const { counts: stateCounts, failures } = collectStateCounts(store.getRawDb());
+  for (const failure of failures) {
+    warnings.push(`상태 건수(${failure.name}) 조회 실패 — ${failure.message}`);
+  }
+  const repairNotice = repairNeededNotice(stateCounts);
+  if (repairNotice !== null) notices.push(repairNotice);
+  try {
+    const judgeOff = conflictJudgeOffNotice(deps);
+    if (judgeOff !== null) notices.push(judgeOff);
+  } catch (e) {
+    warnings.push(`판정 AI 꺼짐 알림(${DOCTOR_NOTICE_CODES.CONFLICT_JUDGE_OFF}) 점검 실패 — ${e instanceof Error ? e.message : String(e)}`);
+  }
+
+  return { stages, firstBlockingCause, counters, rerankerFloor, unreadableProtectUntil, warnings, notices, stateCounts };
 }
 
 /**
@@ -475,7 +442,7 @@ export function runDoctor(deps: MemoryApiDeps): DoctorReport {
  * 않는다). 각 stage 함수가 이미 detail 로 원인을 말했으니, 여기서는 "무엇을 할지"만
  * 좁혀 말한다.
  */
-function fixMessageFor(stageName: string, detail: string | undefined): string {
+export function fixMessageFor(stageName: string, detail: string | undefined): string {
   switch (stageName) {
     case "db":
       return "DB 파일 경로(BARA_DB_PATH 또는 data/bara.sqlite)와 프로세스 권한을 확인 — 서버 재시작 필요할 수 있음";
@@ -492,16 +459,28 @@ function fixMessageFor(stageName: string, detail: string | undefined): string {
       return detail?.includes("고아 벡터")
         ? "image_vec 에 대응 노드 없는 행이 남음 — image_vec_delete 트리거와 수동 DB 조작 이력 확인 필요"
         : "SigLIP 이미지 임베딩이 저장 시점에 계산되지 않음 — 서버 로그의 [image-asset]/[re-embed] warn 확인 후 POST /admin/re-embed-images 로 재임베딩 필요";
-    case "cleanup":
-      return "정체된 run을 POST /api/cleanup-runs/:id/cancel 로 취소하거나 서버 재시작으로 스케줄러를 복구";
-    case "backup":
-      return detail?.includes("없음")
-        ? "backup.dir 설정과 cron 가동 여부 확인 — 최초 회차가 아직 안 돈 것일 수 있음"
-        : "backup cron이 24시간 내 성공하지 못함 — 로그 확인 및 수동 GET /backup/download 로 상태 점검";
     case "disk":
-      return detail?.includes("쓰기 불가")
-        ? "데이터 디렉토리 권한 확인(프로세스 실행 계정이 쓰기 권한을 가져야 함)"
-        : "데이터 디렉토리 여유 공간 확보(오래된 백업 회차·휴지통 정리) 필요";
+      return detail?.includes(DOCTOR_PROBLEMS.DISK_NOT_WRITABLE)
+        ? "데이터 폴더의 쓰기 권한(서버 실행 계정의 소유·권한)과 읽기 전용 마운트 여부를 확인 — 고친 뒤 서버 재시작 필요할 수 있음"
+        : detail?.includes(DOCTOR_PROBLEMS.DISK_LOW)
+          ? "데이터·백업 폴더의 여유 공간을 확보 — 오래된 백업 회차·휴지통·불필요한 파일을 정리하거나 디스크를 늘림"
+          : "데이터·백업 폴더의 디스크 상태(statfs)를 확인 — 마운트와 권한 점검";
+    case "cleanup":
+      if (detail?.includes(DOCTOR_PROBLEMS.CLEANUP_STALLED)) {
+        return "정체된 run을 POST /api/cleanup-runs/:id/cancel 로 취소하거나 서버 재시작으로 스케줄러를 복구";
+      }
+      if (detail?.includes(DOCTOR_PROBLEMS.CLEANUP_FAILED_STREAK)) {
+        return "위 문구의 마지막 실패 원인(stopReason)을 확인하고 정리 AI 설정(llm.cleanup)을 고친 뒤 서버 재시작";
+      }
+      return "서버 로그의 [memory-api] cleanup deep-pass 줄로 스케줄러가 켜졌는지 확인하고, 꺼졌다면 서버 재시작 또는 llm.cleanup 설정 확인";
+    case "backup":
+      if (detail?.includes(DOCTOR_PROBLEMS.BACKUP_NO_VERIFIED)) {
+        return "backup.dir 설정과 서버 로그를 확인 — 켠 직후라면 5분 뒤 보충 회차가 첫 검증 회차를 만든다. 계속 없으면 GET /backup/status 의 health 를 확인";
+      }
+      if (detail?.includes(DOCTOR_PROBLEMS.BACKUP_FAILING) || detail?.includes(DOCTOR_PROBLEMS.BACKUP_HEALTH_FILE)) {
+        return "GET /backup/status 의 health(마지막 실패 단계·원인)와 서버 로그를 확인하고, 백업 폴더의 쓰기 권한·여유 공간을 점검";
+      }
+      return "백업이 하루 안에 성공하지 못함 — GET /backup/status 와 서버 로그를 확인하고 수동 GET /backup/download 로 상태 점검";
     default:
       return "server-internal/doctor.ts 의 해당 단계 로직 확인 필요";
   }

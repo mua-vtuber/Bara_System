@@ -21,7 +21,9 @@ export function select(options: [string, string][], value: string): HTMLSelectEl
   for (const [key, label] of options) { const option = element("option", "", label); option.value = key; node.append(option); }
   node.value = value; return node;
 }
-export type Notice = (message: string, kind?: "info" | "error" | "success") => void;
+/** `warning` is the "확인 필요" kind: nothing failed, but the outcome needs the user's attention (for example a
+ * cleanup run whose zero comes from a server setting). */
+export type Notice = (message: string, kind?: "info" | "warning" | "error" | "success") => void;
 export function confirmAction(title: string, message: string, action: string): Promise<boolean> {
   return new Promise(resolve => {
     const dialog = element("dialog", "memory-dialog");

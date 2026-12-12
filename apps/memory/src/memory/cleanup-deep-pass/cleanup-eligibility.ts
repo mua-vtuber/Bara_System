@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { REGEX_ATOM_SOURCE, SHARED_MEMORY_DERIVED_SOURCE_TYPES, SHARED_MEMORY_LINEAGE_RELATIONS } from "../shared-memory-contract.ts";
+import { SHARED_MEMORY_LINEAGE_RELATIONS } from "../shared-memory-contract.ts";
+import { derivedNodeSql } from "../derived-node.ts";
+import { aiAuthoredNodeSql } from "../ai-authored.ts";
 
 const LINEAGE_RELATIONS_SQL = SHARED_MEMORY_LINEAGE_RELATIONS.map((relation) => `'${relation}'`).join(", ");
-const DERIVED_SOURCE_TYPES_SQL = SHARED_MEMORY_DERIVED_SOURCE_TYPES.map((type) => `'${type}'`).join(", ");
 
 /**
  * AI가 프로젝트에 저장한 기억은 정리 대상으로 쓰지 않는다. 개인 MCP 메모와 사용자가 직접 쓴
@@ -20,28 +21,12 @@ export function cleanupEligibleNodeSql(nodeIdExpression: string): string {
         JOIN cleanup_lineage lineage ON edge.source_id = lineage.id
         JOIN knowledge_nodes child ON child.id = lineage.id
         WHERE edge.relation IN (${LINEAGE_RELATIONS_SQL})
-          AND (child.source_type IN (${DERIVED_SOURCE_TYPES_SQL})
-            OR (CASE WHEN json_valid(child.metadata_json) THEN child.metadata_json ELSE '{}' END) ->> '$.source' = '${REGEX_ATOM_SOURCE}')
+          AND ${derivedNodeSql("child")}
     )
     SELECT 1 FROM cleanup_lineage lineage
       JOIN knowledge_nodes ancestor ON ancestor.id = lineage.id
       WHERE length(trim(COALESCE(ancestor.project_id, ''))) > 0
-        AND (
-          ancestor.platform = 'mcp'
-          OR EXISTS (
-            SELECT 1 FROM json_each(
-              CASE WHEN json_valid(ancestor.metadata_json) THEN ancestor.metadata_json ELSE '{}' END,
-              '$.tags'
-            ) tag
-            WHERE tag.type = 'text' AND lower(ltrim(tag.value, '#')) = 'ai기록'
-          )
-          OR EXISTS (
-            SELECT 1 FROM node_concept_edges tagged
-              JOIN concept_nodes concept ON concept.concept_id = tagged.concept_id
-              WHERE tagged.node_id = ancestor.id AND tagged.role = 'tag'
-                AND lower(ltrim(concept.name, '#')) = 'ai기록'
-          )
-        )
+        AND ${aiAuthoredNodeSql("ancestor")}
   )`;
 }
 

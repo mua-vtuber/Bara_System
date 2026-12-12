@@ -18,6 +18,9 @@
 
 import type { Database } from "bun:sqlite";
 import { planSourceRemoval } from "../../memory/lineage-removal.ts";
+import {
+  CONFLICT_RECONCILE_ACTORS, conflictCounterpartIdsSync, reconcileDisputedSync,
+} from "../../memory/conflict-status.ts";
 import { inIdBatches, sqlPlaceholders } from "./id-batches.ts";
 import type { NodeSourceRepository } from "./node-source-repository.ts";
 import { deleteRevisionsOfRemovedNodesSync } from "./revision-repository.ts";
@@ -49,7 +52,8 @@ export type NodeLineageRemoval = Omit<DeleteNodeResult, "assetCleanup">;
 /**
  * 노드 묶음 영구 삭제 + 그 노드들을 가리키는 수정 이력 행 삭제. 호출자 트랜잭션 안에서 부른다.
  * 계보 엣지·출처 행은 ON DELETE CASCADE, 벡터·FTS·이미지 행·청크 요약은 노드 삭제 트리거가 정리한다.
- * holders 를 주면 지운 노드 id 를 거기 모은다(첨부 해제용).
+ * holders 를 주면 지운 노드 id 를 거기 모은다(첨부 해제용). 지우기 전에 모은 충돌 상대(지우지 않는 것)의 disputed 를
+ * 같은 트랜잭션에서 다시 판정한다(단계 C 설계 5.3, conflict-status.ts).
  */
 export function deleteNodesPermanentlySync(
   db: Database,
@@ -57,6 +61,7 @@ export function deleteNodesPermanentlySync(
   holders?: RemovedAssetHolders,
 ): void {
   const returning = holders === undefined ? "" : ` ${REMOVED_HOLDER_RETURNING}`;
+  const counterparts = conflictCounterpartIdsSync(db, ids);
   for (const batch of inIdBatches(ids)) {
     // dynamic SQL: placeholder count varies, keep prepare()
     const rows = db
@@ -65,6 +70,7 @@ export function deleteNodesPermanentlySync(
     holders?.addRows(rows);
   }
   deleteRevisionsOfRemovedNodesSync(db, ids);
+  reconcileDisputedSync(db, counterparts, CONFLICT_RECONCILE_ACTORS.permanentDelete);
 }
 
 /**

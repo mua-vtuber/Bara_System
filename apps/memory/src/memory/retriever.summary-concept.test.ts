@@ -58,6 +58,13 @@ import { openMemoryDatabase } from "../db/migrations.ts";
 import { SqliteMemoryStore } from "../db/store.ts";
 import { HybridRetriever } from "./retriever.ts";
 
+/**
+ * 검색 기준 시각(RetrieveOptions.now, D2). 모든 저장 시각보다 앞선 고정 시각이라 최근성은 1, 유효 중요도는
+ * 감쇠 없이 그대로다 — 언제 저장·검색했는지와 무관하게 같은 입력의 두 검색 점수가 같다(D2 부터 최근성은
+ * 실제 시각을 따라 두 검색 사이 몇 ms 에도 마지막 자릿수가 바뀐다).
+ */
+const SEARCH_NOW = new Date("2000-01-01T00:00:00Z");
+
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
   embedder = new Bgem3Embedder();
@@ -157,8 +164,8 @@ describe("HybridRetriever — Task 15 개념 채널 llm_relation 1-hop 펼침 (R
   test("llm_relation 0건이면 검색 결과 id·점수·순서·sources byte 동일(회귀 0)", async () => {
     await seedCorpus();
     // llm_relation 엣지 0건 — 펼침이 0건이라 두 번 호출이 완전히 같아야 한다(멱등·동결).
-    const a = await retriever.retrieve("주술회전 귀멸 기록", { limit: 15 });
-    const b = await retriever.retrieve("주술회전 귀멸 기록", { limit: 15 });
+    const a = await retriever.retrieve("주술회전 귀멸 기록", { limit: 15, now: SEARCH_NOW });
+    const b = await retriever.retrieve("주술회전 귀멸 기록", { limit: 15, now: SEARCH_NOW });
     expect(a.length).toBe(b.length);
     for (let i = 0; i < a.length; i++) {
       expect(a[i]!.node.id).toBe(b[i]!.node.id);
@@ -336,8 +343,8 @@ describe("HybridRetriever — Task 19 사람(psn_) 끝 1-hop 펼침 합류 (RRF 
   test("psn_ 끝 llm_relation 0건이면 검색 결과 byte 동일(회귀 0)", async () => {
     await seedPersonCorpus();
     // llm_relation 엣지 0건 — 펼침 0건이라 두 호출이 완전히 같아야 한다(동결).
-    const a = await retriever.retrieve("주술회전 수련 기록", { limit: 15 });
-    const b = await retriever.retrieve("주술회전 수련 기록", { limit: 15 });
+    const a = await retriever.retrieve("주술회전 수련 기록", { limit: 15, now: SEARCH_NOW });
+    const b = await retriever.retrieve("주술회전 수련 기록", { limit: 15, now: SEARCH_NOW });
     expect(a.length).toBe(b.length);
     for (let i = 0; i < a.length; i++) {
       expect(a[i]!.node.id).toBe(b[i]!.node.id);

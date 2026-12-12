@@ -9,7 +9,9 @@ import { readFieldSource } from "../../field-provenance.ts";
 import { entityRegisterFingerprint } from "../stage-fingerprint.ts";
 import { filterCandidatesByLedger } from "../stage-results-ledger.ts";
 import { cleanupEligibleNodeSql } from "../cleanup-eligibility.ts";
-import { AUTO_CAPTURE_SOURCE_TYPE, isCurrentMemory, isDerivedShaped } from "../../shared-memory-contract.ts";
+import { AUTO_CAPTURE_SOURCE_TYPE, isCurrentMemory } from "../../shared-memory-contract.ts";
+import { derivedKindOf } from "../../derived-node.ts";
+import { aiAuthoredNodeSql } from "../../ai-authored.ts";
 import { ENTITY_REGISTER_LEDGER_STAGE, ENTITY_REGISTER_LIMITS, SCHEDULE_OCCURRENCE_KEY } from "./constants.ts";
 import type { EntityRegisterMemo, MemoEventAtState } from "./types.ts";
 
@@ -37,7 +39,7 @@ function parseMetadata(raw: string, id: number): Record<string, unknown> {
 function isOriginalMemo(row: RawMemo): boolean {
   if (row.content.trim().length === 0) return false;
   const metadata = parseMetadata(row.metadata_json, row.id);
-  if (isDerivedShaped(row.source_type, metadata)) return false;
+  if (derivedKindOf({ sourceType: row.source_type, metadata }) !== null) return false;
   if (metadata[SCHEDULE_OCCURRENCE_KEY] === true) return false;
   return isCurrentMemory(metadata);
 }
@@ -61,6 +63,18 @@ export function readMemoEventAt(db: Database, nodeId: number): MemoEventAtState 
     | null;
   if (row === null) return { found: false };
   return { found: true, eventAt: row.event_at, source: readFieldSource(row.metadata_json, "event_at") ?? null };
+}
+
+/**
+ * 이 메모가 AI 가 쓴 기록인가 — 판정(judge)의 "바로 반영 안 함" 검사 입력. 판정은 B3 의 aiAuthoredNodeSql 한 곳만 쓴다.
+ * 행이 없으면(판정 직전에 지워짐) null("알 수 없음")을 돌려준다 — AI 기록 여부를 지어내지 않는다.
+ * 부르는 쪽(process.ts)이 null 을 "메모 없음" 이름 붙은 실패로 다룬다.
+ */
+export function isMemoAiAuthored(db: Database, nodeId: number): boolean | null {
+  const row = db.query(`SELECT ${aiAuthoredNodeSql("knowledge_nodes")} AS ai FROM knowledge_nodes WHERE id = ?`).get(nodeId) as
+    | { ai: number }
+    | null;
+  return row === null ? null : row.ai === 1;
 }
 
 export function listAlreadyLinkedNames(db: Database, nodeId: number): string[] {

@@ -24,6 +24,7 @@ import { SharedMemoryMutationError } from "../../memory/shared-memory-mutation-e
 import { invalidateSharedMemoryDerivatives } from "../../memory/shared-memory-invalidation.ts";
 import { withMemoryMutationLock } from "../../memory/shared-memory-mutation-lock.ts";
 import { extractionClaimChanged } from "../../memory/claim-text.ts";
+import { nodeEmbeddingText, storedEmbeddingTextOf } from "../../memory/node-embedding-text.ts";
 import {
   EXTRACTED_PATH,
   EXTRACTED_TO_PATH,
@@ -73,7 +74,7 @@ export function NodeRepoLifecycleMixin<
       const stored = this.db.query("SELECT content FROM knowledge_nodes WHERE id = ?")
         .get(args.nodeId) as { content: string } | null;
       if (!stored) return null;
-      const vector = stored.content === content ? null : await this.embedder.embed(content);
+      const vector = stored.content === content ? null : await this.embedder.embed(nodeEmbeddingText(content));
       const result = this.editNodeContentPrepared({ ...args, content }, vector);
       if (result) {
         if (result.contentChanged) this.autoCleanupTrigger?.emit("node-edited");
@@ -85,7 +86,7 @@ export function NodeRepoLifecycleMixin<
 
     /**
      * Synchronous commit half, also used inside a versioned mutation's ledger transaction.
-     * `vector` is the embedding of the new content, or null when the caller read the same
+     * `vector` is the embedding of nodeEmbeddingText(new content), or null when the caller read the same
      * stored content; a content change without a vector means the row was written outside
      * the mutation lock after that read, and the edit stops.
      *
@@ -107,6 +108,10 @@ export function NodeRepoLifecycleMixin<
       const deleteVec = this.db.query("DELETE FROM vec_nodes WHERE node_id = ?");
       const insertVec = this.db.query(
         "INSERT INTO vec_nodes (node_id, embedding) VALUES (?, ?)",
+      );
+      // 새 벡터를 만든 글의 표시(단계 H3, node-embedding-text.ts) — 벡터를 바꿀 때 함께 바꾼다.
+      const updateEmbeddingText = this.db.query(
+        "UPDATE knowledge_nodes SET embedding_text = ? WHERE id = ?",
       );
       const deleteOwnConceptEdges = this.db.query(
         "DELETE FROM node_concept_edges WHERE node_id = ? AND source_node_id = ?",
@@ -158,6 +163,7 @@ export function NodeRepoLifecycleMixin<
         if (newVector !== null) {
           deleteVec.run(args.nodeId);
           insertVec.run(args.nodeId, newVector);
+          updateEmbeddingText.run(storedEmbeddingTextOf(content), args.nodeId);
           deleteOwnConceptEdges.run(args.nodeId, args.nodeId);
           deleteOwnPersonEdges.run(args.nodeId, args.nodeId);
         }

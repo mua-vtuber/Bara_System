@@ -93,6 +93,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
   test("사람 프로필 입력 — knowledge_nodes 0개, 사람 사실/별명만 갱신", async () => {
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content:
         "#사람:홍길동, #직업:2D산골나무꾼, #별명:동글이, #별명:Banjjagi, #생일:0000년 0월 0일",
       source: "dashboard:manual",
@@ -120,6 +121,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
   test("작품 프로필 입력 — work row/속성/identity edge 를 sourceNodeId null 로 저장", async () => {
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#작품:데못죽 #장르:판타지 #별명:데못죽",
       source: "dashboard:manual",
     });
@@ -146,6 +148,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
   test("관계 입력 — entity_relation_edges 도 user_input/null provenance", async () => {
     await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#작품:데못죽 #작가:백덕수",
       source: "dashboard:manual",
     });
@@ -177,6 +180,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
   test("사람 프로필의 제목만 work 는 후속 #소설/#작가 입력 때 한 작품으로 보강", async () => {
     const first = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content:
         "#사람:백덕수, #직업:소설작가, #작품:데뷔 못 하면 죽는 병 걸림, #작품:괴담에 떨어져도 출근을 해야 하는구나",
       source: "dashboard:manual",
@@ -195,6 +199,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
     expect(beforeRows[0]!.created_by).toBeNull();
 
     const second = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content:
         "#소설:데뷔 못 하면 죽는 병 걸림, #작가:백덕수, #별칭:데못죽, 소설을 3번 이상 정주행 했다.",
       source: "dashboard:manual",
@@ -219,6 +224,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
   test("본문 없는 #소설/#작가/#별칭 입력은 작품 패치로 저장하고 경고를 만들지 않는다", async () => {
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content:
         "#소설:괴담에 떨어져도 출근을 해야 하는구나, #작가:백덕수, #별칭:괴담출근, #별칭:괴출",
       source: "dashboard:manual",
@@ -260,6 +266,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
     registerUserLedgerType();
 
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#가계부:배달 #배달:돈까스 #금액:17000",
       source: "dashboard:manual",
     });
@@ -284,6 +291,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
   test("본문이 있으면 기존 memory 경로 — 글 노드와 사람 mention 생성", async () => {
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#사람:홍길동, 오늘 작업했다",
       source: "dashboard:manual",
     });
@@ -308,6 +316,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
   test("본문 없는 일정+날짜 입력은 schedule occurrence 노드로 저장", async () => {
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#일정:침뜸치료, #날짜:2000년 01월 01일",
       source: "dashboard:manual",
     });
@@ -359,6 +368,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
     // DuplicateMemoryError 가 난다. 즉 "관문을 통과했다"가 아니라 "관문 자체를
     // 안 거쳤다"만 성공할 수 있는 조건이다.
     await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "면제 확인용으로 미리 저장해 둔 기존 기억",
       source: "dashboard:manual",
     });
@@ -366,6 +376,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
     // 대조군: plain 글은 같은 조건에서 실제로 관문에 걸린다 — 이 장치가 무는지 증명.
     await expect(
       saveTextInput(store, {
+        aiRecordsDecompose: false,
         content: "기존 기억과 무관한 완전히 새로운 글",
         source: "dashboard:manual",
         duplicateCheck: { threshold: 0 },
@@ -374,6 +385,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
     // entity_patch — 같은 조건에서도 저장이 성공해야 한다(면제 고정).
     const patch = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#사람:홍길동, #별명:동글이",
       source: "dashboard:manual",
       duplicateCheck: { threshold: 0 },
@@ -384,6 +396,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
     // schedule_occurrence — 같은 조건에서도 occurrence 저장이 성공해야 한다(면제 고정).
     const occurrence = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#일정:침뜸치료, #날짜:2000년 01월 01일",
       source: "dashboard:manual",
       duplicateCheck: { threshold: 0 },
@@ -396,6 +409,7 @@ describe("saveTextInput — entity-only 입력은 글 노드 없이 엔티티만
 
   test("본문 있는 일정+날짜 입력은 기존 memory 경로로 원문을 보존", async () => {
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "#일정:치과 #날짜:7월 15일, 정기 검진",
       source: "dashboard:manual",
     });

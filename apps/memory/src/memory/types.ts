@@ -380,6 +380,25 @@ export interface MemoryRevision {
   createdAt: string;
 }
 
+/** get_memory 가 싣는 수정 이력 한 줄 요약(getRevisionSummariesForNodes). */
+export interface RevisionSummaryItem {
+  id: number;
+  revisionType: RevisionType;
+  createdAt: string;
+  /** 이 수정에서 노드의 맞은편 노드(순수 비활성화면 null). */
+  otherNodeId: number | null;
+  editor: string | null;
+  reason: string | null;
+  /** 바뀌기 전 본문의 앞부분(본문이 없거나 지워졌으면 null). */
+  oldExcerpt: string | null;
+}
+
+/** 노드 하나의 수정 이력 요약 — 전체 건수와 최신순 일부. */
+export interface RevisionSummary {
+  total: number;
+  recent: RevisionSummaryItem[];
+}
+
 export type {
   Provenance,
 } from "./provenance-vocabulary.ts";
@@ -424,8 +443,8 @@ export interface MemoryStore {
 
   /**
    * 한 노드에 붙은 'supersedes' 엣지 전체(source·target 양방향).
-   * 편집 후 충돌 재검사(ConflictChecker.recheckAfterEdit)가 기존 충돌 상대를
-   * 재평가하는 재료. 0건 = 빈 배열.
+   * 편집 후 충돌 재검사(recheckAfterEdit)는 작업 C-3c 부터 대기열에 넣기만 하고
+   * 이 조회를 쓰지 않는다. 0건 = 빈 배열.
    */
   getSupersedeEdges(nodeId: number): Promise<MemoryEdge[]>;
 
@@ -467,4 +486,10 @@ export interface MemoryStore {
 
   /** All revisions touching a node (old or new side), newest first. */
   getRevisionsForNode(nodeId: number): Promise<MemoryRevision[]>;
+
+  /**
+   * Revision summaries for many nodes in one query per id batch (never one query per node).
+   * Every input id gets an entry; a node with no revisions gets `{ total: 0, recent: [] }`.
+   */
+  getRevisionSummariesForNodes(nodeIds: readonly number[], limit: number, excerptMaxChars: number): Map<number, RevisionSummary>;
 }

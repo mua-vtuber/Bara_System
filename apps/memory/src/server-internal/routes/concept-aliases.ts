@@ -11,6 +11,9 @@
  *   2. POST /api/concept-aliases/:id/resolve — body { action: 'merged' | 'rejected' }.
  *      merged → store.resolveAliasSuggestion(id,'merged')(=mergeConceptAlias 호출)
  *      rejected → status 만 갱신. 사용자가 [합치기]/[거절] 을 직접 눌렀을 때만 가동.
+ *   3. GET  /api/concept-aliases/merged — 합친 기록 목록(F2f, 되돌리기 후보).
+ *   4. POST /api/concept-aliases/:id/undo — 합치기 되돌리기(F2f, memory/concept-alias-undo.ts).
+ *      3·4 는 전체 권한 토큰만 쓴다(제한 토큰 허용 표에 넣지 않음).
  *
  * silent fallback 금지: 없는 id 는 store 가 구체 에러로 throw → 404(빈 응답으로
  * 가리지 않는다). 잘못된 action 은 구체 400. 합류는 이 한 통로뿐 — GET·목록은
@@ -23,6 +26,13 @@
 import { Hono } from "hono";
 import type { MemoryApiDeps } from "../types.ts";
 import { err } from "../http-helpers.ts";
+import { resolveRestWriter } from "./memories-shared.ts";
+import { AliasMergeAlreadyJournaledError } from "../../db/store-internal/concept-alias-merge-snapshot.ts";
+import {
+  ConceptAliasUndoError,
+  listConceptAliasMerges,
+  undoConceptAliasMerge,
+} from "../../memory/concept-alias-undo.ts";
 
 /** 게이트 결정 action — store.resolveAliasSuggestion 계약과 일치. */
 const VALID_ACTIONS = ["merged", "rejected"] as const;
@@ -95,13 +105,62 @@ export function registerConceptAliasRoutes(app: Hono, deps: MemoryApiDeps): void
 
     // 없는 id 는 store 가 구체 에러로 throw — 404 로 노출(빈 응답으로 가리지 않는다).
     // merged 면 store 가 mergeConceptAlias 까지 실행한다(사용자 클릭 = 명시 합류).
+    // 한 번 합치고 되돌린 제안을 다시 합치려 하면 저널 기록이 이미 있어 409.
     try {
       await deps.store.resolveAliasSuggestion(id, action);
     } catch (e) {
+      if (e instanceof AliasMergeAlreadyJournaledError) return err(c, 409, e.message);
       return err(c, 404, (e as Error).message);
     }
 
     return c.json({ resolved: id, action });
+  });
+
+  // ── GET /concept-aliases/merged — 합친 기록(되돌리기 후보) ──────────────────
+  // 저널의 alias_merge 가운데 되돌리지 않은 것(undoable=true)과, 이 기능 전에 합쳐 기록이 없는
+  // 옛 제안(undoable=false). 전체 권한 토큰만(federation/token-scope.ts 허용 표에 없음).
+  api.get("/concept-aliases/merged", (c) => {
+    const merges = listConceptAliasMerges(deps.store).map((m) => ({
+      suggestion_id: m.suggestionId,
+      source_concept_name: m.sourceConceptName,
+      target_concept_name: m.targetConceptName,
+      cosine: m.cosine,
+      merged_at: m.mergedAt,
+      undoable: m.undoable,
+    }));
+    return c.json({ merges });
+  });
+
+  // ── POST /concept-aliases/:id/undo — 합치기 되돌리기 ────────────────────────
+  // 합친 뒤 바뀐 것이 있으면 아무것도 바꾸지 않고 409 와 바뀐 개념 이름·엣지 수를 돌려준다.
+  // 기록이 없으면 404, 이 기능 전에 합친 것·이미 되돌린 것은 409. 전체 권한 토큰만. MCP 에 없다.
+  api.post("/concept-aliases/:id/undo", (c) => {
+    const id = c.req.param("id");
+    const actor = resolveRestWriter(c, undefined, { pinToToken: true });
+    if (actor instanceof Response) return actor;
+    try {
+      const result = undoConceptAliasMerge(deps.store, id, actor.writer);
+      return c.json({
+        undone: result.suggestionId,
+        source_concept_id: result.sourceConceptId,
+        source_concept_name: result.sourceConceptName,
+        target_concept_id: result.targetConceptId,
+        target_concept_name: result.targetConceptName,
+        reverted_edges: result.revertedEdges,
+        reinserted_rows: result.reinsertedRows,
+      });
+    } catch (e) {
+      if (!(e instanceof ConceptAliasUndoError)) throw e;
+      return c.json(
+        {
+          error: e.message,
+          code: e.code,
+          changed_concept_names: e.changedConceptNames,
+          changed_edge_count: e.changedEdgeCount,
+        },
+        e.code === "NOT_FOUND" ? 404 : 409,
+      );
+    }
   });
 
   app.route("/api", api);

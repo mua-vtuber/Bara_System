@@ -6,6 +6,7 @@
  * console.log 는 spyOn 으로 출력만 엿본다(원래 함수는 그대로 호출되지 않도록 빈 구현으로 가린다).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -46,6 +47,7 @@ beforeEach(async () => {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler: new ContextAssembler(),
@@ -102,7 +104,7 @@ describe("POST /search — [search-timing] 한 줄", () => {
     expect(lines.length).toBe(1);
     expect(lines[0]).toContain(
       "[strict cache=hit prep=- embed=-(hit=-) plan=- vecfts=- concept=- image=- " +
-        "project=- person=- graph=- score=- touch=-]",
+        "person=- graph=- score=- relevance=-]",
     );
   });
 

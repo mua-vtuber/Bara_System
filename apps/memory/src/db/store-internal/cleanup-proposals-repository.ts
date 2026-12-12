@@ -30,7 +30,9 @@ export type CleanupProposalStatus =
   | "partially_applied"
   | "needs_revision"
   | "rejected"
-  | "approved";
+  | "approved"
+  // 단계 F 설계 4.3 — 충돌 정리·중복 합치기 적용을 되돌린 제안(저널 item_key='undo'). 표 status 칸은 CHECK 가 없다.
+  | "undone";
 
 /**
  * 항목 적용 원장 한 줄의 상태.
@@ -149,6 +151,34 @@ export class CleanupProposalsRepository {
       `SELECT COUNT(*) AS n FROM cleanup_proposals cp
        WHERE cp.status = 'pending' AND ${cleanupEligibleProposalSql("cp")}`,
     ).get() as { n: number }).n;
+  }
+
+  /**
+   * status='applied' 이고 kind 가 주어진 집합에 드는 제안을 최근에 처리된 것부터 회신한다(되돌릴 수 있는 적용 목록).
+   * 정리 대상 거름(cleanupEligibleProposalSql)은 걸지 않는다 — 되돌리기는 그 거름과 무관하게 열려 있어서, 거르면
+   * 되돌릴 수 있는 제안이 화면에서 사라진다. kinds 가 비면 호출 오류로 본다(빈 IN 은 SQL 오류).
+   */
+  findAppliedByKinds(kinds: readonly string[], limit: number): CleanupProposal[] {
+    if (kinds.length === 0) throw new Error("findAppliedByKinds: kinds 가 비어 있음");
+    const marks = kinds.map(() => "?").join(", ");
+    const rows = this.db
+      .query(
+        `SELECT * FROM cleanup_proposals
+         WHERE status = 'applied' AND kind IN (${marks})
+         ORDER BY resolved_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...kinds, limit) as CleanupProposalRow[];
+    return rows.map((r) => this.rowToProposal(r));
+  }
+
+  /** findAppliedByKinds 와 같은 조건의 전체 개수(상한으로 자르기 전). */
+  countAppliedByKinds(kinds: readonly string[]): number {
+    if (kinds.length === 0) throw new Error("countAppliedByKinds: kinds 가 비어 있음");
+    const marks = kinds.map(() => "?").join(", ");
+    return (this.db.query(
+      `SELECT COUNT(*) AS n FROM cleanup_proposals WHERE status = 'applied' AND kind IN (${marks})`,
+    ).get(...kinds) as { n: number }).n;
   }
 
   /** Used again at approval time, including old direct links and unversioned proposals. */

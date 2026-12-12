@@ -26,7 +26,7 @@ import { isCleanupExcludedNode } from "../cleanup-eligibility.ts";
 import {
   applyMemoChanges, EntityRegisterApplyRefusedError, type ApplyOutcome, type EntityApplication, type MemoDateApplication, type ScheduleApplication,
 } from "./apply.ts";
-import { readMemoEventAt, type EntityRegisterCandidateRow } from "./candidate-query.ts";
+import { isMemoAiAuthored, readMemoEventAt, type EntityRegisterCandidateRow } from "./candidate-query.ts";
 import { ENTITY_REGISTER_LEDGER_STAGE, MEMO_DATE_AUTO_NOTE_TYPE } from "./constants.ts";
 import { judgeMemo, type JudgeProfile } from "./judge.ts";
 import { addToNameIndex } from "./name-index.ts";
@@ -142,13 +142,21 @@ async function processUnderLock(deps: ProcessDeps, memo: EntityRegisterCandidate
     };
   }
   const key = { stage: ENTITY_REGISTER_LEDGER_STAGE, targetKey: memo.targetKey, inputFingerprint: memo.inputFingerprint, stageVersion: memo.stageVersion };
+  // 판정 직전에 메모가 사라졌으면 AI 기록 여부를 알 수 없다 — 지어내지 않고 이름 붙은 실패로 남기며 제안도 만들지 않는다.
+  const memoAiAuthored = isMemoAiAuthored(db, memo.nodeId);
+  if (memoAiAuthored === null) {
+    const error = `메모 없음: 메모 ${memo.nodeId} 가 판정 직전에 사라져 AI 기록 여부를 알 수 없어 처리하지 않음`;
+    const r = recordStageDeterministicFailure(db, { ...key, maxAttemptsPerTarget: deps.maxAttemptsPerTarget, lastError: error });
+    const ledger = r.status === "terminal_failure" ? "terminal_failure" : "deterministic_failure";
+    return { nodeId: memo.nodeId, autoApplied: 0, proposalId: null, ledger, error, skipped: [] };
+  }
   const active = deps.records.activeScheduleForMemo(memo.nodeId);
   const j = judgeMemo({
     memo, result, index: deps.index, allowedTypes: deps.allowedTypes,
     ignoredNames: deps.records.ignoredNameKeys(memo.nodeId), scheduleIgnored: deps.records.isScheduleIgnored(memo.nodeId),
     activeSchedule: active ? { nodeId: active.nodeId, date: active.date, title: active.title } : null,
     memoEventAt: readMemoEventAt(db, memo.nodeId), memoDateIgnored: deps.records.isMemoDateIgnored(memo.nodeId),
-    autoApply: deps.autoApply, profile: deps.profile,
+    autoApply: deps.autoApply, memoAiAuthored, profile: deps.profile,
   });
 
   const { entities, schedule, memoDate } = toApplications(j);

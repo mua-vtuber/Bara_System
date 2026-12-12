@@ -13,6 +13,29 @@ import type { DocumentOcrApiProvider } from "./document-ocr-api-providers.ts";
 export type { LlmProvider, DocumentOcrApiProvider };
 
 /**
+ * 충돌 판정이 AI 기록 문장을 판정 LLM 에 보낼지(llm.extractor.conflictJudgeAiRecords, 2026-12-08 단계 C 설계 16.10.6).
+ * auto = 사용자가 돌리는 서버(공급자 표 sendsOffHost=false)이거나 재분해(extractor.aiRecords.decompose)가 켜져 있으면 보낸다.
+ * on = 늘 보낸다. off = 보내지 않는다. 첫 값이 기본값이다.
+ */
+export const CONFLICT_JUDGE_AI_RECORDS_MODES = ["auto", "on", "off"] as const;
+export type ConflictJudgeAiRecordsMode = (typeof CONFLICT_JUDGE_AI_RECORDS_MODES)[number];
+
+/** 슬롯에 llm.extractor.conflictJudgeAiRecords 가 없다 — 설정 조립이 기본값 합치기를 건너뛰었다. */
+export class ConflictJudgeAiRecordsMissingError extends Error {
+  constructor() {
+    super("설정 llm.extractor.conflictJudgeAiRecords 가 없습니다 — 설정을 기본값과 합치지 않은 채 충돌 판정에 넘겼습니다");
+    this.name = "ConflictJudgeAiRecordsMissingError";
+  }
+}
+
+/** llm.extractor.conflictJudgeAiRecords 의 지금 값. 비어 있으면 대체값 없이 ConflictJudgeAiRecordsMissingError. */
+export function readConflictJudgeAiRecords(slot: { conflictJudgeAiRecords?: ConflictJudgeAiRecordsMode }): ConflictJudgeAiRecordsMode {
+  const value = slot.conflictJudgeAiRecords;
+  if (value === undefined) throw new ConflictJudgeAiRecordsMissingError();
+  return value;
+}
+
+/**
  * 의미 추출 (extractor) 슬롯 — spec section 4.1. Phase 5.6 W5 본격 + Phase 5.7.1 W1
  * backfill sub-object 신규. 옛 `llm` 그룹 (provider + 4 필드) + 옛 `extractor` 그룹의
  * 의미 영향 칸 (enabled / importance / autoExtract) 흡수 + 옛 backfillIntervalMin +
@@ -50,6 +73,13 @@ export interface LlmExtractorSlot {
    * 가른다.
    */
   forceJsonFormat: boolean;
+  /**
+   * 충돌 판정이 AI 기록 문장을 이 슬롯의 LLM 에 보낼지 — CONFLICT_JUDGE_AI_RECORDS_MODES. 판정 때마다 읽으므로 재시작 없이
+   * 반영된다(2026-12-08 단계 C 설계 16.10.6). 설정 파일을 읽으면 기본값(memory-defaults.ts)이 늘 채운다. 형에서 선택 칸인
+   * 것은 이 칸보다 먼저 만들어진 슬롯 값 리터럴(시험)을 깨지 않기 위해서다 — 읽는 쪽은 비어 있으면 대체값을 쓰지 않고
+   * readConflictJudgeAiRecords 가 이름 붙은 오류로 멈춘다.
+   */
+  conflictJudgeAiRecords?: ConflictJudgeAiRecordsMode;
   /**
    * extractor-a1-2.4b-transition T1 (IN-1) — ollama 추출 호출 한도(ms). default
    * 900000 (15분). OllamaClient timeoutMs 와 같은 ms 단위라 변환 0. T5 가

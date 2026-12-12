@@ -15,6 +15,7 @@
  *   (f) 후보 0건 → 200 { count: 0, candidates: [] } (정직한 빈 결과).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { beforeAll, beforeEach, afterEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -62,6 +63,7 @@ function makeExtractor(): RegexL0Extractor {
 
 function buildApp(regexL0?: RegexL0Extractor): Hono {
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],

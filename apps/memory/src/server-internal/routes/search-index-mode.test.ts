@@ -17,6 +17,7 @@
  * 같은 질의·같은 임베더). 임계(0.44)와의 간격이 이미 확인된 조합이라 재측정 없이 쓴다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -24,6 +25,7 @@ import {
   beforeEach,
   describe,
   expect,
+  setSystemTime,
   test,
 } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -43,12 +45,24 @@ import {
   firstSentence,
   truncateToCap,
   parseResponseMode,
-  resolveIndexDate,
+  resolveIndexDates,
   ONE_LINE_MAX_CHARS,
   POINTER_SENTENCE,
+  INDEX_RETRIEVAL_CANDIDATE_LIMIT,
   TRUNCATION_SUFFIX,
 } from "./search-index-mode.ts";
 import type { MemoryApiDeps } from "../types.ts";
+
+/**
+ * 검색 점수 비교 시험의 시계(D2). D2 부터 최근성은 실제 시각으로 계산되고 검색은 돌려준 글의 접근 시각을
+ * 다시 쓰므로, 행의 접근 시각만 고정해서는 두 번째 검색에서 값이 바뀐다. 그래서 두 검색이 같은 점수여야
+ * 하는 시험은 시계를 모든 저장 시각보다 앞선 이 시각에 멈춘다 — 최근성 1, 유효 중요도 감쇠 0 으로
+ * 시각 항이 고정되고, 검색이 다시 쓰는 접근 시각도 이 값이다. 시계는 파일 단위 afterEach 가 되돌린다.
+ */
+const CLOCK_BEFORE_WRITES = new Date("2000-01-01T00:00:00Z");
+afterEach(() => {
+  setSystemTime();
+});
 
 let embedder: Bgem3Embedder;
 
@@ -127,6 +141,7 @@ function makeHarness(options?: HarnessOptions): Harness {
     };
   }
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,
@@ -169,12 +184,53 @@ async function seed(h: Harness, extra = false): Promise<number[]> {
   return ids;
 }
 
+/** 100 줄 넘김 시험의 질의와 통로별 후보 수(실측: 글자·의미 40, 그래프 30, 개념 20, 사람 20). */
+const OVER_100_QUERY = "자전거";
+const OVER_100_TOPICAL_COUNT = 60;
+const OVER_100_HUBS_PER_TOPICAL = 6;
+const OVER_100_CONCEPT_COUNT = 20;
+const OVER_100_PERSON_COUNT = 20;
+
+/**
+ * 한 질의에서 서로 다른 기억이 100 줄을 넘게 나오는 자료를 실제 저장소에 만든다. 글(질의어 포함) 60개가
+ * 글자·의미 통로를, 그 글마다 따로 이어 둔 무관한 글(글당 6개, 서로 겹치지 않음 — 그래프 통로가 시작점으로
+ * 고르는 글을 미리 알 수 없어 모든 글에 단다)이 그래프 통로를, 질의어 이름의 분류 개념에 단 무관한 글 20개가
+ * 개념 통로를, 질의어 이름의 사람에 이은 무관한 글 20개가 사람 통로를 채운다.
+ */
+async function seedOver100Distinct(h: Harness): Promise<void> {
+  const unrelated = ["냉장고", "세탁기", "도서관", "우산", "커피", "계단", "기차", "시계", "양말", "연필"];
+  const addUnrelated = (i: number): Promise<number> =>
+    h.store.addNode({ content: `${unrelated[i % unrelated.length]} 관련 메모 ${i}: ${unrelated[(i + 3) % unrelated.length]} 이야기 ${i}번` });
+  const topical: number[] = [];
+  for (let i = 0; i < OVER_100_TOPICAL_COUNT; i++) {
+    topical.push(await h.store.addNode({ content: `${OVER_100_QUERY} 기록 ${i}: 오늘 ${OVER_100_QUERY}로 ${i}킬로 달렸고 날씨는 ${i}도였다` }));
+  }
+  let next = 0;
+  for (const t of topical) {
+    for (let k = 0; k < OVER_100_HUBS_PER_TOPICAL; k++) {
+      const neighbor = await addUnrelated(next++);
+      await h.store.addEdge({ sourceId: t, targetId: neighbor, relation: "related_to", weight: 0.9, provenance: "user_input", sourceNodeId: null });
+    }
+  }
+  for (let k = 0; k < OVER_100_CONCEPT_COUNT; k++) {
+    const id = await addUnrelated(next++);
+    await h.store.addClassificationTag(id, "주제", OVER_100_QUERY, "user_input", id);
+  }
+  const person = await h.store.findOrCreatePersonByName(OVER_100_QUERY);
+  for (let k = 0; k < OVER_100_PERSON_COUNT; k++) {
+    const id = await addUnrelated(next++);
+    await h.store.addNodePersonEdge(id, person.personId, "mentions", "user_input", null);
+  }
+  await h.store.applyPersonEmbedding(person.personId);
+}
+
 interface IndexItem {
   id: number;
   memoryType: string;
   oneLine: string;
   entities: string[];
-  date: string;
+  savedDate: string;
+  eventDate?: string;
   score: number;
 }
 interface SearchResponse {
@@ -244,6 +300,7 @@ describe("full 모드 byte 불변 — responseMode 도입 전과 동일한 응�
   afterEach(() => h.db.close());
 
   test("responseMode 미지정 == 'full' 명시 — 응답 전체가 완전히 같다", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     const omitted = await postSearchRest(h, { query: ANSWERABLE, limit: 20 });
     const explicit = await postSearchRest(h, {
       query: ANSWERABLE,
@@ -257,6 +314,7 @@ describe("full 모드 byte 불변 — responseMode 도입 전과 동일한 응�
   });
 
   test("오타·비문자열 responseMode 도 full 로 떨어진다(방어 파싱)", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     const baseline = await postSearchRest(h, { query: ANSWERABLE, limit: 20 });
     for (const bad of ["indx", "INDEX", "", 1, true, null, {}]) {
       const got = await postSearchRest(h, {
@@ -288,7 +346,7 @@ describe("full 모드 byte 불변 — responseMode 도입 전과 동일한 응�
 
 // ── 2. index 회신 형태 + 포인터 문구 (spec C 계약 2) ────────────────────────
 
-describe("index 회신 형태 — 6칸만 + 포인터 문구", () => {
+describe("index 회신 형태 — 정해진 칸만 + 포인터 문구", () => {
   let h: Harness;
   let ids: number[];
   beforeEach(async () => {
@@ -297,7 +355,7 @@ describe("index 회신 형태 — 6칸만 + 포인터 문구", () => {
   });
   afterEach(() => h.db.close());
 
-  test("항목이 정확히 6칸 — 본문(content)은 실리지 않는다", async () => {
+  test("항목은 정해진 칸만 — 본문(content)은 실리지 않는다(단계 E: date → savedDate, inputKind 추가)", async () => {
     const idx = await searchAiPath(h, {
       query: ANSWERABLE,
       limit: 20,
@@ -306,7 +364,7 @@ describe("index 회신 형태 — 6칸만 + 포인터 문구", () => {
     expect(idx.results.length).toBeGreaterThan(0);
     for (const item of idx.results) {
       expect(Object.keys(item).sort()).toEqual(
-        ["date", "entities", "id", "memoryType", "oneLine", "score"].sort(),
+        ["entities", "id", "inputKind", "memoryType", "oneLine", "savedDate", "score"].sort(),
       );
       // 본문·개념 펼침·인접 청크 등 full 전용 칸이 하나도 없다.
       expect(item).not.toHaveProperty("content");
@@ -328,7 +386,8 @@ describe("index 회신 형태 — 6칸만 + 포인터 문구", () => {
     expect(POINTER_SENTENCE).toContain("get_memory");
   });
 
-  test("id·score·date 가 full 모드와 같은 값 — 성형이 순위·점수를 안 바꾼다", async () => {
+  test("id·score 가 full 모드와 같은 값 — 성형이 순위·점수를 안 바꾼다", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     const full = await searchAiPath(h, { query: ANSWERABLE, limit: 20 });
     const idx = await searchAiPath(h, {
       query: ANSWERABLE,
@@ -341,20 +400,21 @@ describe("index 회신 형태 — 6칸만 + 포인터 문구", () => {
     );
   });
 
-  test("date = COALESCE(eventAt, createdAt) 의 날짜 부분(T11 표식과 같은 규칙)", async () => {
+  test("savedDate = createdAt 의 날짜 부분, eventDate 는 eventAt 이 있을 때만(단계 E 설계 3.2)", async () => {
     const idx = await searchAiPath(h, {
       query: ANSWERABLE,
       limit: 20,
       responseMode: "index",
     });
     for (const item of idx.results as unknown as IndexItem[]) {
-      expect(item.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(item.savedDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(item).not.toHaveProperty("eventDate");
     }
-    // eventAt 이 있으면 그쪽이 이긴다 — 순수 함수로 직접 확인.
+    // eventAt 이 있으면 두 날짜를 따로 싣는다 — 순수 함수로 직접 확인.
     const node = { eventAt: "2020-01-02T03:04:05Z", createdAt: "2026-08-03T00:00:00Z" };
-    expect(resolveIndexDate(node as never)).toBe("2020-01-02");
+    expect(resolveIndexDates(node as never)).toEqual({ savedDate: "2026-08-03", eventDate: "2020-01-02" });
     const noEvent = { eventAt: null, createdAt: "2026-08-03T00:00:00Z" };
-    expect(resolveIndexDate(noEvent as never)).toBe("2026-08-03");
+    expect(resolveIndexDates(noEvent as never)).toEqual({ savedDate: "2026-08-03" });
   });
 
   test("개념이 안 붙은 글의 entities 는 빈 배열(진짜 0개 — 생략이 아님)", async () => {
@@ -681,28 +741,23 @@ describe("index limit — full(50) 과 별도 상한 + 하드 최대 100", () =>
     expect(full.results.length).toBe(CORPUS.length); // 5건 < default 10
   });
 
-  test("index limit 100 초과는 100 으로 clamp(거부 아님 — 기존 limit 관례)", async () => {
-    h = makeHarness();
-    await seed(h);
-    // clamp 를 직접 관측하려면 retriever 가 받은 limit 을 봐야 한다. 캐시 키에
-    // 그 값이 실리므로, limit 101 과 limit 100 이 같은 캐시 슬롯을 쓰는지로 본다.
-    const cached = makeHarness({ withCache: true });
-    await seed(cached);
-    await searchAiPath(cached, {
-      query: ANSWERABLE,
-      limit: INDEX_MODE_LIMIT_MAX,
-      responseMode: "index",
-    });
-    const afterFirst = cached.retrieveCalls();
-    await searchAiPath(cached, {
-      query: ANSWERABLE,
+  test("index limit 100 초과는 100 으로 clamp(거부 아님 — 기존 limit 관례) — 실제 검색 경로에서 정확히 100줄", async () => {
+    // 서로 다른 기억이 100줄을 넘게 나오려면 검색기 통로(글자·의미·그래프·개념·사람)가 겹치지 않게 후보를
+    // 내야 한다. 실측: 글자+의미 40(통로당 20 상한) + 그래프 30 + 개념 20 + 사람 20 = 110.
+    h = makeHarness({ indexModeLimit: 10 });
+    await seedOver100Distinct(h);
+    // 전제 — 검색기가 접기 전에 100 을 넘는 서로 다른 기억을 낸다(아니면 아래 단언이 clamp 를 못 본다).
+    const probe = await h.deps.retriever.retrieveWithStats(OVER_100_QUERY, { limit: INDEX_RETRIEVAL_CANDIDATE_LIMIT });
+    expect(new Set(probe.results.map((r) => r.node.id)).size).toBeGreaterThan(INDEX_MODE_LIMIT_MAX);
+
+    const idx = await postSearchRest(h, {
+      query: OVER_100_QUERY,
       limit: INDEX_MODE_LIMIT_MAX + 1,
       responseMode: "index",
     });
-    // 101 이 100 으로 접혔으므로 캐시 키가 같아 retriever 를 다시 안 돌린다.
-    expect(cached.retrieveCalls()).toBe(afterFirst);
-    cached.db.close();
-  });
+    expect(idx.results.length).toBe(INDEX_MODE_LIMIT_MAX);
+    expect(new Set(idx.results.map((r) => r.id as number)).size).toBe(INDEX_MODE_LIMIT_MAX);
+  }, 120_000);
 
   test("INDEX_MODE_LIMIT_MAX 는 spec C 가 고정한 100", () => {
     expect(INDEX_MODE_LIMIT_MAX).toBe(100);
@@ -711,7 +766,7 @@ describe("index limit — full(50) 과 별도 상한 + 하드 최대 100", () =>
 
 // ── 6. 캐시 공유 — full/index 가 같은 RRF 캐시를 쓴다 (spec C 계약 5) ───────
 
-describe("RRF 캐시 공유 — responseMode 는 캐시 키에 안 들어간다", () => {
+describe("RRF 캐시 — index 는 통로 합집합 건수로 검색해 index 끼리 한 슬롯을 쓴다(단계 E 판정 R58)", () => {
   let h: Harness;
   beforeEach(async () => {
     h = makeHarness({ withCache: true });
@@ -719,7 +774,7 @@ describe("RRF 캐시 공유 — responseMode 는 캐시 키에 안 들어간다"
   });
   afterEach(() => h.db.close());
 
-  test("같은 질의·같은 limit — full 다음 index 는 retriever 재실행 없이 캐시 hit", async () => {
+  test("같은 질의·같은 limit 이라도 full 과 index 는 슬롯이 갈린다 — 검색 건수가 다르다", async () => {
     const full = await searchAiPath(h, { query: ANSWERABLE, limit: 20 });
     expect(h.retrieveCalls()).toBe(1);
 
@@ -728,18 +783,18 @@ describe("RRF 캐시 공유 — responseMode 는 캐시 키에 안 들어간다"
       limit: 20,
       responseMode: "index",
     });
-    // 캐시 키에 responseMode 칸이 없으므로 두 번째는 hit — retriever 가 안 돈다.
-    expect(h.retrieveCalls()).toBe(1);
-    // 캐시를 공유해도 결과 id 집합은 같다(같은 RRF 산출을 성형만 달리했다).
+    // index 는 검색기에 INDEX_RETRIEVAL_CANDIDATE_LIMIT 를 넘겨 캐시 키의 limit 칸이 다르다.
+    expect(h.retrieveCalls()).toBe(2);
+    // 코퍼스가 두 건수보다 작아 결과 id 는 같다(같은 순위를 성형만 달리했다).
     expect(idx.results.map((r) => r.id)).toEqual(full.results.map((r) => r.id));
   });
 
-  test("limit 이 다르면 기존 캐시 키 칸(limit)이 갈라 miss 가 난다(정상)", async () => {
+  test("index 끼리는 요청 limit 이 달라도 같은 슬롯 — limit 은 접은 뒤 자르기에만 쓴다", async () => {
     await searchAiPath(h, { query: ANSWERABLE, limit: 20, responseMode: "index" });
     expect(h.retrieveCalls()).toBe(1);
-    await searchAiPath(h, { query: ANSWERABLE, limit: 7, responseMode: "index" });
-    // limit 은 이미 캐시 키 칸(9)이라 신설 칸 없이 자연히 갈린다.
-    expect(h.retrieveCalls()).toBe(2);
+    const small = await searchAiPath(h, { query: ANSWERABLE, limit: 2, responseMode: "index" });
+    expect(h.retrieveCalls()).toBe(1);
+    expect(small.results.length).toBeLessThanOrEqual(2);
   });
 });
 
@@ -913,24 +968,22 @@ describe("index 목록의 id 는 조회 가능한 기억이어야 한다(포인�
     expect(idx.results.map((r) => r.id)).toContain(orphanId);
   });
 
-  test("자식이 없으면 부모 풀이 질의를 아예 안 한다(비용 0)", async () => {
+  test("파생물이 없으면 원본 찾기 질의를 아예 안 한다(비용 0)", async () => {
     h = makeHarness();
     await seed(h); // 전부 일반 노드
-    let parentLookups = 0;
-    const realCap = h.store.getImageAssetParentsOfCaptions.bind(h.store);
-    h.store.getImageAssetParentsOfCaptions = ((ids: readonly number[]) => {
-      if (ids.length > 0) parentLookups += 1;
-      return realCap(ids);
-    }) as typeof h.store.getImageAssetParentsOfCaptions;
-    const realExt = h.store.getRawParentsOfExtracts.bind(h.store);
-    h.store.getRawParentsOfExtracts = ((ids: readonly number[]) => {
-      if (ids.length > 0) parentLookups += 1;
-      return realExt(ids);
-    }) as typeof h.store.getRawParentsOfExtracts;
+    // 원본 찾기(resolveDerivedOrigins)의 계보 걷기 질의만 센다 — 실제 db.query 를 감싸 횟수만 본다.
+    let originWalks = 0;
+    const realQuery = h.db.query.bind(h.db);
+    h.db.query = ((sql: string) => {
+      if (sql.includes("derived_origin_walk")) originWalks += 1;
+      return realQuery(sql);
+    }) as typeof h.db.query;
 
-    await searchAiPath(h, { query: ANSWERABLE, limit: 20, responseMode: "index" });
-    // 자식 후보가 0건이면 빈 배열이 넘어가 질의 진입조차 안 한다.
-    expect(parentLookups).toBe(0);
+    const idx = await searchAiPath(h, { query: ANSWERABLE, limit: 20, responseMode: "index" });
+    h.db.query = realQuery;
+    expect(idx.results.length).toBeGreaterThan(0);
+    // 파생물 후보가 0건이면 질의 진입조차 안 한다.
+    expect(originWalks).toBe(0);
   });
 
   test("full 모드와 index 모드가 같은 부모를 고른다(두 통로 판정 일치)", async () => {
@@ -951,6 +1004,37 @@ describe("index 목록의 id 는 조회 가능한 기억이어야 한다(포인�
   });
 });
 
+// ── 9b. 접힌 줄의 점수 — 첫 구성원(= 최댓값) (단계 D 설계 7.4·판정 R55) ──────────
+
+describe("접힘 점수 — 접힌 줄의 score 는 구성원 중 최댓값", () => {
+  let h: Harness;
+  afterEach(() => h.db.close());
+
+  test("부모·자식이 한 줄로 접히면 그 줄 score = 두 구성원 검색기 점수의 최댓값, scoreBasis retrieval", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
+    h = makeHarness();
+    const { rawId, extractId } = await addRawWithExtract(
+      h.store,
+      "지난 주말에 친구들과 한강에서 자전거를 탔다. 날씨가 좋았다.",
+      "한강에서 자전거를 탔다",
+    );
+    await seed(h);
+    // 같은 질의·같은 limit 의 검색기 점수(리랭커 없음 — 응답 score 근거가 검색기 점수다).
+    const direct = await h.deps.retriever.retrieve(ANSWERABLE, { limit: 20 });
+    const memberScores = direct.filter((r) => r.node.id === rawId || r.node.id === extractId).map((r) => r.score);
+    expect(memberScores.length).toBe(2);
+
+    const idx = (await postSearchRest(h, { query: ANSWERABLE, limit: 20, responseMode: "index" })) as SearchResponse & {
+      scoreBasis: string;
+    };
+    expect(idx.scoreBasis).toBe("retrieval");
+    const folded = idx.results.filter((r) => r.id === rawId);
+    expect(folded.length).toBe(1);
+    expect(idx.results.some((r) => r.id === extractId)).toBe(false);
+    expect(folded[0]!.score).toBe(Math.max(...memberScores));
+  });
+});
+
 // ── 10. contextBudget 캐시 분할 방지 (수정 1회차 Medium 1) ──────────────────
 
 describe("contextBudget 이 index 캐시를 가르지 않는다", () => {
@@ -961,10 +1045,10 @@ describe("contextBudget 이 index 캐시를 가르지 않는다", () => {
   });
   afterEach(() => h.db.close());
 
-  test("budget 없는 full 다음 index(budget 있음) — 같은 슬롯(0 고정의 실효)", async () => {
-    // full 은 budget 미지정 → ctx 0. index 는 budget 500 을 줘도 0 으로 고정된다.
-    // 두 호출이 같은 RRF 산출을 공유하는 것이 이 고정의 목적이다.
-    await searchAiPath(h, { query: ANSWERABLE, limit: 20 });
+  test("budget 없는 index 다음 index(budget 있음) — 같은 슬롯(0 고정의 실효)", async () => {
+    // index 는 budget 500 을 줘도 0 으로 고정된다. 단계 E(E1a)부터 index 는 full 과 검색 건수가 달라
+    // full 과는 슬롯을 나누지 않으므로, 0 고정의 실효는 index 끼리에서 본다.
+    await searchAiPath(h, { query: ANSWERABLE, limit: 20, responseMode: "index" });
     expect(h.retrieveCalls()).toBe(1);
 
     await searchAiPath(h, {
@@ -1042,10 +1126,11 @@ describe("index processing_info — 하한선 토글과 무관하게 생존자 �
     expect(pi.totalFound).toBe(CORPUS.length + CORPUS_EXTRA.length);
     expect(pi.totalFound).toBeGreaterThan(3);
 
-    // 옛 구현은 여기서 stats.afterFiltering(절단 전 12)을 실어 returned(3)와
-    // 다른 모집단을 셌다. 지금은 손에 든 결과 수를 센다.
-    expect(pi.afterFiltering).toBe(idx.results.length);
-    expect(pi.afterFiltering).toBeLessThanOrEqual(3);
+    // afterFiltering 은 손에 든 줄 수(거름을 통과하고 접기·limit 자르기 전)다. 단계 E(E1a)부터 index 는
+    // 검색기가 통로 합집합을 자르지 않아 하한선 OFF 면 12건 모두 손에 들고, 접은 뒤 limit 3 으로 자른다.
+    expect(pi.afterFiltering).toBe(CORPUS.length + CORPUS_EXTRA.length);
+    expect(idx.results.length).toBe(3);
+    expect(pi.returned).toBe(3);
     // 세 수가 단조롭다.
     expect(pi.totalFound).toBeGreaterThanOrEqual(pi.afterFiltering);
     expect(pi.afterFiltering).toBeGreaterThanOrEqual(pi.returned);

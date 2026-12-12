@@ -1,0 +1,50 @@
+/** 대시보드 정리 제안 화면의 충돌 정리·중복 합치기 카드 문구(2026-12-08 단계 F 설계 4.7). i18n-ready 로 한 곳에 모은다. */
+export const CONFLICT_MERGE_STRINGS = {
+  conflictTitle: "충돌 정리",
+  mergeTitle: "중복 합치기",
+  conflictTarget: (left: unknown, right: unknown) => `기억 #${String(left)} ↔ 기억 #${String(right)}`,
+  mergeTarget: (survivor: unknown, merged: unknown) => `살릴 기억 #${String(survivor)} ← 합칠 기억 #${String(merged)}`,
+  conflictChange: (decision: string) => `AI 결정: ${decision}`,
+  mergeChange: (similarity: string) => `비슷한 정도 ${similarity}. 합칠 기억은 살릴 기억으로 대체되어 기본 검색에서 빠집니다.`,
+  leftLabel: "왼쪽",
+  rightLabel: "오른쪽",
+  survivorLabel: "살릴 기억",
+  mergedLabel: "합칠 기억",
+  memoryLink: (id: number) => `기억 #${id} 열기`,
+  memoryMissing: "이 기억의 내용을 불러오지 못했습니다.",
+  aiDecision: "AI 결정",
+  aiReason: "AI 이유",
+  decisions: {
+    not_conflict: "충돌 아님",
+    keep_both: "둘 다 유지(어느 쪽도 대체하지 않음)",
+    left_newer: "왼쪽이 새것",
+    right_newer: "오른쪽이 새것",
+    retract_left: "왼쪽 철회",
+    retract_right: "오른쪽 철회",
+  },
+  mergeApprove: "승인(합치기)",
+  mergeSwap: "살릴 쪽 바꾸기",
+  decisionHelp: "버튼을 누르면 그 결정으로 바로 적용합니다. 거절하면 아무것도 바뀌지 않습니다.",
+  confirmFirst: "먼저 아래 확인 칸을 체크해야 결정 버튼을 누를 수 있습니다.",
+  applying: "고른 결정을 적용하는 중입니다.",
+  applied: "적용했습니다. 필요하면 되돌리기 버튼으로 적용 전 상태로 돌릴 수 있습니다.",
+  // 정리 제안 화면 아래 '적용된 제안' 구역(판정 R98 F1cx) — 페이지를 다시 열어도 되돌리기에 닿게 한다.
+  appliedSectionTitle: "적용된 제안",
+  appliedSectionHelp: "적용한 충돌 정리·중복 합치기 제안입니다. 적용 뒤 두 기억이 바뀌지 않았다면 되돌릴 수 있습니다.",
+  appliedLoading: "적용된 제안을 불러오는 중입니다.",
+  appliedEmpty: "적용된 충돌 정리·중복 합치기 제안이 없습니다.",
+  appliedCount: (shown: number, total: number) => shown < total
+    ? `적용된 제안 ${total}건 중 최근 ${shown}건`
+    : `적용된 제안 ${total}건`,
+  appliedLoadFailed: (detail: string) => `적용된 제안을 불러오지 못했습니다: ${detail}`,
+  appliedRetry: "다시 불러오기",
+  undo: "되돌리기",
+  undoing: "되돌리는 중입니다.",
+  undone: "되돌렸습니다. 두 기억이 적용 전 상태로 돌아갔습니다.",
+  stale: (ids: readonly number[]) => ids.length > 0
+    ? `그 사이 바뀐 기억이 있어 처리하지 않았습니다: ${ids.map((id) => `#${id}`).join(", ")}`
+    : "그 사이 바뀐 것이 있어 처리하지 않았습니다.",
+  undoStaleHelp: "되돌리기 전에 바뀐 기억을 직접 확인해 고쳐 주세요.",
+  recheck: "다시 확인",
+  failed: (detail: string) => `처리 실패: ${detail}`,
+} as const;

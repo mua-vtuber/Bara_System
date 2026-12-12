@@ -402,6 +402,7 @@ describe("entity register source (2026-10-10 spec 5장)", () => {
     expect(shouldCreateEntityRow({ ...base, candidateName: "금목서", source: ENTITY_REGISTER_GATE_SOURCE, isMidChainNode: true }).create).toBe(false);
   });
 
+  // auto-check.ts 는 바로 반영 전에 apply.ts 와 같은 게이트를 같은 출처로 미리 불러 본다(8.2 폴더 단어 검사) — 두 곳 모두 이 단계 안이다.
   test("only the entity-register stage passes this source", () => {
     const root = join(import.meta.dir, "..");
     const users: string[] = [];
@@ -415,6 +416,10 @@ describe("entity register source (2026-10-10 spec 5장)", () => {
       }
     };
     walk(root);
-    expect(users.sort()).toEqual(["memory/cleanup-deep-pass/entity-register/apply.ts", "memory/entity-row-gate.ts"]);
+    expect(users.sort()).toEqual([
+      "memory/cleanup-deep-pass/entity-register/apply.ts",
+      "memory/cleanup-deep-pass/entity-register/auto-check.ts",
+      "memory/entity-row-gate.ts",
+    ]);
   });
 });

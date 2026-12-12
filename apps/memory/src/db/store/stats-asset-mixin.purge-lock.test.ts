@@ -14,6 +14,7 @@
  * 실제 SQLite(:memory:) + 실제 bge-m3 + 임시 디렉터리의 실제 AssetStore + 실제 Hono 라우트. mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -66,6 +67,7 @@ async function makeHarness(): Promise<Harness> {
   await installAssetFileRemover(store, assetStore);
   const settings = getMemorySettings("/nonexistent-default-purge-lock-test", "/nonexistent-default-purge-lock-test.secrets.json");
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), assetStore,
     getSettings: () => settings,
   });

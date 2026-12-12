@@ -13,6 +13,7 @@
  *   (f) 좁혀진 글에 금액 칸 0건 kind=sum → numericFieldPresent false·value undefined(0 위장 아님)
  *   (g) 좁혀진 글 전부 비숫자 칸 kind=avg(분모 A) → readCount 0·excludedCount>0·value undefined(C1)
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -49,7 +50,7 @@ function makeHarness(): Harness {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
   return { app, db, store };
 }
 

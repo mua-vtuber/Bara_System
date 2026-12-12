@@ -9,7 +9,7 @@ import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../embedding/bge-m3.ts";
 import { openMemoryDatabase } from "../db/migrations.ts";
 import { SqliteMemoryStore } from "../db/store.ts";
-import { listOpenConflicts, listOriginMarks } from "./open-conflicts.ts";
+import { listOpenConflictPairs, listOpenConflicts, listOriginMarks } from "./open-conflicts.ts";
 
 let db: Database;
 let store: SqliteMemoryStore;
@@ -257,4 +257,70 @@ test("직속 자식과 청크 경유 자식이 함께 있으면 두 표시가 �
   expect(result.get(origin)?.openConflicts.sort((a, b) => a - b)).toEqual(
     [directRival, chunkedRival].sort((a, b) => a - b),
   );
+});
+
+// ── 2026-12-08 단계 C 4.5·4.6 (T-c) — 유효기간과 짝 목록 ─────────────────────────────
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+test("기간이 끝난 상대는 열린 충돌이 아니다", async () => {
+  const yesterday = new Date(Date.now() - DAY_MS).toISOString();
+  const oldId = await store.addNode({
+    content: "기간이 끝난 옛 기억", embedding: vec(),
+    metadata: { sharedMemory: { status: "active", revision: 0, assertionKind: "unknown", validUntil: yesterday } },
+  });
+  const newId = await store.addNode({ content: "새 기억", embedding: vec() });
+  await contradicts(newId, oldId);
+  expect(listOpenConflicts(db, [newId]).get(newId) ?? []).toEqual([]);
+  expect(listOpenConflictPairs(db, [newId]).get(newId)).toEqual([]);
+});
+
+test("시작 전인 상대도 열린 충돌이 아니다", async () => {
+  const tomorrow = new Date(Date.now() + DAY_MS).toISOString();
+  const oldId = await store.addNode({
+    content: "아직 시작 전인 기억", embedding: vec(),
+    metadata: { sharedMemory: { status: "active", revision: 0, assertionKind: "unknown", validFrom: tomorrow } },
+  });
+  const newId = await store.addNode({ content: "새 기억", embedding: vec() });
+  await contradicts(newId, oldId);
+  expect(listOpenConflicts(db, [newId]).get(newId) ?? []).toEqual([]);
+});
+
+test("유효기간은 넘긴 시각(at)으로 잰다", async () => {
+  const until = new Date(Date.now() + DAY_MS);
+  const oldId = await store.addNode({
+    content: "내일 끝나는 기억", embedding: vec(),
+    metadata: { sharedMemory: { status: "active", revision: 0, assertionKind: "unknown", validUntil: until.toISOString() } },
+  });
+  const newId = await store.addNode({ content: "새 기억", embedding: vec() });
+  await contradicts(newId, oldId);
+  expect(listOpenConflicts(db, [newId]).get(newId)).toEqual([oldId]);
+  expect(listOpenConflicts(db, [newId], new Date(until.getTime() + 1)).get(newId) ?? []).toEqual([]);
+});
+
+test("기간이 끝난 상대는 원문 표시에도 실리지 않는다", async () => {
+  const yesterday = new Date(Date.now() - DAY_MS).toISOString();
+  const origin = await store.addNode({ content: "원문", embedding: vec(), sourceType: "auto_capture" });
+  const child = await store.addNode({ content: "자식 주장", embedding: vec() });
+  await store.addEdge({ sourceId: child, targetId: origin, relation: "merged_into", provenance: "system", sourceNodeId: origin, weight: 1 });
+  const other = await store.addNode({
+    content: "기간이 끝난 상대", embedding: vec(),
+    metadata: { sharedMemory: { status: "active", revision: 0, assertionKind: "unknown", validUntil: yesterday } },
+  });
+  await contradicts(child, other);
+  expect(listOriginMarks(db, [origin]).has(origin)).toBe(false);
+});
+
+test("짝 목록은 유사도를 싣는다", async () => {
+  const oldId = await store.addNode({ content: "옛 기억", embedding: vec() });
+  const newId = await store.addNode({ content: "새 기억", embedding: vec() });
+  await store.addEdge({ sourceId: newId, targetId: oldId, relation: "contradicts", provenance: "system", sourceNodeId: newId, weight: 0.71 });
+  const pairs = listOpenConflictPairs(db, [newId, oldId]);
+  expect(pairs.get(newId)).toEqual([{ nodeId: newId, otherId: oldId, similarity: 0.71, direction: "out" }]);
+  expect(pairs.get(oldId)).toEqual([{ nodeId: oldId, otherId: newId, similarity: 0.71, direction: "in" }]);
+});
+
+test("짝 목록은 입력 id 마다 한 칸을 둔다(없으면 빈 배열)", async () => {
+  const id = await store.addNode({ content: "충돌 없는 기억", embedding: vec() });
+  expect(listOpenConflictPairs(db, [id])).toEqual(new Map([[id, []]]));
 });

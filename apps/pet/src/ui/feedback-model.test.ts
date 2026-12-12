@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { ANSWER_OUTCOMES } from "../shared/contracts.ts";
+import { DUPLICATE_RECORD_KEY, duplicateFeedback, duplicateText, FORCE_SAVE_REQUEST_KEY, forceSaveTaken, parseDuplicateRecord, parseForceSaveRequest, planForceSave } from "./feedback-model.ts";
 import { answerFeedback, acceptFeedback, canShowProgress, errorFeedback, failedClassificationReason, isStorageBlocked, mergeIncomingDraft, openedMemoryInitialStatus, quickLengthError, reserveOperation, safeFeedbackText, savedFeedback, shortSummary, storageAccessFailed, storageAccessSucceeded, storageOutboxRead, storageWarningText, switchQuickMode, workingFeedback, type StorageNotices } from "./feedback-model.ts";
 import { messages } from "./messages.ts";
 import { settleSubmission } from "./state.ts";
@@ -242,4 +243,67 @@ test("confirmed save clears only the matching focused draft across quick refresh
     .toEqual({ content: "새 메모", requestId: "newer" });
   expect(mergeIncomingDraft({ content: "새 질문", requestId: "question-draft" }, cleared, true, "unused", "submitted"))
     .toEqual({ content: "새 질문", requestId: "question-draft" });
+});
+
+// B5b: a memo refused as a near duplicate (ruling R77).
+const DUPLICATE_INFO = { existingId: 31, similarity: 0.98712, excerpt: "가상 섬 도서관의 목요 낭독회는 저녁 일곱 시에 열린다. …" };
+
+test("duplicateFeedback 칸: kind, summary, the similar memory, and no memo body", () => {
+  const feedback = duplicateFeedback("op-1", DUPLICATE_INFO, "draft-1", "server-A");
+  expect(feedback).toEqual({ id: "op-1", kind: "duplicate", mode: "input", summary: messages.feedback.duplicateSummary,
+    detail: "#31 (유사도 0.99) 가상 섬 도서관의 목요 낭독회는 저녁 일곱 시에 열린다. …", requestId: "draft-1", audience: "server-A", duplicate: DUPLICATE_INFO });
+  expect(JSON.stringify(feedback)).not.toContain("content");
+  expect(duplicateFeedback("op-1", DUPLICATE_INFO, "draft-1", "").audience).toBeUndefined();
+});
+
+test("the duplicate line shows the similarity to two decimals and the server's excerpt as it came", () => {
+  expect(duplicateText({ existingId: 4, similarity: 0.9, excerpt: "  여백도 그대로  " })).toBe("#4 (유사도 0.90)   여백도 그대로  ");
+  expect(duplicateText({ existingId: 4, similarity: 0.995, excerpt: "x" })).toBe(messages.feedback.duplicateDetail(4, 0.995, "x"));
+});
+
+test("a duplicate excerpt keeps within the host's byte limit", () => {
+  const feedback = duplicateFeedback("op-1", { ...DUPLICATE_INFO, excerpt: "가".repeat(2_000) }, "draft-1", "server-A");
+  expect(new TextEncoder().encode(feedback.duplicate!.excerpt).length).toBeLessThanOrEqual(2_000);
+});
+
+test("the force-save keys live with the pet's other stored values", () => {
+  expect(DUPLICATE_RECORD_KEY.startsWith("bara.pet.")).toBe(true);
+  expect(FORCE_SAVE_REQUEST_KEY.startsWith("bara.pet.")).toBe(true);
+  expect(DUPLICATE_RECORD_KEY).not.toBe(FORCE_SAVE_REQUEST_KEY);
+});
+
+test("the stored duplicate record and request read back, absence is null, and another shape throws", () => {
+  const record = { feedbackId: "op-1", requestId: "draft-1", content: "가상 섬 도서관 메모", audience: "server-A" };
+  expect(parseDuplicateRecord(JSON.stringify(record))).toEqual(record);
+  expect(parseDuplicateRecord(null)).toBeNull();
+  for (const raw of ["not json", "[]", JSON.stringify({ ...record, content: "" }), JSON.stringify({ ...record, audience: 3 })]) {
+    expect(() => parseDuplicateRecord(raw)).toThrow(messages.feedback.duplicateRecordUnreadable);
+  }
+  expect(parseForceSaveRequest(JSON.stringify({ feedbackId: "op-1", token: "t-1" }))).toEqual({ feedbackId: "op-1", token: "t-1" });
+  expect(parseForceSaveRequest(null)).toBeNull();
+  expect(() => parseForceSaveRequest(JSON.stringify({ feedbackId: "op-1" }))).toThrow(messages.feedback.forceSaveRequestUnreadable);
+});
+
+test("a request counts as taken only when this sender's request was removed", () => {
+  const mine = JSON.stringify({ feedbackId: "op-1", token: "t-1" });
+  const other = JSON.stringify({ feedbackId: "op-1", token: "t-2" });
+  expect(forceSaveTaken(mine, null, "t-1")).toBe(true);
+  expect(forceSaveTaken(other, null, "t-1")).toBe(false);
+  expect(forceSaveTaken(mine, other, "t-1")).toBe(false);
+  expect(forceSaveTaken(null, mine, "t-1")).toBe(false);
+  expect(forceSaveTaken("broken", null, "t-1")).toBe(false);
+});
+
+test("the quick strip sends only the record of the notice that asked, and not while another save runs", () => {
+  const record = { feedbackId: "op-1", requestId: "draft-1", content: "가상 섬 도서관 메모", audience: "server-A" };
+  expect(planForceSave(record, { feedbackId: "op-1", token: "t" }, false)).toEqual({ kind: "send", record });
+  expect(planForceSave(record, { feedbackId: "op-1", token: "t" }, true)).toEqual({ kind: "busy" });
+  expect(planForceSave(record, { feedbackId: "op-old", token: "t" }, false)).toEqual({ kind: "missing" });
+  expect(planForceSave(null, { feedbackId: "op-1", token: "t" }, false)).toEqual({ kind: "missing" });
+});
+
+test("a duplicate refusal settles like a rejection: the draft stays and only its outbox entry goes", () => {
+  const draft = { content: "가상 섬 도서관 메모", requestId: "draft-1" };
+  const settled = settleSubmission(draft, [{ ...draft, state: "pending" }], "draft-1", "rejected");
+  expect(settled).toEqual({ draft, submissions: [] });
 });

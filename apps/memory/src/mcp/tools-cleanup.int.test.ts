@@ -16,6 +16,7 @@
  * (f) 실 조립 배선 — createMemoryApi 실 app 을 Bun.serve 로 띄우고 SDK 로 tools/list 12종
  *     확인. buildMemoryApi 안 registerMcpRoutes 마운트 1줄이 빠지면 이 케이스만 깨진다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -132,6 +133,7 @@ beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   store = new SqliteMemoryStore(db, embedder);
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],
@@ -575,7 +577,7 @@ test("(f) createMemoryApi 실 조립 앱에 SDK 연결 → tools/list 14종 (마
   await client.connect(transport);
 
   const { tools } = await client.listTools();
-  expect(tools.length).toBe(19);
+  expect(tools.length).toBe(20);
   const names = tools.map((t) => t.name).sort();
   expect(names).toEqual(
     [
@@ -597,6 +599,7 @@ test("(f) createMemoryApi 실 조립 앱에 SDK 연결 → tools/list 14종 (마
       "update_memory",
       "supersede_memory",
       "retract_memory",
+      "dismiss_conflict",
       "get_usage_guide",
     ].sort(),
   );

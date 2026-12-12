@@ -53,14 +53,22 @@ let configuredTimeZone: string = DEFAULT_TIME_ZONE;
  * 넘기지 않고 loud 하게 throw 한다(정직한 실패 — silent fallback 금지). Intl 이
  * 미지원 zone 에 RangeError 를 던지는 성질을 그대로 활용한다.
  */
-function assertValidTimeZone(zone: string): void {
+function assertValidTimeZone(zone: string, caller: string = "setTimeZone"): void {
+  const problem = timeZoneProblem(zone, caller);
+  if (problem !== null) throw new Error(problem);
+}
+
+/**
+ * 시간대 판정만 하는 부수 효과 없는 함수 — 알 수 없는 zone 이면 사유 문장, 아니면 null. 부팅(setTimeZone)과
+ * 설정 검사(settings/memory-settings-check.ts, 복원 검사가 함께 씀)가 같은 판정을 쓰게 하려고 내보낸다.
+ */
+export function timeZoneProblem(zone: string, caller: string): string | null {
   try {
     // 미지원 zone 이면 RangeError. 지원 zone 이면 부작용 없이 통과.
     new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    return null;
   } catch {
-    throw new Error(
-      `setTimeZone: 알 수 없는 시간대 "${zone}" — IANA 시간대 이름이어야 한다(예: "Asia/Seoul", "UTC", "America/New_York").`,
-    );
+    return `${caller}: 알 수 없는 시간대 "${zone}" — IANA 시간대 이름이어야 한다(예: "Asia/Seoul", "UTC", "America/New_York").`;
   }
 }
 
@@ -93,7 +101,16 @@ export function getConfiguredTimeZone(): string {
  * zone 미지정 시 설정 시간대(getConfiguredTimeZone)를 따른다.
  */
 export function nowInZone(zone: string = configuredTimeZone): string {
-  return new Date().toLocaleString("sv-SE", {
+  return formatInZone(new Date(), zone);
+}
+
+/**
+ * 주어진 시점을 zone(기본 = 설정 시간대)의 벽시계 글자("YYYY-MM-DD HH:MM:SS")로 적는다. nowInZone·
+ * pastCutoffInZone·보호 기한 날짜 만들기(protect-until.ts)가 이 형식기 하나를 쓴다 — 저장 시각과 같은 형식·
+ * 같은 시간대라 날짜 부분(앞 10자)이 곧 설정 시간대 날짜다.
+ */
+export function formatInZone(date: Date, zone: string = configuredTimeZone): string {
+  return date.toLocaleString("sv-SE", {
     timeZone: zone,
     hour12: false,
   });
@@ -131,10 +148,89 @@ export function pastCutoffInZone(
   pastMs: number,
   zone: string = configuredTimeZone,
 ): string {
-  return new Date(pastMs).toLocaleString("sv-SE", {
-    timeZone: zone,
-    hour12: false,
-  });
+  return formatInZone(new Date(pastMs), zone);
+}
+
+/** 끝에 시간대 표기(Z 또는 ±hh:mm / ±hhmm)가 붙은 시각 글자. */
+const TIMESTAMP_WITH_OFFSET = /(?:[Zz]|[+-]\d{2}:?\d{2})$/;
+/** 시간대 표기 없는 벽시계 글자 "YYYY-MM-DD[ T]HH:MM[:SS[.fff]]" 또는 날짜만. */
+const WALL_CLOCK_TIMESTAMP =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?$/;
+const MS_PER_MINUTE = 60_000;
+
+/** 시간대마다 한 번만 만든다 — Intl.DateTimeFormat 생성은 비싸다(검색 한 번에 후보마다 부른다). */
+const zoneFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function zoneFormatter(zone: string): Intl.DateTimeFormat {
+  let formatter = zoneFormatters.get(zone);
+  if (formatter === undefined) {
+    assertValidTimeZone(zone, "zonedTimestampToDate");
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    zoneFormatters.set(zone, formatter);
+  }
+  return formatter;
+}
+
+/** zone 의 epochMs 시점 UTC 와의 차이(밀리초, 분 단위로 맞춤). Asia/Seoul 이면 +9시간. */
+function zoneOffsetMs(epochMs: number, zone: string): number {
+  const parts: Record<string, number> = {};
+  for (const part of zoneFormatter(zone).formatToParts(new Date(epochMs))) {
+    if (part.type !== "literal") parts[part.type] = Number(part.value);
+  }
+  const wallAsUtc = Date.UTC(
+    parts.year!, parts.month! - 1, parts.day!, parts.hour!, parts.minute!, parts.second!,
+  );
+  const flooredEpoch = Math.floor(epochMs / 1000) * 1000;
+  return Math.round((wallAsUtc - flooredEpoch) / MS_PER_MINUTE) * MS_PER_MINUTE;
+}
+
+/**
+ * 저장된 시각 글자를 실제 시점(Date)으로 읽는다(D2 / 운영 결점 R35 나).
+ *
+ * 저장 시각은 nowInZone 이 설정 시간대 벽시계 글자("YYYY-MM-DD HH:MM:SS")로 적는다. 옛
+ * scoring.ts 는 이 글자에 Z 를 붙여 UTC 로 읽어, Asia/Seoul 에서 모든 시각이 9시간 미래가
+ * 됐다. 이 함수가 그 해석의 단일 출처다.
+ *   - 끝에 Z·±hh:mm 이 있으면 그 시각 그대로.
+ *   - 없으면 zone(기본 = 설정 시간대) 의 벽시계 시각으로 읽는다.
+ *   - 읽을 수 없는 글자(빈 글자, 없는 날짜 등)는 null.
+ * 설정 시간대를 바꾸면 시간대 표기가 없는 옛 행도 새 시간대로 읽힌다(설계 10.3, 받아들임).
+ */
+export function zonedTimestampToDate(
+  text: string,
+  zone: string = configuredTimeZone,
+): Date | null {
+  const trimmed = text.trim();
+  if (TIMESTAMP_WITH_OFFSET.test(trimmed)) {
+    const withOffset = new Date(trimmed.replace(" ", "T"));
+    return Number.isNaN(withOffset.getTime()) ? null : withOffset;
+  }
+  const match = WALL_CLOCK_TIMESTAMP.exec(trimmed);
+  if (match === null) return null;
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map((v) => Number(v ?? 0));
+  const millis = match[7] === undefined ? 0 : Number(match[7].slice(0, 3).padEnd(3, "0"));
+  const wallAsUtc = Date.UTC(year!, month! - 1, day!, hour!, minute!, second!, millis);
+  const check = new Date(wallAsUtc);
+  // Date.UTC 는 13월·32일을 다음 달로 넘긴다 — 글자와 다시 맞춰 없는 날짜를 걸러낸다.
+  if (
+    check.getUTCFullYear() !== year || check.getUTCMonth() !== month! - 1 ||
+    check.getUTCDate() !== day || check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute || check.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  // 벽시계 → 시점: 먼저 그 근처 시점의 시간대 차이로 빼고, 일광 절약 경계면 한 번 더 맞춘다.
+  const firstGuess = wallAsUtc - zoneOffsetMs(wallAsUtc, zone);
+  const corrected = wallAsUtc - zoneOffsetMs(firstGuess, zone);
+  return new Date(corrected);
 }
 
 export function rowToNode(row: KnowledgeNodeRow): MemoryNode {

@@ -16,6 +16,8 @@ import type { RetrievalResult, RetrieveStats } from "../../memory/retriever.ts";
 import type { SqliteMemoryStore } from "../../db/store.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import type { EventDateRange } from "../../memory/event-date.ts";
+import type { InputKind } from "../../memory/input-kind.ts";
+import type { SharedMemoryStatus } from "../../memory/shared-memory-contract.ts";
 import { RRF_BLEND_WEIGHT, BM25_CROSS_WEIGHT } from "../../memory/search-tuning.ts";
 import {
   buildCacheKey,
@@ -27,12 +29,13 @@ import {
   parseMemoryType,
   parseKind,
   parseFieldFilters,
-  resolveDateRange,
+  type DateRangeSource,
 } from "./search-params.ts";
 import { filterOcrIncompleteResults } from "./search-enrich.ts";
 import type { ResolvedMemoryScope } from "../../memory/shared-memory-contract.ts";
 import { getMemoryVisibilitySnapshot } from "../../memory/shared-memory-read.ts";
 import { StageTimer, type RetrieveStageTimings } from "../../memory/stage-timer.ts";
+import { SEARCH_DATE_MATCH_BASIS, type DateMatchBasis } from "../../db/store-internal/search-repo-filters.ts";
 import type { SearchRetrievalPassTrace } from "./search-timing.ts";
 
 export type SearchMode = "strict" | "relaxed";
@@ -47,7 +50,13 @@ export interface SearchRetrievalArgs {
   project: string | undefined;
   polarity: ReturnType<typeof parsePolarity>;
   filter: ReturnType<typeof mergeFilters>;
-  dateRange: ReturnType<typeof resolveDateRange>;
+  dateRange: EventDateRange | undefined;
+  /** dateRange 가 호출 인자에서 왔는지 질의의 날짜 말에서 왔는지(dateRange 가 있을 때만). */
+  dateRangeSource?: DateRangeSource;
+  /** 저장 종류 한정(원본의 inputKind 기준). 미지정 = 필터 없음. */
+  inputKinds?: readonly InputKind[];
+  /** 공유 기억 상태 한정(맞은 노드 자신의 값). 미지정 = 필터 없음. */
+  statuses?: readonly SharedMemoryStatus[];
   memoryType: ReturnType<typeof parseMemoryType>;
   placeValue: string | undefined;
   kindFilter: ReturnType<typeof parseKind>;
@@ -68,13 +77,43 @@ export interface SearchRetrievalArgs {
 export interface AppliedFilters {
   scope?: ResolvedMemoryScope;
   includeInactive?: boolean;
-  dateRange?: EventDateRange;
+  dateRange?: AppliedDateRange;
   place?: string;
   polarity?: string;
   memoryType?: string;
   kind?: string;
   fieldFilters?: Array<{ key: string; value: string }>;
   filter?: Record<string, string>;
+  /** 단계 E — 걸렸을 때만. 조건 완화 2회차에서도 풀리지 않는다(호출자가 고른 범위). */
+  inputKind?: readonly InputKind[];
+  status?: readonly SharedMemoryStatus[];
+}
+
+/**
+ * 적용한 날짜 범위(단계 E 설계 6.1). basis 는 검색이 쓴 맞음 기준이고, savedOnlyIds 는 돌려준 줄 가운데 사건
+ * 범위는 안 맞고 저장 날짜로만 맞은 줄 id 다(index 는 접힌 줄 id). savedOnlyIds 는 줄이 확정된 뒤
+ * withSavedOnlyIds 가 채운다 — 검색 단계의 결과에는 아직 없다.
+ */
+export type AppliedDateRange = EventDateRange & {
+  source: DateRangeSource;
+  basis: DateMatchBasis;
+  savedOnlyIds?: number[];
+};
+
+/**
+ * 돌려줄 줄 id 가 확정된 뒤 appliedFilters.dateRange 에 savedOnlyIds 를 싣는다(SQL 한 번). 날짜 범위가
+ * 적용되지 않았으면(칸 없음, 또는 완화 2회차가 결과를 만들었음) 그대로 돌려준다. 판정은 줄 노드 자신의
+ * 날짜로 한다 — 사용자에게 보이는 줄의 날짜가 기준이다.
+ */
+export function withSavedOnlyIds(
+  store: SqliteMemoryStore,
+  appliedFilters: AppliedFilters,
+  rowIds: readonly number[],
+): AppliedFilters {
+  const range = appliedFilters.dateRange;
+  if (range === undefined) return appliedFilters;
+  const savedOnlyIds = store.selectNodeIdsSavedOnlyInRange(rowIds, range.since, range.until);
+  return { ...appliedFilters, dateRange: { ...range, savedOnlyIds } };
 }
 
 export interface SearchRetrievalOutcome {
@@ -131,6 +170,8 @@ export async function runSearchRetrieval(
     kindFilter,
     fieldFilters,
     imageSearch,
+    inputKinds,
+    statuses,
   } = args;
 
   // ── R4 검색 캐시 (6b T3 / spec 10.2 / M10·T3) ─────────────────────────
@@ -228,6 +269,8 @@ export async function runSearchRetrieval(
     placeValue,
     kind: kindFilter,
     fieldFilters,
+    inputKinds,
+    statuses,
   };
   const cacheKey = searchCache ? buildCacheKey(cacheKeyInput) : undefined;
 
@@ -272,6 +315,8 @@ export async function runSearchRetrieval(
         : {}),
       ...(dateRange ? { dateRange } : {}),
       ...(memoryType ? { memoryType } : {}),
+      ...(inputKinds ? { inputKinds } : {}),
+      ...(statuses ? { statuses } : {}),
       ...(placeValue ? { placeValue } : {}),
       ...(kindFilter ? { kind: kindFilter } : {}),
       ...(fieldFilters ? { fieldFilters } : {}),
@@ -281,7 +326,6 @@ export async function runSearchRetrieval(
         graph: true,
         concept: true,
         imageVec: imageSearch,
-        project: true,
         person: true,
       },
     });
@@ -305,13 +349,15 @@ export async function runSearchRetrieval(
   let appliedFilters: AppliedFilters = {
     ...(args.scope ? { scope: args.scope } : {}),
     ...(args.includeInactive ? { includeInactive: true } : {}),
-    ...(dateRange ? { dateRange } : {}),
+    ...(dateRange && args.dateRangeSource ? { dateRange: { ...dateRange, source: args.dateRangeSource, basis: SEARCH_DATE_MATCH_BASIS } } : {}),
     ...(placeValue ? { place: placeValue } : {}),
     ...(polarity ? { polarity } : {}),
     ...(memoryType ? { memoryType } : {}),
     ...(kindFilter ? { kind: kindFilter } : {}),
     ...(fieldFilters ? { fieldFilters } : {}),
     ...(filter ? { filter } : {}),
+    ...(inputKinds ? { inputKind: inputKinds } : {}),
+    ...(statuses ? { status: statuses } : {}),
   };
 
   // ── 명시 relaxed 2-pass (2026-06-28 검색 정직화) ───────────────────────
@@ -357,6 +403,11 @@ export async function runSearchRetrieval(
         includeInactive: args.includeInactive,
         limit,
         ...(project ? { project } : {}),
+        // 종류·상태 필터는 완화가 풀지 않는다(호출자가 고른 범위, 설계 5.3). 2회차 옵션을 새로 짜므로
+        // 여기서 명시적으로 다시 넘긴다 — 빠지면 2회차에서 필터가 조용히 사라진다. 넓힌 보기
+        // (includeInactive)는 위 includeInactive 칸이 이미 같은 값으로 들어간다.
+        ...(inputKinds ? { inputKinds } : {}),
+        ...(statuses ? { statuses } : {}),
         ...(imageVecBoost !== undefined ? { imageVecBoost } : {}),
         ...(precisionStrengthWeight !== undefined
           ? { precisionStrengthWeight }
@@ -377,7 +428,6 @@ export async function runSearchRetrieval(
           graph: true,
           concept: true,
           imageVec: imageSearch,
-          project: true,
           person: true,
         },
       });
@@ -397,10 +447,16 @@ export async function runSearchRetrieval(
     searchMode = "relaxed";
     relaxed = true;
     // T10 브리핑 항목4 — appliedFilters 는 *반환된 결과를 만든* pass 를 반영한다.
-    // relaxed pass 는 project 를 제외한 모든 축을 제거했으므로(위 retrieveWithStats
+    // relaxed pass 는 project·종류·상태를 제외한 모든 축을 제거했으므로(위 retrieveWithStats
     // 호출에 dateRange·placeValue·polarity·memoryType·kind·fieldFilters·filter 가
-    // 하나도 없음) 남은 필터 축이 없다 — 빈 객체(모든 키 생략)로 덮어쓴다.
-    appliedFilters = { ...(args.scope ? { scope: args.scope } : {}), ...(args.includeInactive ? { includeInactive: true } : {}) };
+    // 하나도 없음) 남은 필터 축은 종류·상태뿐이다.
+    // 종류·상태는 완화가 풀지 않으므로 남는다(위 retrieveWithStats 호출에 그대로 넘겼다).
+    appliedFilters = {
+      ...(args.scope ? { scope: args.scope } : {}),
+      ...(args.includeInactive ? { includeInactive: true } : {}),
+      ...(inputKinds ? { inputKind: inputKinds } : {}),
+      ...(statuses ? { status: statuses } : {}),
+    };
   }
 
   return {

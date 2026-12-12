@@ -32,6 +32,8 @@ import { v49DocumentOcrLedger } from "./migrations-internal/v49-document-ocr-led
 import { v50BackfillAttempts } from "./migrations-internal/v50-backfill-attempts.ts";
 import { v51EntityRegisterMemoDate } from "./migrations-internal/v51-entity-register-memo-date.ts";
 import { v52McpToolUsage } from "./migrations-internal/v52-mcp-tool-usage.ts";
+import { v53BackfillAttemptsConflictScan } from "./migrations-internal/v53-backfill-attempts-conflict-scan.ts";
+import { v54McpToolUsageQuality } from "./migrations-internal/v54-mcp-tool-usage-quality.ts";
 
 export interface Migration {
   version: number;
@@ -56,6 +58,8 @@ export const MIGRATIONS: Migration[] = [
   v50BackfillAttempts,
   v51EntityRegisterMemoDate,
   v52McpToolUsage,
+  v53BackfillAttemptsConflictScan,
+  v54McpToolUsageQuality,
 ];
 
 /** 이 마이그레이션 목록을 아는 코드의 최고 스키마 버전 — 기준 스키마 번호와 목록 최고값 중 큰 쪽. */

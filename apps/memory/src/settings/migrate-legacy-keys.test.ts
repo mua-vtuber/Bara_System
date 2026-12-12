@@ -728,7 +728,7 @@ describe("migrateLegacyKeys — Phase 5.7.1 W3: settings 재정렬 (spec section
     ).toBe(true);
   });
 
-  test("search 묶음 안 3 칸 valueDecay 묶음으로 이전 (decay/recency/importance HalfLife)", () => {
+  test("search 묶음 안 시간 반감기 2 칸은 valueDecay 묶음으로 이전, 옛 importanceDecay 는 drop", () => {
     const { migrated, warnings } = migrateLegacyKeys({
       search: {
         importanceDecay: 0.7,
@@ -737,7 +737,7 @@ describe("migrateLegacyKeys — Phase 5.7.1 W3: settings 재정렬 (spec section
       },
     });
     const valueDecay = migrated.valueDecay as Record<string, unknown>;
-    expect(valueDecay.importanceDecay).toBe(0.7);
+    expect("importanceDecay" in valueDecay).toBe(false);
     expect(valueDecay.recencyHalfLifeDays).toBe(30);
     expect(valueDecay.importanceHalfLifeDays).toBe(90);
     const search = migrated.search as Record<string, unknown>;
@@ -749,7 +749,8 @@ describe("migrateLegacyKeys — Phase 5.7.1 W3: settings 재정렬 (spec section
         (w) =>
           w.includes("Phase 5.7.1 W3") && w.includes("→ valueDecay"),
       ).length,
-    ).toBeGreaterThanOrEqual(3);
+    ).toBe(2);
+    expect(warnings.some((w) => w.includes("옛 search.importanceDecay=0.7 drop"))).toBe(true);
   });
 
   test("extractor 묶음 정해진 주기 추출 칸 2개 + llm.extractor.backfillIntervalMin → llm.extractor.backfill.* sub-object 이전", () => {
@@ -857,7 +858,6 @@ describe("migrateLegacyKeys — Phase 5.7.1 W3: settings 재정렬 (spec section
         mentionBoost: 0.05,
       },
       valueDecay: {
-        importanceDecay: 0.7,
         recencyHalfLifeDays: 30,
         importanceHalfLifeDays: 90,
       },
@@ -927,7 +927,7 @@ describe("migrateLegacyKeys — Phase 5.7.1 W3: settings 재정렬 (spec section
 
     // valueDecay 묶음 신설.
     const valueDecay = migrated.valueDecay as Record<string, unknown>;
-    expect(valueDecay.importanceDecay).toBe(0.7);
+    expect("importanceDecay" in valueDecay).toBe(false);
     expect(valueDecay.recencyHalfLifeDays).toBe(30);
     expect(valueDecay.importanceHalfLifeDays).toBe(90);
 

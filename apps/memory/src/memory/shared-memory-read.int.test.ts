@@ -1,3 +1,4 @@
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../embedding/bge-m3.ts";
@@ -25,7 +26,7 @@ beforeAll(async () => { embedder = new Bgem3Embedder(); await embedder.load(); }
 beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: embedder.dimension });
   store = new SqliteMemoryStore(db, embedder);
-  deps = { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), searchCache: new SearchCache() };
+  deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), searchCache: new SearchCache() };
 });
 afterEach(() => db.close());
 
@@ -70,7 +71,7 @@ test("FTS-only search replenishes candidates before applying the requested limit
   const allowed = await store.addNode({ content: "공용 기억 " + "보충 문장 ".repeat(40), embedding, project_id: "A" });
   for (let i = 0; i < 30; i++) await store.addNode({ content: "공용 기억", embedding, project_id: "B" });
   const results = await deps.retriever.retrieve("공용 기억", { scope: projectValuesScope(["A"]), limit: 1, ftsLimit: 1,
-    channelMask: { vector: false, fts: true, graph: false, concept: false, imageVec: false, person: false, project: false } });
+    channelMask: { vector: false, fts: true, graph: false, concept: false, imageVec: false, person: false } });
   expect(results.map(r => r.node.id)).toEqual([allowed]);
 });
 
@@ -167,8 +168,9 @@ const DECISION = [
 ].join("\n\n");
 
 async function saveEvidenceBackedDecision() {
-  const evidence = (await saveSharedMemoryInput(store, { content: "운영팀은 매주 배포 공지를 채널에 올린다.", source: "mcp", author })).originNodeId!;
+  const evidence = (await saveSharedMemoryInput(store, { aiRecordsDecompose: false, content: "운영팀은 매주 배포 공지를 채널에 올린다.", source: "mcp", author })).originNodeId!;
   const saved = await saveSharedMemoryInput(store, {
+    aiRecordsDecompose: false,
     content: DECISION, source: "mcp", author, chunking: { tokenCap: 60, minChunkTokens: 1 },
   }, { assertionKind: "user_statement", evidenceRefs: [evidence] });
   expect(saved.chunkNodeIds).toHaveLength(3);
@@ -241,18 +243,26 @@ test("legacy derived rows with copied evidenceRefs leave default reads once thei
   expect(Object.values(getProfile(deps, { scope: globalScope() }).facets).flat()).toEqual([]);
   expect((await store.getNode(chunk))!.metadata.sharedMemory).toEqual(copied("user_statement"));
   expect((await store.getNode(child))!.metadata.sharedMemory).toEqual(copied("ai_inference"));
-  const history = Object.values(getProfile(deps, { scope: globalScope(), includeInactive: true }).facets).flat();
-  expect(history.map((entry) => entry.id)).toEqual([child]);
-  expect(history[0]!.sharedMemory).toEqual({ status: "active", revision: 0, assertionKind: "ai_inference" });
+  // 단계 E 설계 7.2 — 추출 자식(파생물)은 비활성까지 보는 프로필에도 항목으로 오르지 않고 derived 수로만 남는다.
+  const history = getProfile(deps, { scope: globalScope(), includeInactive: true });
+  expect(Object.values(history.facets).flat()).toEqual([]);
+  expect(history.omitted).toEqual({ outOfScope: 0, notCurrent: 0, derived: 1, notDirect: 0 });
 });
 
-test("restoring a legacy parent with its same body shows unmarked derivatives again; correcting the body withdraws them", async () => {
-  const { parent, chunk, child } = await legacyCopiedEvidenceLineage();
+// 2026-12-08 단계 C 설계 7.3 — 철회된 원본은 update 로 되살릴 수 없게 됐다(예전에는 같은 본문 update 로 되살렸다). 되살림은
+// 단계 F 의 되돌리기 통로 몫이라, 여기서는 그 결과 모양(원본 상태 active)을 행에 직접 넣고 같은 가시성 규칙을 확인한다.
+test("restoring a legacy parent shows unmarked derivatives again; update cannot do the restore; correcting the body withdraws them", async () => {
+  const { evidence, parent, chunk, child } = await legacyCopiedEvidenceLineage();
   const isVisible = (id: number) => {
     const allowed = readMemoryVisibility(store).allowedIds;
     return allowed === undefined || allowed.has(id);
   };
-  await updateSharedMemory(store, { nodeId: parent, content: "옛 배포 결정 원문", expectedRevision: 1, requestId: "restore-same-body", actor: author });
+  await expect(updateSharedMemory(store, { nodeId: parent, content: "옛 배포 결정 원문", expectedRevision: 1, requestId: "restore-same-body", actor: author }))
+    .rejects.toMatchObject({ code: "INVALID_INPUT", message: "retracted memory cannot be edited" });
+  for (const id of [parent, chunk, child]) expect(isVisible(id)).toBe(false);
+  db.query("UPDATE knowledge_nodes SET metadata_json = ? WHERE id = ?").run(JSON.stringify({
+    sharedMemory: { status: "active", revision: 2, assertionKind: "user_statement", evidenceRefs: [evidence] }, extracted: 1, extractedTo: [child],
+  }), parent);
   for (const id of [parent, chunk, child]) expect(isVisible(id)).toBe(true);
   const corrected = await updateSharedMemory(store, { nodeId: parent, content: "고친 배포 결정 원문", expectedRevision: 2, requestId: "correct-body", actor: author });
   expect(corrected.affectedNodeIds).toEqual([parent, chunk, child]);

@@ -17,6 +17,7 @@
  * Real bun:sqlite(:memory:) + real Bgem3Embedder. mock 0(MockStore 금지).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -54,7 +55,7 @@ function makeHarness(): Harness {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
   return { app, db, store };
 }
 

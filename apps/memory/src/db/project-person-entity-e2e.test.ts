@@ -38,6 +38,13 @@ import { SqliteMemoryStore } from "./store.ts";
 import { HybridRetriever } from "../memory/retriever.ts";
 import { wireHashtagEntities } from "../memory/hashtag-entity-wiring.ts";
 
+/**
+ * 검색 기준 시각(RetrieveOptions.now, D2). 모든 저장 시각보다 앞선 고정 시각이라 최근성은 1, 유효 중요도는
+ * 감쇠 없이 그대로다 — 언제 저장·검색했는지와 무관하게 같은 입력의 두 검색 점수가 같다(D2 부터 최근성은
+ * 실제 시각을 따라 두 검색 사이 몇 ms 에도 마지막 자릿수가 바뀐다).
+ */
+const SEARCH_NOW = new Date("2000-01-01T00:00:00Z");
+
 let embedder: Bgem3Embedder;
 
 beforeAll(async () => {
@@ -138,9 +145,13 @@ describe("1.2 E2E — 엔티티 입력 → 3채널 검색 → 필터 → 참여�
     expect(leeProjects.map((e) => e.projectId)).toEqual([prj.projectId]);
   });
 
-  // ── 케이스 4: 프로젝트 채널 검색 — 프로젝트 이름이 그 글을 끌어온다 ────────
+  // ── 케이스 4: 프로젝트 이름 검색 — 글은 자기 본문으로만 들어온다(작업 D1d) ──
+  //
+  // 프로젝트 통로가 없어져 프로젝트 이름은 검색 신호가 아니다. 본문에 이름이 적힌 글은
+  // 글자 통로(fts)로 들어온다. 본문에 이름이 없는 같은 프로젝트 글은 들어오지 않는다
+  // (retriever.test.ts 의 D1d 시험).
 
-  test("검색 '바라시스템' → 그 프로젝트의 글이 project 출처로 합류", async () => {
+  test("검색 '바라시스템' → 본문에 이름이 적힌 그 프로젝트 글이 fts 출처로 들어온다", async () => {
     const content = "#프로젝트:바라시스템, 자정 라이브 일정 점검 회의";
     const originId = await store.addNode({ content });
     await wireHashtagEntities(store, originId, content);
@@ -153,7 +164,7 @@ describe("1.2 E2E — 엔티티 입력 → 3채널 검색 → 필터 → 참여�
     const results = await retriever.retrieve("바라시스템");
     const found = results.find((r) => r.node.id === originId);
     expect(found).toBeDefined();
-    expect(found!.sources).toContain("project");
+    expect(found!.sources).toContain("fts");
   });
 
   // ── 케이스 5: 사람 채널 검색 — 사람 이름이 그 사람의 글을 끌어온다 ─────────
@@ -236,15 +247,14 @@ describe("1.2 E2E — 엔티티 입력 → 3채널 검색 → 필터 → 참여�
     for (let i = 0; i < 5; i++) {
       await store.addNode({ content: `메모 ${i} — 커피 카페 키워드` });
     }
-    const a = await retriever.retrieve("커피", { limit: 5 });
-    const b = await retriever.retrieve("커피", { limit: 5 });
+    const a = await retriever.retrieve("커피", { limit: 5, now: SEARCH_NOW });
+    const b = await retriever.retrieve("커피", { limit: 5, now: SEARCH_NOW });
     expect(a.length).toBe(b.length);
     expect(a.length).toBeGreaterThan(0);
     for (let i = 0; i < a.length; i++) {
       expect(a[i]!.node.id).toBe(b[i]!.node.id);
       expect(a[i]!.score).toBeCloseTo(b[i]!.score, 10);
-      // 엔티티 색인이 비어 어떤 결과에도 project·person 출처가 붙지 않는다.
-      expect(a[i]!.sources).not.toContain("project");
+      // 사람 색인이 비어 어떤 결과에도 person 출처가 붙지 않는다.
       expect(a[i]!.sources).not.toContain("person");
     }
   });

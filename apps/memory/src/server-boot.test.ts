@@ -36,6 +36,7 @@ import { ASSET_PAIRING_FILE_NAME } from "./assets/asset-folder-pairing.ts";
 import type { SqliteMemoryStore } from "./db/store.ts";
 import type { Embedder } from "./embedding/types.ts";
 import { createMemoryApi } from "./server.ts";
+import { CONFLICT_JUDGE_DISABLED_BY_PROVIDER_NONE } from "./server-internal/conflict-scan-wiring.ts";
 import { MEMORY_DEFAULTS } from "./settings/memory-schema.ts";
 import type { MemorySettings } from "./settings/memory-settings.ts";
 
@@ -244,5 +245,24 @@ describe("부팅 경로 retriever — search-cues(cue 검출) 가동", () => {
     const body = (await jsonBody(res)) as { count: number; results: unknown[] };
     expect(typeof body.count).toBe("number");
     expect(Array.isArray(body.results)).toBe(true);
+  });
+});
+
+// ── 테스트 3: 부팅 조립이 저장 직후 충돌 검사 대기열을 넣는다 (2026-12-08 단계 C 16.9.5, 판정 R83, 작업 C-3b) ──
+//
+// 운영 부팅은 대기열을 반드시 만든다. 빠지면 MCP·/ingest 저장이 "failed: conflict scan queue not wired" 로 끝난다.
+// 이 부팅은 llmProvider "none" 이라 판정 AI 가 없다 — 대기열이 배선돼 있으면 응답은 disabled 와 그 사유다.
+
+describe("부팅 조립 — 저장 직후 충돌 검사 대기열 주입", () => {
+  test("POST /ingest 글 응답이 대기열을 거친다(판정 AI 없음 → disabled 와 사유, not wired 아님)", async () => {
+    const res = await app.request("/ingest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "pet", content: { type: "text", data: "가상 은빛 고개 도서관은 월요일마다 문을 닫는다." } }),
+    });
+    expect(res.status).toBe(201);
+    const body = (await jsonBody(res)) as { conflictCheck: string; warnings?: string[] };
+    expect(body.conflictCheck).toBe("disabled");
+    expect(body.warnings).toContain(`conflict check disabled: ${CONFLICT_JUDGE_DISABLED_BY_PROVIDER_NONE}`);
   });
 });

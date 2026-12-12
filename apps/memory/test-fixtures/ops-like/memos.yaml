@@ -1,0 +1,180 @@
+# 사람이 펫 앱에 적은 짧은 메모를 흉내 낸 합성 글. 사람 이름·가게 이름은 모두 지어낸 것이다.
+# 상대 날짜 말("내일", "오늘")이 든 메모는 daysAgo 0 으로 둔다 — 실행기는 저장 시각만 옮기고
+# 서버가 계산한 사건 날짜(event_at)는 옮기지 않기 때문이다. 형식은 README.md 참조.
+memos:
+  - key: m01
+    traits: [relative_date]
+    daysAgo: 0
+    content: 내일 오전 10시 반 치과 스케일링 예약. 신분증이랑 지난번 받은 진료 카드 챙기기
+  - key: m02
+    traits: [relative_date]
+    daysAgo: 0
+    content: 다음 주 화요일까지 자동차 보험 갱신해야 함. 작년보다 비싸면 다른 데 견적 받아 보기
+  - key: m03
+    traits: [relative_date, place, person]
+    daysAgo: 0
+    content: 모레 저녁 7시 강남역 11번 출구에서 한도윤 만나기로 함
+  - key: m04
+    traits: [relative_date]
+    daysAgo: 0
+    content: "#일상:돈, 이번 주 금요일 관리비 자동이체 나가는 날. 통장 잔액 미리 확인"
+  - key: m05
+    traits: [relative_date]
+    daysAgo: 0
+    content: 내일 아침 분리수거 날, 스티로폼은 테이프 떼서 따로 묶기
+  - key: m06
+    traits: [relative_date, person]
+    daysAgo: 0
+    content: 다음 달 3일 유하린 결혼식. 축의금 봉투 미리 사 두고 정장 세탁 맡기기
+  - key: m07
+    traits: [relative_date, place]
+    daysAgo: 0
+    content: 다음 주 월요일이 판교 도서관 대출 반납 기한. 세 권 중 한 권은 연장 안 됨
+  - key: m08
+    traits: [relative_date]
+    daysAgo: 0
+    content: 이번 주말에 거실 화분 분갈이하기로 함. 배양토 두 봉지 주문해 둠
+  - key: m09
+    traits: [relative_date]
+    daysAgo: 0
+    content: "#일상:건강, 글피 아침 건강검진. 전날 밤 9시부터 물 말고는 아무것도 먹지 말 것"
+  - key: m10
+    traits: [place]
+    daysAgo: 23
+    content: 망원동 카페 물결은 창가 자리에 콘센트가 있어서 노트북 작업하기 좋음
+  - key: m11
+    traits: [place]
+    daysAgo: 31
+    content: 망원시장 입구 왼쪽 떡집 꿀떡이 제일 맛있었음. 오후 4시면 다 팔림
+  - key: m12
+    traits: [place, person]
+    daysAgo: 1
+    content: 을지로3가역 4번 출구 노가리 골목에서 박세온이랑 저녁 7시 약속
+  - key: m13
+    traits: [place]
+    daysAgo: 12
+    content: 성수동 연무장길 안경점에서 안경테 맞춤. 찾는 날짜는 영수증 뒷면에 적혀 있음
+  - key: m14
+    traits: [place]
+    daysAgo: 20
+    content: 수원 화성 성곽길 한 바퀴 도는 데 2시간 걸림. 운동화 신고 갈 것
+  - key: m15
+    traits: [person, pseudo_preference]
+    daysAgo: 44
+    content: 한도윤 생일은 4월 17일. 커피보다 녹차를 좋아한다고 함
+  - key: m16
+    traits: [person]
+    daysAgo: 38
+    content: 노은채는 땅콩 알레르기가 있음. 같이 밥 먹을 때 소스 성분 꼭 물어보기
+  - key: m17
+    traits: [person]
+    daysAgo: 9
+    content: 진우람이 빌려 간 보조배터리 아직 못 돌려받음
+  - key: m18
+    traits: [person]
+    daysAgo: 16
+    content: 서지안 집들이 선물로 수동 원두 그라인더 어떨까. 예산은 5만 원 안쪽
+  - key: m19
+    traits: [person, place]
+    daysAgo: 27
+    content: 권태오 새 회사는 판교역 근처라고 함. 명함 받아서 지갑에 넣어 둠
+  - key: m20
+    traits: [standing_preference]
+    daysAgo: 50
+    content: 나는 오이가 정말 싫다. 김밥이든 냉면이든 주문할 때 오이 빼 달라고 하기
+  - key: m21
+    traits: [standing_preference]
+    daysAgo: 47
+    content: 아침에는 커피보다 보리차가 좋다. 빈속에 커피 마시면 속이 쓰림
+  - key: m22
+    traits: [standing_preference]
+    daysAgo: 41
+    content: 영화는 항상 자막판으로 본다. 더빙은 목소리가 어색해서 싫음
+  - key: m23
+    traits: [standing_preference]
+    daysAgo: 36
+    content: 산책은 사람 많은 낮보다 밤 9시 넘어서 하는 게 좋다
+  - key: m24
+    traits: [standing_preference]
+    daysAgo: 29
+    content: 옷은 무채색 위주로 산다. 화려한 무늬 있는 건 사 놓고도 안 입게 됨
+  - key: m25
+    traits: [standing_preference]
+    daysAgo: 25
+    content: 매운 거 잘 못 먹음. 라면도 순한 맛이 내 한계
+  - key: m26
+    traits: [pseudo_preference, person]
+    daysAgo: 18
+    content: 권태오는 한겨울에도 아이스 아메리카노만 마신다
+  - key: m27
+    traits: [pseudo_preference]
+    daysAgo: 0
+    content: 오늘은 왠지 단 게 당겨서 초콜릿 한 판을 다 먹어 버림
+  - key: m28
+    traits: [pseudo_preference, person]
+    daysAgo: 14
+    content: 유하린이 추천한 장편소설, 본인은 인생책이라고 했음. 난 아직 안 읽어 봄
+  - key: m29
+    traits: [pseudo_preference]
+    daysAgo: 0
+    content: 점심 짬뽕 별로였음. 그 집이 오늘따라 유난히 짰던 것 같음
+  - key: m30
+    traits: [pseudo_preference]
+    daysAgo: 33
+    content: 엄마는 꽃무늬 이불을 좋아하심. 이사 선물 고를 때 참고
+  - key: m31
+    traits: [pseudo_preference]
+    daysAgo: 0
+    content: 회의가 길어서 너무 지침. 오늘은 저녁에 아무것도 하기 싫다
+  - key: m32
+    traits: []
+    daysAgo: 6
+    content: "#일상:건강, 혈압 128/82. 저녁 국물 줄이기"
+  - key: m33
+    traits: []
+    daysAgo: 11
+    content: "#일상:돈, 이번 달 통신비 6만 2천 원. 요금제 낮출지 알아보기"
+  - key: m34
+    traits: []
+    daysAgo: 8
+    content: 세탁기 배수 필터 청소함. 머리카락이 한 움큼 나옴
+  - key: m35
+    traits: []
+    daysAgo: 21
+    content: 보일러 실내 온도를 22도로 맞춰 두니 가스비가 확실히 덜 나옴
+  - key: m36
+    traits: []
+    daysAgo: 4
+    content: 자전거 앞바퀴 바람이 계속 빠짐. 펑크 패치 사야 함
+  - key: m37
+    traits: []
+    daysAgo: 15
+    content: "#일상:건강, 계단 내려갈 때 오른쪽 무릎이 시큰함"
+  - key: m38
+    traits: []
+    daysAgo: 26
+    content: 현관 도어락 건전지 교체함. AA 네 개 들어감
+  - key: m39
+    traits: []
+    daysAgo: 39
+    content: 냉동실 정리하다가 작년 겨울 만두 발견해서 버림
+  - key: m40
+    traits: [place]
+    daysAgo: 19
+    content: 합정역 카페 오후빛 라떼가 맛있음. 주차는 안 되니 지하철로 갈 것
+  - key: m41
+    traits: []
+    daysAgo: 5
+    content: 읽던 에세이 230쪽까지 읽음
+  - key: m42
+    traits: []
+    daysAgo: 13
+    content: 베란다 방충망 아래쪽이 찢어짐. 관리사무소에 수리 기사 문의
+  - key: m43
+    traits: [standing_preference]
+    daysAgo: 52
+    content: 오후 3시 넘어서는 디카페인만 마신다. 안 그러면 새벽까지 잠이 안 옴
+  - key: m44
+    traits: [pseudo_preference, person]
+    daysAgo: 24
+    content: 박세온은 공포 영화 마니아. 나는 그냥 따라가서 본 것뿐

@@ -10,4 +10,5 @@ export const LLM_CALL_LABELS = {
   cleanup: "cleanup",
   caption: "caption",
   documentOcr: "document-ocr",
+  conflictJudge: "conflict-judge",
 } as const;

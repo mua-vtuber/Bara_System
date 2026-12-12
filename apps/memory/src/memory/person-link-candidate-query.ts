@@ -24,6 +24,10 @@ import {
 import { filterCandidatesByLedger } from "./cleanup-deep-pass/stage-results-ledger.ts";
 import { cleanupStageLlmLimitsOf } from "./cleanup-deep-pass/stage-constants.ts";
 import { cleanupEligibleNodeSql } from "./cleanup-deep-pass/cleanup-eligibility.ts";
+import {
+  collectCandidatesKeyset,
+  type ScanCursor,
+} from "./cleanup-deep-pass/candidate-scan.ts";
 
 export const PERSON_LINK_KIND = "person_link";
 
@@ -81,11 +85,12 @@ export interface PersonLinkCycleStore {
   ): Promise<boolean>;
 }
 
-/** SQL 1차 후보 raw 한 행. */
+/** SQL 1차 후보 raw 한 행. sortValue 는 정렬 키(created_at) — 훑기 커서 재료. */
 interface CandidateRow {
   id: number;
   content: string;
   metadata_json: string;
+  sortValue: string;
 }
 
 /** collectPersonLinkCandidates 산출 한 행 — 노드 컨텍스트 + 원장 대조 키(지문 동반). */
@@ -127,43 +132,51 @@ export async function collectPersonLinkCandidates(
   if (people.length === 0) return { people, rows: [] };
 
   const tokens = knownPersonTokens(people);
-  const rawRows = queryCandidates(deps.db, deps.batchSize, deps.nodeIds);
-  const filteredRows = rawRows.filter((row) => {
-    const candidates = readPersonCandidates(row.metadata_json);
-    return candidates.length > 0 || textMentionsKnownPerson(row.content, tokens);
+  const topK = deps.prefilterTopK ?? PERSON_LINK_PREFILTER_TOP_K;
+
+  // 자르기 전에 거른다: SQL 은 쪽 단위(created_at, id 커서)로 읽고, 쪽마다 언급/후보 필터 →
+  // top-K → 지문 → 결과 원장 2차 제외를 건 뒤 batchSize 개가 차면 멈춘다. 정렬 키(created_at, id)는
+  // 안 바뀌는 값이라 쪽 사이에 상태가 변해도 커서가 어긋나지 않는다.
+  const kept = collectCandidatesKeyset({
+    sortKind: "immutable",
+    limit: deps.batchSize,
+    fetchPage: (cursor, pageSize) =>
+      queryCandidates(deps.db, pageSize, cursor, deps.nodeIds),
+    accept: (pageRows) => {
+      const filteredRows = pageRows.filter((row) => {
+        const candidates = readPersonCandidates(row.metadata_json);
+        return candidates.length > 0 || textMentionsKnownPerson(row.content, tokens);
+      });
+      const prefilterPeople: PrefilterPerson[] = people.map((p) => ({
+        personId: p.personId,
+        displayName: p.displayName,
+        aliases: p.aliases,
+        labels: p.attributes.map((a) => a.name),
+      }));
+      const prefilterNodes: PrefilterNode[] = filteredRows.map((row) => ({
+        id: row.id,
+        content: row.content,
+        personCandidates: readPersonCandidates(row.metadata_json),
+      }));
+      const topKByNode = prefilterPersonCandidates(prefilterNodes, prefilterPeople, topK);
+      const withFp = filteredRows.map((row) => ({
+        id: row.id,
+        content: row.content,
+        personCandidates: readPersonCandidates(row.metadata_json),
+        topKPersonIds: topKByNode.get(row.id) ?? [],
+        targetKey: String(row.id),
+        inputFingerprint: personLinkFingerprint({
+          content: row.content,
+          personCandidates: readPersonCandidates(row.metadata_json),
+          topKPersonIds: topKByNode.get(row.id) ?? [],
+        }),
+        stageVersion: deps.stageVersion,
+      }));
+      return filterCandidatesByLedger(deps.db, "person_link", withFp);
+    },
   });
 
-  const prefilterPeople: PrefilterPerson[] = people.map((p) => ({
-    personId: p.personId,
-    displayName: p.displayName,
-    aliases: p.aliases,
-    labels: p.attributes.map((a) => a.name),
-  }));
-  const prefilterNodes: PrefilterNode[] = filteredRows.map((row) => ({
-    id: row.id,
-    content: row.content,
-    personCandidates: readPersonCandidates(row.metadata_json),
-  }));
-  const topK = deps.prefilterTopK ?? PERSON_LINK_PREFILTER_TOP_K;
-  const topKByNode = prefilterPersonCandidates(prefilterNodes, prefilterPeople, topK);
-
-  const withFp = filteredRows.map((row) => ({
-    id: row.id,
-    content: row.content,
-    personCandidates: readPersonCandidates(row.metadata_json),
-    topKPersonIds: topKByNode.get(row.id) ?? [],
-    targetKey: String(row.id),
-    inputFingerprint: personLinkFingerprint({
-      content: row.content,
-      personCandidates: readPersonCandidates(row.metadata_json),
-      topKPersonIds: topKByNode.get(row.id) ?? [],
-    }),
-    stageVersion: deps.stageVersion,
-  }));
-
-  // 현행 사이클과 같은 계산 시점 — 원장 필터를 먼저 적용하고, 남은 행에만
-  // existingPersonIds DB 조회를 붙인다(탈락 행에 조회를 돌리지 않는다 — 동작 불변).
-  const kept = filterCandidatesByLedger(deps.db, "person_link", withFp);
+  // 남은 행에만 existingPersonIds DB 조회를 붙인다(탈락 행에 조회를 돌리지 않는다).
   const rows: PersonLinkCandidateRow[] = kept.map((row) => ({
     ...row,
     existingPersonIds: listExistingMentionPersonIds(deps.db, row.id),
@@ -197,18 +210,29 @@ export async function loadPeople(
   return out;
 }
 
+/**
+ * SQL 1차 후보 한 쪽 — 정렬 (created_at, id) 오름차순, 커서가 있으면 그 뒤 행만. 쪽 안에서 JS 거르기는
+ * 하지 않는다(거르기는 훑기 도우미의 accept 가 맡는다).
+ */
 export function queryCandidates(
   db: Database,
-  batchSize: number,
+  pageSize: number,
+  cursor: ScanCursor | null,
   nodeIds?: readonly number[],
 ): CandidateRow[] {
   if (nodeIds !== undefined && nodeIds.length === 0) return [];
   const placeholders = PERSON_LINK_CANDIDATE_SOURCE_TYPES.map(() => "?").join(",");
   const nodeFilter =
     nodeIds !== undefined ? `AND kn.id IN (${nodeIds.map(() => "?").join(",")})` : "";
-  return db
+  const cursorFilter =
+    cursor !== null
+      ? "AND (kn.created_at > ? OR (kn.created_at = ? AND kn.id > ?))"
+      : "";
+  const cursorArgs =
+    cursor !== null ? [String(cursor.sortValue), String(cursor.sortValue), cursor.id] : [];
+  const rows = db
     .prepare(
-      `SELECT kn.id, kn.content, kn.metadata_json
+      `SELECT kn.id, kn.content, kn.metadata_json, kn.created_at AS sort_value
          FROM knowledge_nodes kn
         WHERE kn.source_type IN (${placeholders})
           AND ${cleanupEligibleNodeSql("kn.id")}
@@ -223,14 +247,22 @@ export function queryCandidates(
           AND (kn.metadata_json ->> '$.personLinkInferred' IS NULL
                OR kn.metadata_json ->> '$.personLinkInferred' != 1)
           ${nodeFilter}
+          ${cursorFilter}
         ORDER BY kn.created_at ASC, kn.id ASC
         LIMIT ?`,
     )
     .all(
       ...PERSON_LINK_CANDIDATE_SOURCE_TYPES,
       ...(nodeIds ?? []),
-      batchSize,
-    ) as CandidateRow[];
+      ...cursorArgs,
+      pageSize,
+    ) as Array<{ id: number; content: string; metadata_json: string; sort_value: string }>;
+  return rows.map((r) => ({
+    id: r.id,
+    content: r.content,
+    metadata_json: r.metadata_json,
+    sortValue: r.sort_value,
+  }));
 }
 
 export function readPersonCandidates(metadataJson: string): string[] {

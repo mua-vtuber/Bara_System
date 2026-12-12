@@ -8,7 +8,7 @@
  *   - ExtractInput·ExtractedItem·ExtractionStoreResult·ExtractorOptions — 외부 타입 4개.
  *   - ExtractionLineage·ExtractionPlacement — 추출 자식이 붙는 곳(계보 또는 직접 출처, WP-B1-20T).
  *   - buildChildMetadata — 호출자 metadata + extractor 고유 키 머지(protectUntil 포함).
- *   - normalizeExtractedPersonCandidates — LLM 사람 후보 이름 정리(공백·중복 제거).
+ *   - normalizeExtractedPersonCandidates — LLM 사람 후보 이름 정리(막힌 이름·사람 아닌 이름·중복 제거).
  */
 
 import type { MemoryType } from "../types.ts";
@@ -16,9 +16,19 @@ import type { LlmProvider } from "../../llm/provider-registry.ts";
 import type { Provenance } from "../provenance-vocabulary.ts";
 import type { NodeProvenance, NodeSourceRef } from "../node-sources/source-ref.ts";
 import { extractProtectUntil } from "../protect-until.ts";
-import type { ExtractionContext } from "../extraction-context.ts";
+import {
+  NON_PERSON_NAME_SUFFIXES,
+  PERSON_NAME_MAX_CHARS,
+  normalizePersonNameForPolicy,
+  type ExtractionContext,
+} from "../extraction-context.ts";
 import { inheritSharedMemoryForDerived, readSharedMemory } from "../shared-memory-contract.ts";
 import { withoutExtractionRecord } from "../../db/store-internal/extraction-state-sql.ts";
+import { REGEX_METADATA_KEYS } from "../regex-l0/score-decision.ts";
+import { CONFLICT_DISMISSALS_METADATA_KEY } from "../conflict-dismissal.ts";
+import { CONFLICT_SCAN_METADATA_KEY } from "../conflict-scan-targets.ts";
+import { CONFLICT_SCAN_SKIP_METADATA_KEY } from "../conflict-scan-skip.ts";
+import { DERIVED_RULE_METADATA_KEY, DERIVED_RULE_VERSION } from "../derived-node.ts";
 
 // ── 외부 타입 ────────────────────────────────────────────────────────────
 
@@ -105,8 +115,11 @@ export interface ExtractionStoreResult {
    * 아닌 항목(빈 값을 기본값으로 채우지 않고 버린다), 응답 안 중복, 원문 재진술 1건.
    */
   filteredOutCount: number;
-  /** 생성된 supersedes 엣지 수 (conflict 검출). */
-  conflictsDetected: number;
+  /**
+   * 이번 저장이 새로 만든 노드 중 저장 뒤 충돌 검사 대기열에 들어간 수(enqueue 결과 queued).
+   * 저장 단계는 충돌을 판정하지 않는다 — 판정·엣지는 대기열 처리가 나중에 한다(작업 C-3c, 설계 16.10.3).
+   */
+  conflictScanQueued: number;
   /** 디버깅용 LLM 원본 응답 (긴 경우 잘림). */
   llmRawResponse: string;
   /** LLM 추출 항목 (필터링 후). 봇이 사용자에게 요약할 때 사용. */
@@ -214,6 +227,15 @@ export function extractedChildProvenance(
  * 부모의 추출 기록(extracted·extractedTo)도 옮기지 않는다 — 부모의 상태이고, 자식에
  * 남으면 가시성·무효화가 그 목록을 이 자식이 만든 파생 기억으로 읽는다. 백필은 편집으로
  * 추출 대기가 된 원문(extracted = 0)이나 자식이 모두 무효화된 원문의 metadata 를 넘긴다.
+ *
+ * 정규식 조각만의 칸(REGEX_METADATA_KEYS — 점수·검토 표시 등)도 옮기지 않는다(2026-12-08 단계 B 설계
+ * 2.3). 저장 종류(inputKind)는 원본의 성질이라 그대로 물려받는다(설계 2.5).
+ *
+ * 원본의 "충돌 아님" 기록(conflictDismissals)도 옮기지 않는다(2026-12-08 단계 C 16.2, 판정 R22) — 그 기록은 원본 id 와
+ * 원본 본문 해시로 매긴 원본의 상태라, 자식에 붙으면 자식이 남의 기록을 들고 다니게 된다.
+ *
+ * 자식에는 지금 파생물 규칙 판(DERIVED_RULE_METADATA_KEY)을 적는다(2026-12-08 단계 F 설계 3.2) — 이 칸이 없거나 값이
+ * 작은 문장은 파생물 다시 만들기 도구가 옛 규칙 파생물로 본다. 부모에게서 물려받은 값이 있어도 자식의 값으로 덮는다.
  */
 export function buildChildMetadata(
   item: { content: string; memoryType: string; importance: number },
@@ -221,9 +243,16 @@ export function buildChildMetadata(
   llmName: string,
 ): Record<string, unknown> {
   const protectUntil = extractProtectUntil(item.content);
+  const inherited = withoutExtractionRecord(input.metadata ?? {});
+  for (const key of REGEX_METADATA_KEYS) delete inherited[key];
+  delete inherited[CONFLICT_DISMISSALS_METADATA_KEY];
+  // 충돌 검사 표지·대상 아님 표시는 그 노드의 검사 결과다 — 자식은 자기 본문으로 따로 검사받는다(작업 Cx2).
+  delete inherited[CONFLICT_SCAN_METADATA_KEY];
+  delete inherited[CONFLICT_SCAN_SKIP_METADATA_KEY];
   return {
-    ...withoutExtractionRecord(input.metadata ?? {}),
+    ...inherited,
     source: "llm_extract",
+    [DERIVED_RULE_METADATA_KEY]: DERIVED_RULE_VERSION,
     ...(input.metadata?.sharedMemory !== undefined ? {
       sharedMemory: inheritSharedMemoryForDerived(readSharedMemory(input.metadata), {
         revision: 0, assertionKind: "ai_inference",
@@ -238,17 +267,27 @@ export function buildChildMetadata(
 /**
  * LLM 이 낸 사람 후보 이름을 노드 metadata 에 남길 안전한 배열로 정리한다.
  * 이 값은 사람 row 생성 권한이 아니라, 후속 데이터 정리 AI 가 기존 personId 연결을
- * 검토할 때 쓰는 후보 텍스트다. 공백·중복만 제거하고 의미 판단은 하지 않는다.
+ * 검토할 때 쓰는 후보 텍스트다.
+ *
+ * 거름 순서(2026-12-08 단계 B 설계 4.3): 문자열 아님 → trim 후 빈 값 → 막힌 이름
+ * (blocked, personBlockSetOf 결과 — 자기지시어·프로젝트명·확정 사람) → 숫자 포함 →
+ * PERSON_NAME_MAX_CHARS 초과 → NON_PERSON_NAME_SUFFIXES 로 끝남 → 중복. 하나라도 걸리면 버린다.
  */
 export function normalizeExtractedPersonCandidates(
   person: readonly unknown[] | undefined,
+  blocked: ReadonlySet<string>,
 ): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of person ?? []) {
     if (typeof raw !== "string") continue;
     const name = raw.trim();
-    if (!name || seen.has(name)) continue;
+    if (!name) continue;
+    if (blocked.has(normalizePersonNameForPolicy(name))) continue;
+    if (/\d/.test(name)) continue;
+    if (name.length > PERSON_NAME_MAX_CHARS) continue;
+    if (NON_PERSON_NAME_SUFFIXES.some((suffix) => name.endsWith(suffix))) continue;
+    if (seen.has(name)) continue;
     seen.add(name);
     out.push(name);
   }

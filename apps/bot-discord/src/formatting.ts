@@ -20,6 +20,17 @@ function shortId(id: number): string {
   return `#${id}`;
 }
 
+/**
+ * 검색 결과 한 줄의 점수 표시. score 는 그 줄의 순서를 정한 값이다.
+ * 리랭커가 채점한 응답에서 검색기 자리만 지킨 이미지 줄(positionPreserved)은 score 가 없으므로
+ * 그렇다고 적는다. 둘 다 없는 줄은 서버 응답 계약이 깨진 것이라 노드 번호를 적은 오류로 멈춘다.
+ */
+function scoreLabel(r: SearchResult): string {
+  if (r.score !== undefined) return `점수 ${r.score.toFixed(2)}`;
+  if (r.positionPreserved === true) return "점수 없음(이미지 자리 유지)";
+  throw new Error(`검색 결과 ${shortId(r.id)} 에 score 도 positionPreserved 도 없음 — /search 응답 계약 위반`);
+}
+
 function shortContent(text: string, maxChars = 200): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
   if (oneLine.length <= maxChars) return oneLine;
@@ -41,7 +52,7 @@ export function formatSearchResults(
     if (r.confidence < 0.6) tags.push("[미확인]");
     const tagStr = tags.length ? ` ${tags.join(" ")}` : "";
     const sources = r.sources.length ? ` (${r.sources.join("+")})` : "";
-    return `[${i + 1}] ${shortId(r.id)} 점수 ${r.score.toFixed(2)}${sources}${tagStr}\n    ${shortContent(r.content)}`;
+    return `[${i + 1}] ${shortId(r.id)} ${scoreLabel(r)}${sources}${tagStr}\n    ${shortContent(r.content)}`;
   });
 
   return [header, ...lines].join("\n");
@@ -108,7 +119,7 @@ export function formatStats(s: {
  * Format hints used elsewhere:
  *   ✨   — a new node was stored (this item became memory #N)
  *   🔁   — dedup detected; only a mention bump happened (no new id to show)
- *   ↳    — non-storage notes (filtered out, conflicts detected)
+ *   ↳    — non-storage notes (filtered out, queued for conflict check)
  */
 export function formatExtractionResult(
   result: ExtractFromTextResult,
@@ -154,8 +165,9 @@ export function formatExtractionResult(
   if (result.filteredOut > 0) {
     notes.push(`↳ importance 하한 미달로 버린 항목: ${result.filteredOut}개`);
   }
-  if (result.conflicts > 0) {
-    notes.push(`↳ 충돌(supersedes) 감지: ${result.conflicts}건`);
+  // 저장 뒤 충돌 검사 대기열에 넣은 수 — 충돌을 찾았다는 뜻이 아니다(판정은 응답 뒤에 돈다).
+  if (result.conflictScanQueued > 0) {
+    notes.push(`↳ 충돌 검사 대기: ${result.conflictScanQueued}건 (결과는 나중에 기억 상세에서 확인)`);
   }
 
   return [header, ...itemLines, ...notes].join("\n");

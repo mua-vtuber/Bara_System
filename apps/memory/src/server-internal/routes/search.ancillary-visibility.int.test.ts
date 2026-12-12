@@ -9,6 +9,7 @@
  *     나오지 않는다.
  * mock 0 — 행은 요약·엔티티·개념 배선이 실제로 쓰는 store 쓰기 함수로 만든다(데이터 fixture).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -52,6 +53,7 @@ beforeEach(async () => {
   const db = openMemoryDatabase(":memory:", { embeddingDim: embedder.dimension });
   const store = new SqliteMemoryStore(db, embedder);
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
   };
   const tokens = new SseTokenStore(join(dir, "tokens.json"));
@@ -87,6 +89,8 @@ interface SearchItem {
   captions?: { user: string | null; auto: string | null };
   chunkSummary?: { summaryText: string } | null;
   relationSummaries?: Array<{ summaryId: string }>;
+  /** index 줄에 접힌 맞은 파생물(단계 E 설계 3.3). */
+  matchedVia?: Array<{ kind: string; id: number; excerpt: string }>;
 }
 interface SearchOutput {
   results: SearchItem[];
@@ -229,7 +233,11 @@ describe("응답과 무관한 비활성 노드는 부가 출력을 끄지 않는
     }
     for (const [, output] of await searchBoth(queries[2]!)) expect(item(output, image).captions?.auto).toBe("랙 세 개가 놓인 서버실");
     for (const [, output] of await searchBoth(queries[3]!)) expect((output.entityHits ?? []).map((e) => e.id)).toContain(rack.id);
-    for (const [, output] of await searchBoth(queries[4]!)) expect(item(output, c1!).oneLine).toBe("장애 알림 경로 요약");
+    // 단계 E(E1a)부터 index 는 청크를 문서 원본 한 줄로 접는다 — 줄은 문서 노드이고 맞은 청크는 matchedVia 에 있다.
+    for (const [, output] of await searchBoth(queries[4]!)) {
+      expect(output.results.map((r) => r.id)).not.toContain(c1!);
+      expect((item(output, doc.nodeId).matchedVia ?? []).map((v) => v.id)).toContain(c1!);
+    }
     for (const [, output] of await searchBoth(queries[5]!)) expect(output.results.map((r) => r.id)).toContain(raw);
 
     const unrelated = await h.store.addNode({ content: "제타 프로젝트의 오래된 회의 메모", project_id: "zeta" });
@@ -362,8 +370,13 @@ describe("출처가 제외된 항목만 빠진다(완료 기준 2·3·4·5)", ()
     for (const [channel, output] of await searchBoth(full)) {
       expect({ channel, summary: item(output, chunk!).chunkSummary?.summaryText }).toEqual({ channel, summary: "백업 확인과 암호 보관 요약" });
     }
+    // 단계 E(E1a)부터 index 는 청크를 문서 원본 한 줄로 접는다. 줄은 문서 노드라 oneLine 은 원본 본문(제목)이고,
+    // 청크 요약은 원본의 것이 아니라 index 에 실리지 않는다(설계 3.3 — matchedVia 발췌는 요약이 아니라 청크 본문).
     for (const [channel, output] of await searchBoth(index)) {
-      expect({ channel, oneLine: item(output, chunk!).oneLine }).toEqual({ channel, oneLine: "백업 확인과 암호 보관 요약" });
+      expect({ channel, oneLine: item(output, doc.nodeId).oneLine }).toEqual({ channel, oneLine: "점검 문서" });
+      // 청크와 그 추출 문장(추출 문장 → 청크 → 문서 두 걸음)이 모두 이 줄로 접힌다.
+      expect((item(output, doc.nodeId).matchedVia ?? []).map((v) => v.id)).toContain(chunk!);
+      expect(JSON.stringify(output)).not.toContain("암호 보관");
     }
     await retract(retractedAtom);
     for (const [channel, output] of await searchBoth(full)) {
@@ -372,8 +385,8 @@ describe("출처가 제외된 항목만 빠진다(완료 기준 2·3·4·5)", ()
       expect(JSON.stringify(output)).not.toContain("암호 보관");
     }
     for (const [channel, output] of await searchBoth(index)) {
-      expect({ channel, oneLine: item(output, chunk!).oneLine }).toEqual({ channel, oneLine: "점검 문서의 단락은 백업 확인 절차를 설명한다." });
-      expect({ channel, omitted: output.omittedAncillary }).toEqual({ channel, omitted: ["summaries"] });
+      expect({ channel, oneLine: item(output, doc.nodeId).oneLine }).toEqual({ channel, oneLine: "점검 문서" });
+      expect((item(output, doc.nodeId).matchedVia ?? []).map((v) => v.excerpt)).toContain("점검 문서의 단락은 백업 확인 절차를 설명한다.");
       expect(JSON.stringify(output)).not.toContain("암호 보관");
     }
   });

@@ -20,6 +20,7 @@
  * — LlmClient 인터페이스 가짜 구현이 아니라 진짜 HTTP 통로 (server.test.ts 선례 정합).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -45,6 +46,7 @@ import { MemoryExtractor } from "../../memory/extractor.ts";
 import { OllamaClient } from "../../llm/ollama-client.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 // builtin yaml 의 실제 경로 (regex-l0 디렉토리 기준 — extractor.test.ts 선례 정합).
 const regexL0Dir = fileURLToPath(new URL("../../memory/regex-l0/", import.meta.url));
@@ -135,6 +137,7 @@ describe("POST /memories — regex L0 단계 (옛 흐름 / path B)", () => {
     const retriever = new HybridRetriever(store, embedder);
     const assembler = new ContextAssembler();
     const app = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever,
       assembler,
@@ -150,20 +153,23 @@ describe("POST /memories — regex L0 단계 (옛 흐름 / path B)", () => {
 
   test("(a) 점수 ≥5 입력 → auto_store atomic 노드 polarity 채움 + merged_into + raw 보존", async () => {
     h = makeHarness({ regexEnabled: true, withRegexL0: true });
+    // 조각은 문장 단위다. 한 문장짜리 메모는 원문과 같아 조각을 만들지 않으므로
+    // 두 문장 입력으로 둘째 문장만 조각이 되는지 본다.
     // "앞으로(+3) + 확정(+3)" booster + decision 양식(base 3) = 9 → auto_store.
-    const r = await postMemory(h, { content: "앞으로 디스코드 봇 자동 추출 끄기로 확정" });
+    const r = await postMemory(h, { content: "회의 메모를 정리했다. 앞으로 디스코드 봇 자동 추출 끄기로 확정" });
     expect(r.status).toBe(201);
 
     // raw 노드는 항상 보존.
     const raw = await h.store.getNode(r.id);
     expect(raw).not.toBeNull();
-    expect(raw!.content).toBe("앞으로 디스코드 봇 자동 추출 끄기로 확정");
+    expect(raw!.content).toBe("회의 메모를 정리했다. 앞으로 디스코드 봇 자동 추출 끄기로 확정");
 
     // regex atomic 자식 — auto_store 1개 이상, polarity 칸 채움, source=regex.
     const children = await childrenMergedInto(h.store, r.id);
     const autoStored = children.filter((c) => c.metadata.source === "regex" && c.metadata.auto_stored === true);
     expect(autoStored.length).toBeGreaterThanOrEqual(1);
     const child = autoStored[0]!;
+    expect(child.content).toBe("앞으로 디스코드 봇 자동 추출 끄기로 확정");
     expect(child.polarity).toBe("positive"); // decision 양식 default polarity
     expect(child.metadata.regex_score).toBeGreaterThanOrEqual(5);
     expect(child.metadata.pending_review).toBeUndefined();
@@ -174,7 +180,7 @@ describe("POST /memories — regex L0 단계 (옛 흐름 / path B)", () => {
   test("(b) 점수 3~4 입력 → pending_review atomic 노드 저장 + merged_into", async () => {
     h = makeHarness({ regexEnabled: true, withRegexL0: true });
     // decision 양식 단독(base 3) + booster 0 = 3 → pending_review.
-    const r = await postMemory(h, { content: "RRF 합산 방식을 채택했어" });
+    const r = await postMemory(h, { content: "회의 메모를 정리했다. RRF 합산 방식을 채택했어" });
     expect(r.status).toBe(201);
 
     const children = await childrenMergedInto(h.store, r.id);
@@ -203,7 +209,7 @@ describe("POST /memories — regex L0 단계 (옛 흐름 / path B)", () => {
 
   test("(d-1) settings regex off → 옛 흐름 (regex atomic 0)", async () => {
     h = makeHarness({ regexEnabled: false, withRegexL0: true });
-    const r = await postMemory(h, { content: "앞으로 디스코드 봇 자동 추출 끄기로 확정" });
+    const r = await postMemory(h, { content: "회의 메모를 정리했다. 앞으로 디스코드 봇 자동 추출 끄기로 확정" });
     expect(r.status).toBe(201);
     const children = await childrenMergedInto(h.store, r.id);
     expect(children.filter((c) => c.metadata.source === "regex").length).toBe(0);
@@ -211,23 +217,28 @@ describe("POST /memories — regex L0 단계 (옛 흐름 / path B)", () => {
 
   test("(d-2) deps.regexL0 미주입 → 옛 흐름 (regex atomic 0)", async () => {
     h = makeHarness({ regexEnabled: true, withRegexL0: false });
-    const r = await postMemory(h, { content: "앞으로 디스코드 봇 자동 추출 끄기로 확정" });
+    const r = await postMemory(h, { content: "회의 메모를 정리했다. 앞으로 디스코드 봇 자동 추출 끄기로 확정" });
     expect(r.status).toBe(201);
     const children = await childrenMergedInto(h.store, r.id);
     expect(children.filter((c) => c.metadata.source === "regex").length).toBe(0);
   });
 
-  test("(d-3) getSettings 미주입 → 옛 흐름 (regex atomic 0, 기존 동작 보존)", async () => {
+  // Bx1 — 예전에는 배선이 없으면 정규식 단계만 꺼진 채 저장됐다(201, 조각 0). 이제 POST /memories 는 설정
+  // extractor.aiRecords.decompose 를 모르면 아무것도 쓰지 않고 503 으로 멈춘다.
+  test("(d-3) getSettings 미주입 → 503, 원문도 조각도 쓰지 않는다", async () => {
     const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     const store = new SqliteMemoryStore(db, embedder);
     const retriever = new HybridRetriever(store, embedder);
     const assembler = new ContextAssembler();
-    const app = buildMemoryApi({ store, retriever, assembler, regexL0: makeKoRegexL0() });
-    const local: Harness = { app, db, store };
-    const r = await postMemory(local, { content: "앞으로 디스코드 봇 자동 추출 끄기로 확정" });
-    expect(r.status).toBe(201);
-    const children = await childrenMergedInto(store, r.id);
-    expect(children.filter((c) => c.metadata.source === "regex").length).toBe(0);
+    const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, regexL0: makeKoRegexL0() });
+    const res = await app.request("/memories", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "회의 메모를 정리했다. 앞으로 디스코드 봇 자동 추출 끄기로 확정" }),
+    });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain("extractor.aiRecords.decompose");
+    expect((db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n).toBe(0);
     db.close();
   });
 });
@@ -275,11 +286,12 @@ describe("POST /memories — immediate 분기 + regex 공존 (path A / 사용자
       baseUrl: `http://127.0.0.1:${ollamaServer.port}`,
       model: "fake-extractor-model",
     });
-    const extractor = new MemoryExtractor(llm, store, embedder, {
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder),
       duplicateSim: 0.999,
       minImportance: 0,
     });
     app = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever,
       assembler,
@@ -302,7 +314,7 @@ describe("POST /memories — immediate 분기 + regex 공존 (path A / 사용자
 
     // 2026-06-02 Q2 — short-text-gate 통과 형태 입력. 이 테스트 의도는 "LLM 추출이
     // 실제로 가서 atomic 을 만들고, regex atomic 과 같은 raw 에 공존한다"이므로 입력이
-    // LLM 호출까지 도달해야 한다. 옛 입력("앞으로 디스코드 봇 자동 추출 끄기로 확정",
+    // LLM 호출까지 도달해야 한다. 옛 입력("회의 메모를 정리했다. 앞으로 디스코드 봇 자동 추출 끄기로 확정",
     // 19자·절 접속어미 없음·단일 종결)은 shouldSkipExtraction 게이트에 걸려 LLM 호출
     // 전 스킵돼(callCount=0) 공존 검증의 전제가 무너졌다. 인과 절("시끄러워서")을 더해
     // hasClauseConnector=true 로 게이트를 통과시킨다. regex 점수의 핵심 어휘(앞으로/
@@ -311,7 +323,7 @@ describe("POST /memories — immediate 분기 + regex 공존 (path A / 사용자
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        content: "앞으로 디스코드 봇 자동 추출이 시끄러워서 끄기로 확정",
+        content: "회의 메모를 정리했다. 앞으로 디스코드 봇 자동 추출이 시끄러워서 끄기로 확정",
       }),
     });
     expect(res.status).toBe(201);

@@ -13,6 +13,7 @@
  *  - 분류만 바꾸는 PATCH 는 임베딩을 다시 계산하지 않고 'node-edited' 신호도 보내지 않는다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { TEST_EXTRACTION_BACKFILL_RETRY } from "../../test-utils/backfill-retry.ts";
 import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -33,6 +34,9 @@ import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import { buildMemoryApi } from "../../server.ts";
 import { saveTextInput, type SaveTextChunkingSettings } from "../save-input.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
+import { conflictCheckDisabledWarning } from "../../memory/conflict-scan-queue.ts";
+import { CONFLICT_JUDGE_DISABLED_BY_PROVIDER_NONE } from "../conflict-scan-wiring.ts";
 
 const EXTRACTION_MODEL = "extraction-fixture";
 const AUTHOR = "owner";
@@ -122,13 +126,17 @@ function makeHarness(chunking?: SaveTextChunkingSettings): Harness {
   const llm = startLoopbackLlm();
   // 중복 흡수는 같은 문장(유사도 1)만 — 백필에서 문장 사실이 자기 원문(두 문장 전체)에
   // 흡수되지 않게 해, 흡수 여부를 철회된 옛 자식 하나로만 가른다.
+  // 운영 조립처럼 추출기와 편집 라우트가 같은 대기열을 쓴다(판정 R84). 판정기는 꺼져 있어 판정 호출·배경 작업이 없고,
+  // 이 시험이 고치는 글(여러 문장 사람 메모·긴 글)은 검사 대상이 아니라 편집 응답 경고가 생기지 않는다.
+  const conflictScan = createTestConflictScan(store, embedder);
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: `http://127.0.0.1:${llm.server.port}`, model: EXTRACTION_MODEL }),
-    store, embedder, { duplicateSim: 0.999, minImportance: 0 },
+    store, embedder, { conflictScan, duplicateSim: 0.999, minImportance: 0 },
   );
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
-    getSettings: () => settings,
+    getSettings: () => settings, conflictScan,
   });
   const h = { app, db, store, llm, extractor, settings };
   harnesses.push(h);
@@ -143,6 +151,7 @@ function extractionItem(content: string) {
 async function saveExtracted(h: Harness, content: string, extraMetadata?: Record<string, unknown>) {
   h.llm.items = [extractionItem(KEPT_FACT)];
   const saved = await saveTextInput(h.store, {
+    aiRecordsDecompose: false,
     content, source: "discord", author: AUTHOR, force: true, extraMetadata,
     extractor: h.extractor, extractorSettings: h.settings.llm.extractor,
   });
@@ -153,6 +162,7 @@ async function saveExtracted(h: Harness, content: string, extraMetadata?: Record
 
 async function saveLong(h: Harness) {
   const saved = await saveTextInput(h.store, {
+    aiRecordsDecompose: false,
     content: LONG_PARAGRAPHS.join("\n\n"), source: "test", author: AUTHOR, force: true, chunking: PARAGRAPH_CHUNKING,
   });
   expect(saved.chunkNodeIds).toHaveLength(LONG_PARAGRAPHS.length);
@@ -180,7 +190,7 @@ function totalChanges(db: Database): number {
 }
 
 async function runBackfill(h: Harness): Promise<BackfillCycleSummary> {
-  const handle = startBackfillScheduler(h.extractor, h.store, { intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
+  const handle = startBackfillScheduler(h.extractor, h.store, { aiRecordsDecompose: () => false, intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
   try {
     return await handle.tickNow();
   } finally {
@@ -216,7 +226,7 @@ describe("태그만 바꾼 편집", () => {
     expect(childState.invalidatedBy).toBeUndefined();
     await expectVisible(h, [origin, child], true);
     expect(await candidateIds(h)).not.toContain(origin);
-    expect(h.store.nodeRepo.isBackfillCandidateEligible(origin)).toBe(false);
+    expect(h.store.nodeRepo.isBackfillCandidateEligible(origin, { excludeAiAuthored: false })).toBe(false);
   });
 });
 
@@ -234,7 +244,7 @@ describe("본문 주장을 바꾼 편집", () => {
     expect(pending.metadata.extracted).toBe(0);
     expect(pending.metadata).not.toHaveProperty("extractedTo");
     expect(await candidateIds(h)).toEqual([origin]);
-    expect(h.store.nodeRepo.isBackfillCandidateEligible(origin)).toBe(true);
+    expect(h.store.nodeRepo.isBackfillCandidateEligible(origin, { excludeAiAuthored: false })).toBe(true);
 
     h.llm.items = [extractionItem(KEPT_FACT), extractionItem(NEW_FACT)];
     const summary = await runBackfill(h);
@@ -319,7 +329,8 @@ describe("긴 글 편집의 재청크", () => {
 
     const edited = await patchJson(h, `/memories/${origin}`, { content: SHORTENED });
     expect(edited.status).toBe(200);
-    expect(edited.body.warnings).toEqual([]);
+    // 한 문장으로 줄어 충돌 검사 대상(single_claim)이 됐는데 판정기가 꺼져 있다 — 편집 응답이 그 사실을 알린다(C-3c).
+    expect(edited.body.warnings).toEqual([conflictCheckDisabledWarning(CONFLICT_JUDGE_DISABLED_BY_PROVIDER_NONE)]);
     for (const id of chunks) {
       expect((await h.store.getNode(id))!.metadata.sharedMemory).toMatchObject({ status: "retracted", invalidatedBy: origin });
     }
@@ -334,7 +345,7 @@ describe("분류만 바꾸는 PATCH (PS-1)", () => {
     const h = makeHarness();
     const trigger = startAutoCleanupTrigger({ store: h.store, throttleMs: 0, enabled: () => false });
     h.store.setAutoCleanupTrigger(trigger);
-    const saved = await saveTextInput(h.store, { content: "분류를 바꿀 짧은 메모다.", source: "test", author: AUTHOR, force: true });
+    const saved = await saveTextInput(h.store, { aiRecordsDecompose: false, content: "분류를 바꿀 짧은 메모다.", source: "test", author: AUTHOR, force: true });
     const id = saved.originNodeId!;
     const vectorBefore = await h.store.getVectorById(id);
     const emitted = spyOn(trigger, "emit");

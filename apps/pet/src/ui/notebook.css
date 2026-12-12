@@ -228,6 +228,7 @@
 .notebook-status:empty { display: none; }
 .notebook-status[data-kind=error] { color: var(--danger); }
 .notebook-status[data-kind=success] { color: var(--success); }
+.notebook-status[data-kind=warning] { color: var(--warning); }
 .notebook-footer { display: flex; flex: none; min-width: 0; gap: 9px; padding-top: 12px; border-top: 1px solid var(--line); }
 .notebook-footer .button { flex: 1; min-width: 0; font-size: 15px; padding: 10px 6px; }
 @media (max-width: 420px) {

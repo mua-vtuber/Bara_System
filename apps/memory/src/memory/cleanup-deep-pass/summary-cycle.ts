@@ -63,7 +63,6 @@ import {
   summaryFingerprint,
 } from "./stage-fingerprint.ts";
 import {
-  filterCandidatesByLedger,
   recordStageDeterministicFailure,
   recordStageRetryable,
   recordStageSuccess,
@@ -227,10 +226,15 @@ export async function runSummaryCycle(
   };
 
   // ── 1. 후보 조회(청크요약 멱등 제외 포함) ─────────────────────────────────
+  // infer 가 있으면 결과 원장 2차 제외(summary stage — completed_noop·terminal·재시도 대기 청크 제외,
+  // spec 4.A-3 이중 안전벨트)를 후보 조회 안에서 쪽마다 건다(자르기 전에 거름 — 앞쪽 청크가 매번 걸러져
+  // 뒤쪽 청크가 영영 후보가 못 되는 막힘을 막는다). fallback 경로(infer=null)는 이 원장을 안 탄다 —
+  // 실행층을 소비하지 않는 첫 문단 fallback 은 그 자체 chunk_summaries 멱등으로 충분.
   const candidates = findChunkSummaryCandidates(
     deps.db,
     deps.atomicThreshold,
     deps.batchSize,
+    deps.infer === null ? undefined : { stageVersion: deps.stageVersion },
   );
   if (candidates.length === 0) {
     return summary;
@@ -250,21 +254,9 @@ export async function runSummaryCycle(
   }
 
   // ── 2-A. infer 가용 — 호출 묶음 단위 통합 호출 ───────────────────────────
-  // 결과 원장 2차 제외(summary stage) — chunk_summaries 존재 멱등(candidate query)에 더해,
-  // completed_noop·terminal·재시도 대기 청크를 뺀다(spec 4.A-3 이중 안전벨트). 파싱·구조는
-  // 청크(summary) 대상 기준이다. relation_discovery 는 그 청크 묶음 호출 안에서 함께 돌아 같은
-  // 청크 멱등을 따른다(같은 문서 기존 쌍 중복은 저장 직전 차단). fallback 경로(infer=null)는 이 원장을 안 탄다 —
-  // 실행층을 소비하지 않는 첫 문단 fallback 은 그 자체 chunk_summaries 멱등으로 충분.
-  const llmCandidates = filterCandidatesByLedger(
-    deps.db,
-    "summary",
-    candidates.map((c) => ({
-      ...c,
-      targetKey: String(c.chunkId),
-      inputFingerprint: summaryFingerprint({ chunkContent: c.content, atomics: c.atomics }),
-      stageVersion: deps.stageVersion,
-    })),
-  );
+  // 파싱·구조는 청크(summary) 대상 기준이다. relation_discovery 는 그 청크 묶음 호출 안에서 함께 돌아
+  // 같은 청크 멱등을 따른다(같은 문서 기존 쌍 중복은 저장 직전 차단).
+  const llmCandidates = candidates;
   if (llmCandidates.length === 0) {
     logCycle(logPrefix, candidates.length, summary);
     return summary;
@@ -504,26 +496,11 @@ export function detectSummaryDryRun(deps: {
   /** 호출당 입력 상한 — 실제 사이클과 같은 묶음 나누기로 추정한다(상한 초과 청크는 호출 0 이라 뺀다). */
   perCallInputCap: number;
 }): { candidatesFound: number; estimatedInputTokens: number } {
-  const candidates = findChunkSummaryCandidates(
+  const llmCandidates = findChunkSummaryCandidates(
     deps.db,
     deps.atomicThreshold,
     deps.batchSize,
-  );
-  if (candidates.length === 0) {
-    return { candidatesFound: 0, estimatedInputTokens: 0 };
-  }
-  const llmCandidates = filterCandidatesByLedger(
-    deps.db,
-    "summary",
-    candidates.map((c) => ({
-      ...c,
-      targetKey: String(c.chunkId),
-      inputFingerprint: summaryFingerprint({
-        chunkContent: c.content,
-        atomics: c.atomics,
-      }),
-      stageVersion: deps.stageVersion,
-    })),
+    { stageVersion: deps.stageVersion },
   );
   if (llmCandidates.length === 0) {
     return { candidatesFound: 0, estimatedInputTokens: 0 };

@@ -1,4 +1,4 @@
-import { INPUT_MAX_CHARS, QUESTION_MAX_CHARS, type AnswerOutcome, type Feedback, type SaveClassification } from "../shared/contracts.ts";
+import { INPUT_MAX_CHARS, QUESTION_MAX_CHARS, type AnswerOutcome, type DuplicateInfo, type Feedback, type SaveClassification } from "../shared/contracts.ts";
 import { messages } from "./messages.ts";
 import type { Draft } from "./state.ts";
 
@@ -120,6 +120,66 @@ export function openedMemoryInitialStatus(feedback: Feedback): string | undefine
 export function errorFeedback(id: string, mode: QuickMode, detail: string, requestId?: string, audience?: string): Feedback {
   return { id, kind: "error", mode, summary: messages.feedback.error,
     detail: limitBytes(detail, 28_000), ...(requestId ? { requestId } : {}), ...(audience ? { audience } : {}) };
+}
+
+/** The longest excerpt a `duplicate` feedback carries, in bytes: the host refuses a longer one
+ * (`src-tauri/src/feedback.rs` `DUPLICATE_EXCERPT_MAX_BYTES`). The server's excerpt is far shorter. */
+const DUPLICATE_EXCERPT_MAX_BYTES = 2_000;
+
+/** A memo the server refused as a near duplicate. Not an error: the bubble and the result screen offer "그래도 저장".
+ * The memo itself is not carried: the quick strip keeps it (`DuplicateRecord`) and is the one that sends it again. */
+export function duplicateFeedback(id: string, info: DuplicateInfo, requestId: string, audience: string): Feedback {
+  const duplicate = { existingId: info.existingId, similarity: info.similarity, excerpt: limitBytes(info.excerpt, DUPLICATE_EXCERPT_MAX_BYTES) };
+  return { id, kind: "duplicate", mode: "input", summary: messages.feedback.duplicateSummary,
+    detail: duplicateText(duplicate), requestId, ...(audience ? { audience } : {}), duplicate };
+}
+/** The similar memory as one line: number, similarity to two decimals, the server's excerpt as it came. */
+export function duplicateText(info: DuplicateInfo): string {
+  return messages.feedback.duplicateDetail(info.existingId, info.similarity, info.excerpt);
+}
+
+/** "그래도 저장" travels between windows through `localStorage`, the way drafts already do (ruling R77): the bubble
+ * and the result screen have no right to save, so they only leave a request, and the quick strip, which keeps the
+ * refused memo, sends it again under a new request id with `force`. */
+export const DUPLICATE_RECORD_KEY = "bara.pet.duplicate.v1";
+export const FORCE_SAVE_REQUEST_KEY = "bara.pet.force-save.v1";
+/** How long a "그래도 저장" request waits for the quick strip to take it before the sender says it did not. */
+export const FORCE_SAVE_CLAIM_TIMEOUT_MS = 5_000;
+/** The refused memo, kept by the quick strip under the id of the feedback that offered "그래도 저장". */
+export interface DuplicateRecord { feedbackId: string; requestId: string; content: string; audience: string }
+/** A window asks the quick strip to send the memo behind feedback `feedbackId` again; `token` names this one ask. */
+export interface ForceSaveRequest { feedbackId: string; token: string }
+
+const isRecordOf = (value: unknown, keys: readonly string[]): value is Record<string, string> =>
+  !!value && typeof value === "object" && !Array.isArray(value) && keys.every(key => typeof (value as Record<string, unknown>)[key] === "string" && (value as Record<string, string>)[key] !== "");
+/** The stored record, or null when there is none. A stored value of another shape throws: it is never read as "none". */
+export function parseDuplicateRecord(raw: string | null): DuplicateRecord | null {
+  if (raw === null) return null;
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error(messages.feedback.duplicateRecordUnreadable); }
+  if (!isRecordOf(value, ["feedbackId", "requestId", "content", "audience"])) throw new Error(messages.feedback.duplicateRecordUnreadable);
+  return { feedbackId: value.feedbackId!, requestId: value.requestId!, content: value.content!, audience: value.audience! };
+}
+/** The pending request, or null when there is none (it was taken or withdrawn). Another shape throws. */
+export function parseForceSaveRequest(raw: string | null): ForceSaveRequest | null {
+  if (raw === null) return null;
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error(messages.feedback.forceSaveRequestUnreadable); }
+  if (!isRecordOf(value, ["feedbackId", "token"])) throw new Error(messages.feedback.forceSaveRequestUnreadable);
+  return { feedbackId: value.feedbackId!, token: value.token! };
+}
+/** Whether a storage change tells the sender of `token` that the quick strip took its request: the request was
+ * there and is now gone. A request replaced by another window's is not taken. */
+export function forceSaveTaken(oldValue: string | null, newValue: string | null, token: string): boolean {
+  if (newValue !== null || oldValue === null) return false;
+  try { return parseForceSaveRequest(oldValue)?.token === token; } catch { return false; }
+}
+/** What the quick strip does with a request: send the record's memo, refuse because it is busy (the record stays, so
+ * the memo can be sent once that save ends), or refuse because the record is gone or belongs to another notice. */
+export type ForceSavePlan = { kind: "send"; record: DuplicateRecord } | { kind: "busy" } | { kind: "missing" };
+export function planForceSave(record: DuplicateRecord | null, request: ForceSaveRequest, busy: boolean): ForceSavePlan {
+  if (!record || record.feedbackId !== request.feedbackId) return { kind: "missing" };
+  return busy ? { kind: "busy" } : { kind: "send", record };
 }
 
 /** The quick strip's warning text for a draft-store failure (readDraft/readSubmissions/writeDraft

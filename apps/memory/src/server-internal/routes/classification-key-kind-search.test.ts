@@ -17,6 +17,7 @@
  * 실 SQLite(:memory:) + 실 Bgem3Embedder + 실 AssetStore + buildMemoryApi 전체 앱. Mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -68,6 +69,7 @@ beforeEach(() => {
   const assetStore = new AssetStore(dir);
   const settings = getMemorySettings("/nonexistent-default-kind-search-test", "/nonexistent-default-kind-search-test.secrets.json");
   app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

@@ -50,11 +50,11 @@ export interface RetrieveStageTimings {
   vectorFtsMs: number | null;
   conceptMs: number | null;
   imageVecMs: number | null;
-  projectMs: number | null;
   personMs: number | null;
   graphMs: number | null;
   scoreMs: number | null;
-  touchMs: number | null;
+  /** 후보마다 질의 cosine 을 붙인 시간(retrieve-relevance.ts, 작업 D1b). */
+  relevanceMs: number | null;
   totalMs: number;
 }
 
@@ -79,11 +79,10 @@ export function buildRetrieveTimings(
     vectorFtsMs: ms("vectorFtsMs"),
     conceptMs: ms("conceptMs"),
     imageVecMs: ms("imageVecMs"),
-    projectMs: ms("projectMs"),
     personMs: ms("personMs"),
     graphMs: ms("graphMs"),
     scoreMs: ms("scoreMs"),
-    touchMs: ms("touchMs"),
+    relevanceMs: ms("relevanceMs"),
     totalMs: timer.elapsed(),
   };
 }

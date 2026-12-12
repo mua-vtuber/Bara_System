@@ -6,6 +6,7 @@
  * Hono(createAuthGate) 로 인증 게이트를 실제로 태워 adapterId 전파(spec 7.3)까지
  * 검증한다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -26,11 +27,14 @@ import type { MemoryApiDeps } from "../server-internal/types.ts";
 import { EventRepository, type EventRecord } from "../db/store-internal/event-repository.ts";
 import { EVENT_TYPES, EventBus } from "../server-internal/event-bus.ts";
 import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
 import {
   startAutoCleanupTrigger,
   type DataChangeReason,
 } from "../memory/auto-cleanup-trigger.ts";
 import { registerMcpRoutes } from "./server.ts";
+import { PROFILE_EXCLUDED_PREFERENCE_WARNING } from "../server-internal/profile.ts";
+import { AUTO_CAPTURE_SOURCE_TYPE, REGEX_ATOM_SOURCE } from "../memory/shared-memory-contract.ts";
 
 let embedder: Bgem3Embedder;
 
@@ -46,6 +50,9 @@ let eventBus: EventBus;
 let receivedEvents: EventRecord[];
 let server: ReturnType<typeof Bun.serve>;
 let client: Client;
+/** 저장 도구가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+let deps: MemoryApiDeps;
 
 beforeEach(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), "bara-mcp-tools-"));
@@ -56,8 +63,8 @@ beforeEach(async () => {
   // 실 EventBus + 실 EventRepository — mock 클래스 금지 원칙(GRAPH_CHANGED emit 관측용, review Fix 1).
   eventBus = new EventBus(new EventRepository(db));
   receivedEvents = [];
-  eventBus.subscribe("test-observer", (record) => receivedEvents.push(record));
-  const deps: MemoryApiDeps = { store, retriever, assembler, eventBus };
+  eventBus.subscribe("test-observer", (record) => receivedEvents.push(record), () => {});
+  deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, eventBus, getSettings: () => settings };
 
   const sseTokens = new SseTokenStore(join(tmpDir, "tokens.json"));
   const token = sseTokens.issueToken("claude-code");
@@ -115,7 +122,7 @@ test("(a) tools/list 에 4종 이름 포함", async () => {
   expect(names).toContain("store_memory");
 });
 
-test("(b) store_memory → REST 성공 응답과 동형({type,id,originNodeId,cacheHit,node}) + author adapterId 전파", async () => {
+test("(b) store_memory → MCP 응답은 본문·originNodeId 를 되돌리지 않고 projectId·memoryType·createdAt 을 싣는다 + author adapterId 전파", async () => {
   const res = await client.callTool({
     name: "store_memory",
     arguments: { content: "MCP 통합 테스트 글" },
@@ -123,10 +130,13 @@ test("(b) store_memory → REST 성공 응답과 동형({type,id,originNodeId,ca
   const payload = toolResultJson(res);
   expect(payload.type).toBe("memory");
   expect(Number.isInteger(payload.id)).toBe(true);
-  expect(Number.isInteger(payload.originNodeId)).toBe(true);
+  expect("originNodeId" in payload).toBe(false);
+  expect("node" in payload).toBe(false);
   expect(payload.cacheHit).toBe(false);
-  expect(payload.node).toBeDefined();
-  expect(payload.node.content).toBe("MCP 통합 테스트 글");
+  expect(payload.projectId).toBeNull();
+  expect(typeof payload.memoryType).toBe("string");
+  expect(typeof payload.createdAt).toBe("string");
+  expect(JSON.stringify(payload)).not.toContain("MCP 통합 테스트 글");
 
   const node = await store.getNode(payload.id);
   expect(node).not.toBeNull();
@@ -174,11 +184,13 @@ test("(b-3) store_memory entity_patch 갈래도 REST 와 같은 조건으로 aut
   const patchToken = patchSseTokens.issueToken("claude-code-patch");
 
   const patchDeps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: patchRetriever,
     assembler: patchAssembler,
     eventBus,
     autoCleanupTrigger: observedTrigger,
+    getSettings: () => settings,
   };
   const patchInner = new Hono({ strict: false });
   registerMcpRoutes(patchInner, patchDeps);
@@ -211,6 +223,9 @@ test("(b-3) store_memory entity_patch 갈래도 REST 와 같은 조건으로 aut
     });
     const payload = toolResultJson(res);
     expect(payload.type).toBe("entity_patch");
+    // 설계 4.2 — 두 갈래 모두 MCP 응답에서 originNodeId 를 뺀다(type 이 이미 알려 준다). id 는 null 로 남는다.
+    expect("originNodeId" in payload).toBe(false);
+    expect(payload.id).toBeNull();
 
     await patchClient.close();
   } finally {
@@ -218,6 +233,19 @@ test("(b-3) store_memory entity_patch 갈래도 REST 와 같은 조건으로 aut
   }
 
   expect(emittedReasons).toContain("external-sdk-write");
+});
+
+test("(b-4) 설정 배선(getSettings)이 없으면 store_memory 는 DISABLED 로 멈추고 아무것도 쓰지 않는다 (Bx1)", async () => {
+  deps.getSettings = undefined;
+  const nodesBefore = (db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n;
+  const sourcesBefore = (db.query("SELECT COUNT(*) AS n FROM memory_node_sources").get() as { n: number }).n;
+  const res = await client.callTool({ name: "store_memory", arguments: { content: "배선 없는 저장 시도" } });
+  expect(res.isError).toBe(true);
+  const body = toolResultJson(res) as { code: string; message: string };
+  expect(body.code).toBe("DISABLED");
+  expect(body.message).toContain("extractor.aiRecords.decompose");
+  expect((db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n).toBe(nodesBefore);
+  expect((db.query("SELECT COUNT(*) AS n FROM memory_node_sources").get() as { n: number }).n).toBe(sourcesBefore);
 });
 
 test("(c) get_memory → content 일치, 없는 id → isError + not found", async () => {
@@ -339,7 +367,9 @@ test("(e) search_memory 전 칸 방어 파싱 + contextBudget + limit", async ()
     arguments: { query: "통합 테스트" },
   });
   const basicPayload = toolResultJson(basic);
-  expect(basicPayload.count).toBeDefined();
+  // 설계 4.2 — MCP 에서는 query·count 가 빠진다(count 는 results 길이·processing_info.returned 와 같은 값).
+  expect("count" in basicPayload).toBe(false);
+  expect("query" in basicPayload).toBe(false);
   expect(basicPayload.results).toBeDefined();
   expect(basicPayload.searchMode).toBeDefined();
   expect(basicPayload.relaxed).toBeDefined();
@@ -401,14 +431,14 @@ test("(e2) search_memory query 빈 문자열 → INVALID_INPUT + SearchInputErro
   expect(body.message).toBe("query must be a non-empty string");
 });
 
-test("(f) search_memory 검색 0건 → count 0 + results [] (정직한 빈 결과)", async () => {
+test("(f) search_memory 검색 0건 → results [] + processing_info.returned 0 (정직한 빈 결과)", async () => {
   const res = await client.callTool({
     name: "search_memory",
     arguments: { query: "존재하지-않는-검색어-zzzqqq" },
   });
   expect(res.isError).not.toBe(true);
   const payload = toolResultJson(res);
-  expect(payload.count).toBe(0);
+  expect(payload.processing_info.returned).toBe(0);
   expect(payload.results).toEqual([]);
 });
 
@@ -430,7 +460,7 @@ test("(f2) search_memory 는 AI 경로라 결과 하한선이 걸린다 — 무�
   });
   expect(unrelated.isError).not.toBe(true);
   const unrelatedPayload = toolResultJson(unrelated);
-  expect(unrelatedPayload.count).toBe(0);
+  expect(unrelatedPayload.processing_info.returned).toBe(0);
   expect(unrelatedPayload.results).toEqual([]);
   // "기억이 아예 없음"이 아니라 "있었지만 관련 있는 게 없음"을 AI 가 구분해 읽는다.
   expect(unrelatedPayload.processing_info.totalFound).toBeGreaterThan(0);
@@ -442,7 +472,7 @@ test("(f2) search_memory 는 AI 경로라 결과 하한선이 걸린다 — 무�
     arguments: { query: "자전거", limit: 20 },
   });
   const relatedPayload = toolResultJson(related);
-  expect(relatedPayload.count).toBeGreaterThan(0);
+  expect(relatedPayload.results.length).toBeGreaterThan(0);
   expect(
     (relatedPayload.results as Array<{ content: string }>).some((r) =>
       r.content.includes("자전거"),
@@ -506,10 +536,12 @@ test("(h) D-1 실측 (b) 차단 측 — maxTextBytes 1024 byte 로 좁힌 별도
   );
   const narrowInner = new Hono({ strict: false });
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
     eventBus,
+    getSettings: () => settings,
   };
   registerMcpRoutes(narrowInner, deps);
   narrowOuter.route("/", narrowInner);
@@ -691,4 +723,70 @@ test("(k) search_memory(responseMode:index) → get_memory(ids) MCP 표면 왕�
     const oneLineCore = oneLine.endsWith("…") ? oneLine.slice(0, -1) : oneLine;
     expect(fullContent.startsWith(oneLineCore)).toBe(true);
   }
+});
+
+test("(l) get_memory 한 건 → revisions 요약(개정 없으면 {total:0,recent:[]}), metadata.sharedMemory 는 바깥 sharedMemory 와 같아 빠진다", async () => {
+  const saved = toolResultJson(await client.callTool({ name: "store_memory", arguments: { content: "개정 요약 시험용 첫 기억" } }));
+  const none = toolResultJson(await client.callTool({ name: "get_memory", arguments: { id: saved.id } }));
+  expect(none.memory.revisions).toEqual({ total: 0, recent: [] });
+  expect(none.memory.sharedMemory).toBeDefined();
+  expect("sharedMemory" in none.memory.metadata).toBe(false);
+
+  for (let i = 0; i < 7; i++) {
+    await store.insertRevision({
+      oldNodeId: saved.id, newNodeId: null, revisionType: "manual", reason: `사유 ${i}`,
+      oldContent: `바뀌기 전 ${i} ` + "가".repeat(200), editor: "claude-code",
+    });
+  }
+  const many = toolResultJson(await client.callTool({ name: "get_memory", arguments: { id: saved.id } }));
+  expect(many.memory.revisions.total).toBe(7);
+  expect(many.memory.revisions.recent).toHaveLength(5);
+  const recent = many.memory.revisions.recent as Array<{ id: number; revisionType: string; otherNodeId: number | null; editor: string | null; reason: string | null; oldExcerpt: string }>;
+  expect(recent.map((r) => r.reason)).toEqual(["사유 6", "사유 5", "사유 4", "사유 3", "사유 2"]);
+  expect(recent[0]!.revisionType).toBe("manual");
+  expect(recent[0]!.otherNodeId).toBeNull();
+  expect(recent[0]!.editor).toBe("claude-code");
+  expect([...recent[0]!.oldExcerpt].length).toBe(80);
+});
+
+test("(l-2) get_memory ids → 여러 건도 revisions 를 싣고, 개정이 있는 쪽만 total 이 다르다", async () => {
+  const a = toolResultJson(await client.callTool({ name: "store_memory", arguments: { content: "묶음 개정 요약 시험 가 번 기억" } }));
+  const b = toolResultJson(await client.callTool({ name: "store_memory", arguments: { content: "묶음 개정 요약 시험 나 번 기억은 다른 이야기" } }));
+  await store.insertRevision({ oldNodeId: a.id, newNodeId: b.id, revisionType: "conflict_supersede", reason: "대체", oldContent: "옛 글" });
+  const res = toolResultJson(await client.callTool({ name: "get_memory", arguments: { ids: [b.id, a.id] } }));
+  const byId = new Map((res.memories as Array<{ id: number; revisions: { total: number; recent: Array<{ otherNodeId: number | null }> }; metadata: Record<string, unknown> }>).map((m) => [m.id, m]));
+  expect(byId.get(a.id)!.revisions.total).toBe(1);
+  expect(byId.get(a.id)!.revisions.recent[0]!.otherNodeId).toBe(b.id);
+  // 새 노드 쪽에서 물어도 같은 개정이 보이고 맞은편은 옛 노드다.
+  expect(byId.get(b.id)!.revisions.total).toBe(1);
+  expect(byId.get(b.id)!.revisions.recent[0]!.otherNodeId).toBe(a.id);
+  expect("sharedMemory" in byId.get(a.id)!.metadata).toBe(false);
+});
+
+test("(m) list_recent → 청크·추출 문장·캡션·정규식 조각은 빠지고 항목마다 inputKind 가 실린다", async () => {
+  const saved = toolResultJson(await client.callTool({ name: "store_memory", arguments: { content: "최근 목록 시험용 원본 기억" } }));
+  const insert = db.query("INSERT INTO knowledge_nodes (content, source_type, metadata_json) VALUES (?, ?, ?) RETURNING id");
+  const regexMeta = JSON.stringify({ source: REGEX_ATOM_SOURCE });
+  const derived = [
+    ["document_chunk", "{}"], ["llm_extract", "{}"], ["image_caption", "{}"], [AUTO_CAPTURE_SOURCE_TYPE, regexMeta],
+  ].map(([sourceType, meta]) => (insert.get(`파생 ${sourceType}`, sourceType!, meta!) as { id: number }).id);
+  const plainAuto = (insert.get("정규식 표지 없는 자동 저장", AUTO_CAPTURE_SOURCE_TYPE, "{}") as { id: number }).id;
+  const res = toolResultJson(await client.callTool({ name: "list_recent", arguments: { limit: 50 } }));
+  const ids = (res.memories as Array<{ id: number }>).map((m) => m.id);
+  expect(ids).toContain(saved.id);
+  expect(ids).toContain(plainAuto);
+  for (const id of derived) expect(ids).not.toContain(id);
+  for (const m of res.memories as Array<{ inputKind: unknown }>) expect("inputKind" in m).toBe(true);
+  const savedItem = (res.memories as Array<{ id: number; inputKind: string | null }>).find((m) => m.id === saved.id)!;
+  expect(savedItem.inputKind).toBe("general");
+});
+
+test("(n) store_memory memoryType preference → warnings 에 프로필 제외 안내(단계 E 7.2), 다른 종류에는 없음", async () => {
+  const pref = toolResultJson(await client.callTool({
+    name: "store_memory", arguments: { content: "회의 기록은 표로 정리하는 편이 낫다", memoryType: "preference" },
+  }));
+  expect(pref.memoryType).toBe("preference");
+  expect(pref.warnings).toContain(PROFILE_EXCLUDED_PREFERENCE_WARNING);
+  const fact = toolResultJson(await client.callTool({ name: "store_memory", arguments: { content: "창고 문은 여섯 시에 닫는다", memoryType: "fact" } }));
+  expect(fact.warnings ?? []).not.toContain(PROFILE_EXCLUDED_PREFERENCE_WARNING);
 });

@@ -17,6 +17,7 @@
  *    restore:<adapterId> 행을 받는다(호출자 신고가 아니라 인증 토큰에서 정한다).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -40,6 +41,10 @@ import { createAuthGate } from "../auth-gate.ts";
 import { registerMcpRoutes } from "../../mcp/server.ts";
 import { registerMemoriesRoutes } from "./memories.ts";
 import { registerArchiveRoutes } from "./archive.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 const PLATFORM = "discord";
 const DISCORD_SOURCE = "discord-channel";
@@ -70,7 +75,7 @@ beforeEach(async () => {
     remoteAddrOf: () => "127.0.0.1",
     getMcpBodyLimit: () => MEMORY_DEFAULTS.security.maxTextBytes,
   }));
-  const deps = { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
+  const deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings };
   registerMcpRoutes(app, deps);
   registerMemoriesRoutes(app, deps);
   registerArchiveRoutes(app, deps);

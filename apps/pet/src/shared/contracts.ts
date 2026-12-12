@@ -177,7 +177,12 @@ export interface Memory {
 }
 export interface SearchHit { memory: Memory; score?: number }
 export interface SearchResult { query: string; results: SearchHit[]; audience?: string }
-export interface SaveInput { content: string; requestId: string; audience: string; kind?: CaptureKind | null; autoClassify?: boolean }
+/** `force`: save even though the server said a very similar memory already exists (`/ingest` 409 `DUPLICATE`). Sent
+ * only by "그래도 저장", always under a new `requestId`. */
+export interface SaveInput { content: string; requestId: string; audience: string; kind?: CaptureKind | null; autoClassify?: boolean; force?: boolean }
+/** The similar memory the server named when it refused a memo as a near duplicate (`/ingest` 409 `DUPLICATE`
+ * `details`): its number, how close it is (0 to 1, as the server sent it) and the server's own excerpt of it. */
+export interface DuplicateInfo { existingId: number; similarity: number; excerpt: string }
 /** Distinguishes an AI's explicit "no clear category" from a classification step that failed to run. */
 export interface SaveClassification {
   outcome: "applied" | "undecided" | "failed";
@@ -185,8 +190,10 @@ export interface SaveClassification {
   reason?: string;
 }
 export interface SaveResult {
-  state: "saved" | "pending" | "unknown" | "rejected"; requestId: string;
+  state: "saved" | "pending" | "unknown" | "rejected" | "duplicate"; requestId: string;
   audience?: string;
+  /** Set only when `state === "duplicate"`: the server refused before writing anything, so nothing was saved. */
+  duplicate?: DuplicateInfo;
   memory?: Memory; message?: string; capture?: Capture | null;
   classification?: SaveClassification;
   /** Only meaningful when `state === "saved"`. `"memory"` (or absent, for a pre-entity-patch server)
@@ -271,9 +278,21 @@ export interface CleanupSkippedName { stage: string; type: string; name: string 
 /** One proposal the cleanup server's quality checks turned down (regexStrengthen): `reason` is the server's
  * check name (`compile`, `self_match`, `overmatch`, `redundant`, `validity`) and `detail` its own sentence. */
 export interface CleanupRejection { stage: string; reason: string; detail: string }
+/** The cleanup server could not make candidates for a stage because its conflict judge (판정 AI) is off (bara
+ * apps/memory/src/memory/conflict-judge-off.ts `ConflictJudgeOffNotice`, sent on `cleanup_list_candidates` for
+ * conflictResolve and duplicateMerge). `cause` is the server's kind of "off" (`setting_off`, `provider_none`,
+ * `client_unavailable`, or a newer one this Pet does not know); `settingKey` comes only with `setting_off`;
+ * `pendingPairs` only with duplicateMerge. The screen writes its own sentence from `cause`, the counts and
+ * `CONFLICT_JUDGE_SETTING_KEY`; the server's `reason` text is kept for the record but never shown. */
+export interface CleanupJudgeOff { stage: string; cause: string; reason: string; pendingMemories: number; pendingPairs?: number; settingKey?: string }
+/** The server setting that turns the conflict judge on (bara apps/memory/src/memory/conflict-judge-off.ts
+ * `CONFLICT_JUDGE_SETTING_KEY`). The screen names this constant; a `setting_off` notice naming another key is a
+ * setting this Pet does not know, so it is shown as an unknown cause instead of a guessed fix. */
+export const CONFLICT_JUDGE_SETTING_KEY = "llm.extractor.enabled";
 /** `rejected`/`rejections` are present only when the server turned a proposal down; such a candidate counts
- * neither as submitted nor as skipped. */
-export interface CleanupResult { submitted: number; noFinding: number; skipped: number; rejected?: number; audience?: string; failures?: CleanupFailure[]; skippedNames?: CleanupSkippedName[]; rejections?: CleanupRejection[] }
+ * neither as submitted nor as skipped. `judgeOff` is present only when the server said a stage could not make
+ * candidates because its conflict judge is off (the reason behind a zero). */
+export interface CleanupResult { submitted: number; noFinding: number; skipped: number; rejected?: number; audience?: string; failures?: CleanupFailure[]; skippedNames?: CleanupSkippedName[]; rejections?: CleanupRejection[]; judgeOff?: CleanupJudgeOff[] }
 export interface CleanupProposal { id: string; kind: string; status: string; summary?: string; audience?: string }
 export interface InstallResult { connection: ConnectionSettings; message: string }
 /** A finished backup: the folder the exporter published (absolute, and its name under the backup folder) and
@@ -316,7 +335,27 @@ export type BackupJobState<T> =
   | { state: "running"; startedAt: string; stage: ProgressStage | null; detail?: ProgressDetail }
   | { state: "done"; startedAt: string; endedAt: string; result: T }
   | { state: "failed"; startedAt: string; endedAt: string; error: RpcError };
-export interface BackupJobs { export: BackupJobState<BackupResult> | null; restore: BackupJobState<RestoreResult> | null }
+/** Why the last server-copy check failed (`src/service/offsite/`). `OFFSITE_STATE_UNREADABLE`: the copy's state file
+ * (`offsite-state.json`) exists but cannot be read, and the copy stops until it is fixed or removed. `OFFSITE_SETTINGS_UNREADABLE`: the Pet's saved
+ * settings or its credential vault could not be read, so the connection is unknown (the detail is that cause). */
+export type OffsiteErrorCode = "OFFSITE_NO_OWNER_TOKEN" | "OFFSITE_SERVER_TOO_OLD" | "OFFSITE_NO_VERIFIED_ROUND"
+  | "OFFSITE_BACKUP_FOLDER_UNAVAILABLE" | "OFFSITE_DISK_LOW" | "OFFSITE_HASH_MISMATCH" | "OFFSITE_DB_CHECK_FAILED"
+  | "OFFSITE_CONTENT_RETRY_EXHAUSTED" | "OFFSITE_NETWORK" | "OFFSITE_SERVER_ERROR" | "OFFSITE_WRITE_FAILED"
+  | "OFFSITE_STATE_UNREADABLE" | "OFFSITE_SETTINGS_UNREADABLE";
+/** The remote server's newest verified backup round, copied to this PC every 7 days (two different rounds kept).
+ * `not-applicable`: not a remote connection. `idle`: nothing due or the last copy went fine. `running`: a copy is
+ * being received. `no-new-round`: a copy is due but the server's newest round is one this PC already holds.
+ * `failed`: `lastError` says why. Times are ISO 8601. `lastError.detail` holds names and causes only (a server code,
+ * a file or round name, a cause sentence); the screen writes the sentence from `code`. */
+export interface OffsiteCopyStatus {
+  state: "not-applicable" | "idle" | "running" | "no-new-round" | "failed";
+  lastReceivedAt: string | null; lastRound: string | null; nextDueAt: string | null;
+  lastError: { code: OffsiteErrorCode; at: string; detail: string } | null;
+  /** `stage` is the server's own name of the step its backup stopped at; null when the server gave none (an unreadable health record). */
+  serverBackupFailure: { at: string; reason: string; stage: string | null; consecutiveFailures: number } | null;
+  serverLatestVerifiedAt: string | null;
+}
+export interface BackupJobs { export: BackupJobState<BackupResult> | null; restore: BackupJobState<RestoreResult> | null; offsite: OffsiteCopyStatus }
 /** `restoreFrom`: the id of a backup in `backup.list` (`scope: "remote-install"`) to fill the new server with (spec 4). */
 export interface RemoteInstallInput { ssh: SshConnection; acceptedFingerprint: string; restoreFrom?: string }
 export interface HostInspection { fingerprint: string; host: string; keyType: string; known: boolean }
@@ -326,7 +365,7 @@ export interface Enrollment {
 /** Native-assigned sequence prevents an older event/read response replacing a newer bubble. */
 export interface Feedback {
   id: string;
-  kind: "working" | "saved" | "answer" | "error";
+  kind: "working" | "saved" | "answer" | "error" | "duplicate";
   mode: "input" | "question";
   summary: string;
   detail: string;
@@ -346,6 +385,9 @@ export interface Feedback {
    * Absent means the user. While the pet is hidden the host pops up a bubble only for the user's results;
    * a background result waits in the tray's "최근 결과" (`src-tauri/src/feedback.rs` `shows_bubble`). */
   origin?: FeedbackOrigin;
+  /** Set on every `duplicate` feedback and on no other kind (the host rejects either mistake,
+   * `src-tauri/src/feedback.rs` `duplicate_is_valid`). The memo itself stays with the quick strip. */
+  duplicate?: DuplicateInfo;
 }
 
 export type FeedbackOrigin = "user" | "background";

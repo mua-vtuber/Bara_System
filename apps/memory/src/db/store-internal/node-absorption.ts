@@ -28,7 +28,8 @@ import {
   type NodeProvenance,
   type NodeSourceRef,
 } from "../../memory/node-sources/source-ref.ts";
-import { isDerivedShaped, SHARED_MEMORY_LINEAGE_RELATIONS } from "../../memory/shared-memory-contract.ts";
+import { SHARED_MEMORY_LINEAGE_RELATIONS } from "../../memory/shared-memory-contract.ts";
+import { derivedKindOf } from "../../memory/derived-node.ts";
 
 /** 계보 엣지(merged_into·parent_of) 가중치 — 모든 파생 저장 통로가 같은 값을 쓴다. */
 export const LINEAGE_EDGE_WEIGHT = 1.0;
@@ -53,7 +54,7 @@ export interface AbsorbInputResult {
  */
 export function resolveNodeProvenance(args: AddNodeArgs): NodeProvenance {
   if (args.provenance !== undefined) return args.provenance;
-  if (isDerivedShaped(args.sourceType ?? DEFAULT_SOURCE_TYPE, args.metadata)) {
+  if (derivedKindOf({ sourceType: args.sourceType ?? DEFAULT_SOURCE_TYPE, metadata: args.metadata ?? {} }) !== null) {
     return { kind: "derived", parentId: null, relation: "merged_into", edgeProvenance: "system" };
   }
   return {

@@ -8,6 +8,7 @@
  */
 
 import type { Polarity, RegexCategory, RegexMatch } from "./types.ts";
+import type { MemoryType } from "../types.ts";
 
 /** 최종 점수가 정하는 처리 갈래 (spec 4.1). */
 export type ScoreDecision = "auto_store" | "pending_review" | "ignore";
@@ -37,6 +38,36 @@ export interface RegexMetadata {
   /** pending_review 갈래에만 추가되는 칸 (spec 4.1). */
   pending_review?: true;
 }
+
+/**
+ * 정규식 조각의 memoryType — 양식 갈래로 정한다(2026-12-08 단계 B 설계 2.2). 부모 글의 memoryType 은
+ * 조각에 옮기지 않는다. Record 라 갈래가 늘면 이 표를 채우기 전에는 컴파일되지 않는다.
+ */
+export const REGEX_CATEGORY_MEMORY_TYPE: Readonly<Record<RegexCategory, MemoryType>> = {
+  decision: "fact",
+  preference: "preference",
+  constraint: "fact",
+  status: "fact",
+  fact: "fact",
+  technical: "fact",
+};
+
+/**
+ * 정규식 조각만의 metadata 키(source 제외). 추출 자식이 조각의 metadata 를 물려받을 때 이 키는 빼야
+ * 한다 — 조각의 점수·검토 표시는 조각의 상태다(설계 2.3, buildChildMetadata).
+ */
+export const REGEX_METADATA_KEYS: readonly string[] = [
+  "regex_category",
+  "regex_pattern_id",
+  "regex_score",
+  "boosters_hit",
+  "pattern_match_text",
+  "extracted_content",
+  "regex_polarity",
+  "lang",
+  "auto_stored",
+  "pending_review",
+] as const satisfies readonly Exclude<keyof RegexMetadata, "source">[];
 
 /**
  * 최종 점수를 처리 갈래로 변환한다 (spec 4.1 점수 → 처리 표 + 양식 정밀화 spec §5.4

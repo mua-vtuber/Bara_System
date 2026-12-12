@@ -1,6 +1,7 @@
 import { messages } from "./messages.ts";
-import { DEFAULT_AI_URLS, type AiProvider, type ConnectionMode, type ConnectionStatus, type Enrollment, type ServerUpdateStatus, type SettingsUpdate, type TunnelPortNotice,
-  type UpdateStatus } from "../shared/contracts.ts";
+import { DEFAULT_AI_URLS, type AiProvider, type ConnectionMode, type ConnectionStatus, type Enrollment, type OffsiteCopyStatus, type ServerUpdateStatus, type SettingsUpdate,
+  type TunnelPortNotice, type UpdateStatus } from "../shared/contracts.ts";
+import { localDateTime } from "./restore-model.ts";
 
 /** Applies the provider's address default when the settings selector changes. */
 export function aiUrlForProvider(provider: AiProvider, current: string): string {
@@ -134,4 +135,25 @@ export function tunnelPortText(notice: TunnelPortNotice | null | undefined): str
     case "reserved": return text.reserved(notice.preferredPort, notice.port);
     case "bind-failed": return text.bindFailed(notice.preferredPort, notice.port);
   }
+}
+
+/** The backup section's lines about the remote server's copies on this PC (`backup.status` `offsite`, spec 7.3): when
+ * the newest copy arrived and the next is due, a copy being received, a due copy the server has no new round for, the
+ * server's newest verified backup and its failing backups, and why the last check failed. `error` marks a failure line. */
+export function offsiteStatusLines(status: OffsiteCopyStatus | null | undefined): { text: string; error: boolean }[] {
+  if (!status) return [];
+  const text = messages.offsite;
+  if (status.state === "not-applicable") return [{ text: text.notApplicable, error: false }];
+  const lines: { text: string; error: boolean }[] = [];
+  const add = (line: string, error = false) => { lines.push({ text: line, error }); };
+  add(status.lastReceivedAt && status.lastRound ? text.lastReceived(localDateTime(status.lastReceivedAt), status.lastRound) : text.none);
+  if (status.state === "running") add(text.running);
+  else if (status.state === "no-new-round") add(text.noNewRound);
+  else if (status.nextDueAt) add(text.nextDue(localDateTime(status.nextDueAt)));
+  if (status.serverLatestVerifiedAt) add(text.serverLatest(localDateTime(status.serverLatestVerifiedAt)));
+  const failure = status.serverBackupFailure;
+  if (failure) add(failure.consecutiveFailures > 0
+    ? text.serverFailure(failure.consecutiveFailures, localDateTime(failure.at), failure.reason, failure.stage) : text.serverHealthUnreadable(failure.reason), true);
+  if (status.lastError) add(text.lastFailure(localDateTime(status.lastError.at), text.errors[status.lastError.code](status.lastError.detail)), true);
+  return lines;
 }

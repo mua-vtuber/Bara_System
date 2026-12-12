@@ -118,86 +118,8 @@ export function getNodeConceptNamesByIds(
 }
 
 /**
- * 여러 image_caption 자식 id → 부모 image_asset id 를 **한 질의로** 풀이한다
- * (T21 수정 1회차 — index 모드 자식→부모 치환용 배치판).
- *
- * 단건 `getImageAssetParentOfCaption` 과 판정 규칙이 같다: parent_of 엣지 +
- * 부모가 실제 image_asset 인지 JOIN 검증. 부모가 없거나 종류가 안 맞는 고아 캡션은
- * **Map 에 키가 없다**(가짜 부모 0 / No-fallback — 호출자가 자식 그대로 둔다).
- *
- * 한 자식에 엣지가 둘 이상이면 단건판과 같은 규칙(target_id 오름차순 첫 행)을 쓴다 —
- * MIN(ke.target_id) 이 `ORDER BY ke.target_id LIMIT 1` 과 같은 값을 준다.
- */
-export function getImageAssetParentsOfCaptions(
-  db: Database,
-  captionNodeIds: readonly number[],
-): Map<number, number> {
-  return batchResolveParents(
-    db,
-    captionNodeIds,
-    "parent_of",
-    "parent.source_type = 'image_asset'",
-  );
-}
-
-/**
- * 여러 llm_extract 자식 id → 부모 원본 id 를 **한 질의로** 풀이한다
- * (T21 수정 1회차 — index 모드 자식→부모 치환용 배치판).
- *
- * 단건 `getRawParentOfExtract` 와 판정 규칙이 같다: merged_into 엣지 + 부모가 표시
- * 가능한 원본 종류인지 JOIN 검증. 고아는 Map 에 키 없음(가짜 부모 0).
- */
-export function getRawParentsOfExtracts(
-  db: Database,
-  extractNodeIds: readonly number[],
-): Map<number, number> {
-  return batchResolveParents(
-    db,
-    extractNodeIds,
-    "merged_into",
-    "parent.source_type IN ('auto_capture', 'document', 'image_asset', 'user_explicit')",
-  );
-}
-
-/**
- * 위 두 배치 풀이의 공통 본체. relation 과 부모 종류 조건만 갈린다.
- *
- * `parentCondition` 은 **호출자 리터럴 전용**이다 — 이 모듈 안 두 함수가 상수 문자열을
- * 넘기는 자리이고 사용자 입력이 닿지 않는다. 자식 id 는 전부 placeholder 로 묶는다.
- *
- * MIN(target_id) + GROUP BY 로 자식당 한 행을 고른다 — 단건판의
- * `ORDER BY ke.target_id LIMIT 1` 과 같은 선택 규칙이라 두 통로가 같은 부모를 준다
- * (full 모드와 index 모드가 다른 부모를 고르면 안 된다).
- */
-function batchResolveParents(
-  db: Database,
-  childIds: readonly number[],
-  relation: string,
-  parentCondition: string,
-): Map<number, number> {
-  const byChild = new Map<number, number>();
-  if (childIds.length === 0) return byChild;
-
-  const placeholders = childIds.map(() => "?").join(",");
-  const rows = db
-    // dynamic SQL: placeholder count varies, keep prepare()
-    .prepare(
-      `SELECT ke.source_id AS childId, MIN(ke.target_id) AS parentId
-         FROM knowledge_edges ke
-         JOIN knowledge_nodes parent ON parent.id = ke.target_id
-         WHERE ke.source_id IN (${placeholders}) AND ke.relation = ?
-               AND ${parentCondition}
-         GROUP BY ke.source_id`,
-    )
-    .all(...childIds, relation) as Array<{ childId: number; parentId: number }>;
-
-  for (const row of rows) byChild.set(row.childId, row.parentId);
-  return byChild;
-}
-
-/**
  * 여러 부모(원본·청크) id → 그 부모의 llm_extract 자식 id 목록을 **한 질의로** 모은다
- * (WP-B1-03 — 청크요약 출처 판정). getRawParentsOfExtracts 의 반대 방향이다.
+ * (WP-B1-03 — 청크요약 출처 판정). 단건 getRawParentOfExtract 의 배치·반대 방향이다.
  *
  * 자식 판정은 요약 후보 검출(summary-candidate-query.ts readAtomics)과 같다: merged_into
  * 엣지(source=자식 / target=부모) + 자식 source_type='llm_extract'. 청크요약의 LLM 입력이

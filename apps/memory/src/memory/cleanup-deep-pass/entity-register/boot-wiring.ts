@@ -44,6 +44,8 @@ export function buildCleanupGateInput(
     personLinkStageOn: deep.personLink.enabled,
     lensDraftStageOn: deep.lensDraft.enabled,
     entityRegisterStageOn: deep.entityRegister.enabled,
+    conflictResolveStageOn: deep.conflictResolve.enabled,
+    duplicateMergeStageOn: deep.duplicateMerge.enabled,
     cleanupModelKeyMissing: cleanupModelKeyMissing(cleanup),
   };
 }

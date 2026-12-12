@@ -25,6 +25,12 @@ import {
   type SseBootstrapAbort,
 } from "./sse-bootstrap.ts";
 import type { SseEvent } from "./sse-consumer.ts";
+import type { User } from "discord.js";
+import {
+  BACKUP_FAILED_EVENT_TYPE,
+  formatBackupFailedDm,
+  sendBackupFailedNotification,
+} from "./backup-failed-notify.ts";
 import { MemoryApiClient, MemoryApiError } from "../../memory/src/api-client.ts";
 import { SseTokenStore } from "../../memory/src/federation/sse-tokens.ts";
 import { createAdapterTokenRoutes } from "../../memory/src/server-internal/routes/adapter-tokens.ts";
@@ -163,6 +169,48 @@ describe("startSseWithRetry — backoff 재시도", () => {
     expect(received.length).toBeGreaterThanOrEqual(1);
     expect(received[0].type).toBe("cleanup_proposals_ready");
     expect(JSON.parse(received[0].data)).toEqual({ count: 2 });
+  });
+
+  test("(t1b) 실제 SSE 로 backup_failed 1건이 오면 주인 DM 1건이 나간다", async () => {
+    const payload = {
+      at: "2026-12-10T03:00:00.000Z",
+      reason: "원본 데이터 파일을 열 수 없습니다 (memory.db)",
+      stage: "snapshot",
+      consecutiveFailures: 3,
+    };
+    server = startSseServer({
+      validToken: "tok-ok",
+      events: [{ id: 1, type: BACKUP_FAILED_EVENT_TYPE, data: JSON.stringify(payload) }],
+      closeAfterDrain: false,
+    });
+    const issuer = makeTokenIssuer({ failTimes: 0, token: "tok-ok" });
+    const sent: string[] = [];
+    const errors: Error[] = [];
+    const ownerUser = { send: async (m: string) => void sent.push(m) } as unknown as User;
+    const abort: SseBootstrapAbort = { cancelled: false };
+    const result = await startSseWithRetry({
+      issueToken: issuer.issue,
+      memoryApiUrl: server.url,
+      sseReconnectDelayMs: 50,
+      // index.ts 의 onEvent 와 같은 갈래: backup_failed → 주인 DM.
+      onEvent: async (e) => {
+        if (e.type !== BACKUP_FAILED_EVENT_TYPE) return;
+        await sendBackupFailedNotification(
+          { ownerUser, onError: (err) => errors.push(err) },
+          e.data,
+        );
+      },
+      abort,
+      sleepImpl: async () => {},
+      log: () => {},
+      warn: () => {},
+    });
+    expect(result.consumer).not.toBeNull();
+    await wait(200);
+    result.consumer?.stop();
+
+    expect(errors).toEqual([]);
+    expect(sent).toEqual([formatBackupFailedDm(payload)]);
   });
 
   test("(t2) 계속 실패하면 대기가 배수로 늘다 상한에서 멈춘다", async () => {

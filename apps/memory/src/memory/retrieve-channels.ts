@@ -1,7 +1,7 @@
 /**
  * retrieve-channels — HybridRetriever 채널 수집 자유 함수(H-3 분해 후속).
  *
- * retrieve() 가 부르던 채널 수집 4개(개념·image_vec·프로젝트·사람)를 클래스 private
+ * retrieve() 가 부르던 채널 수집(개념·image_vec·사람 — 프로젝트 통로는 작업 D1d 에서 없앰)을 클래스 private
  * 메서드에서 store 를 첫 인자로 받는 export 자유 함수로 옮겼다. retriever.ts 가 800줄
  * 하드 천장을 넘어 채널 로직을 별도 파일로 분리한다 — 점수 조립 루프는 안 건드린다.
  *
@@ -15,17 +15,19 @@ import type { ResolvedRetrieveConfig } from "./retrieve-config.ts";
 import { getImageVecCandidates } from "./image-vec-channel.ts";
 import { embedQuerySiglipText } from "../embedding/siglip2-text.ts";
 import {
+  DEFAULT_EMBEDDER_MODEL,
+  entityMatchThresholdOf,
+} from "../embedding/factory.ts";
+import {
   DEFAULT_CONCEPT_FTS_LIMIT,
   DEFAULT_CONCEPT_VECTOR_K,
   DEFAULT_CONCEPT_NODE_LIMIT,
   PARENT_OF_EXPANSION_MIN_WEIGHT,
   PARENT_OF_EXPANSION_LIMIT,
   ENTITY_RELATION_EXPANSION_LIMIT,
-  DEFAULT_PROJECT_FTS_LIMIT,
-  DEFAULT_PROJECT_VECTOR_K,
   DEFAULT_PERSON_FTS_LIMIT,
   DEFAULT_PERSON_VECTOR_K,
-  DEFAULT_PROJECT_NODE_LIMIT,
+  DEFAULT_PERSON_NODE_LIMIT,
 } from "./retrieve-constants.ts";
 
 /**
@@ -233,74 +235,17 @@ export async function collectImageVecChannel(
 }
 
 /**
- * 프로젝트 엔티티 채널 수집(H-3 분해 — 옛 retrieve() step 3.8 블록 byte 동일).
- * 1.2 T8. 검색어 → 프로젝트(글자+의미 매칭) → 그 프로젝트의 글(getNodesByProjectId)
- * + 참여자 글(getProjectParticipantPersonIds → 그 psn_ id 를 getNodesByConcepts 가
- * node_person_edges 로 풀이). graph seed 와 무관한 독립 채널 — concept·imageVec
- * 양식 정합. 글자 채널은 ftsQuery, 의미 채널은 queryVec(baseQuery 임베딩) 사용.
- * mask.project 가 끄면 빈 배열을 회신한다(옛 `if (maskProject)` 가드 양식).
- * graceful: projects 색인이 비면 후보 0개로 자연 degrade(silent fallback X — 빈
- * 색인이 정직한 빈 결과). 빈 배열이면 RRF 안 0 기여라 검색 결과가 도입 전과 byte
- * 동일하다(회귀 0).
- */
-export async function collectProjectChannel(
-  store: SqliteMemoryStore,
-  ftsQuery: string,
-  queryVec: Float32Array,
-  config: ResolvedRetrieveConfig,
-): Promise<number[]> {
-  if (!config.mask.project) return [];
-
-  const [pFts, pVec] = await Promise.all([
-    store.searchProjectsByFts(ftsQuery, DEFAULT_PROJECT_FTS_LIMIT),
-    store.searchProjectsByVector(queryVec, DEFAULT_PROJECT_VECTOR_K),
-  ]);
-  // 글자·의미 매칭 프로젝트 id 합집합(중복 제거 / 순서 = 글자 먼저).
-  const projectIdSet = new Set<string>();
-  for (const h of pFts) projectIdSet.add(h.projectId);
-  for (const h of pVec) projectIdSet.add(h.projectId);
-
-  // 프로젝트 → 자기 글 + 참여자 글. 참여자 psn_ id 는 getNodesByConcepts 가
-  // node_person_edges 로 풀어 사람 끝 글까지 합류한다(개념 채널 psn_ 통로 재활용).
-  const projectNodeIdSet = new Set<number>();
-  const participantPersonIds: string[] = [];
-  const participantSeen = new Set<string>();
-  for (const projectId of projectIdSet) {
-    for (const nodeId of store.getNodesByProjectId(
-      projectId,
-      DEFAULT_PROJECT_NODE_LIMIT,
-    )) {
-      projectNodeIdSet.add(nodeId);
-    }
-    for (const personId of store.getProjectParticipantPersonIds(
-      projectId,
-    )) {
-      if (!participantSeen.has(personId)) {
-        participantSeen.add(personId);
-        participantPersonIds.push(personId);
-      }
-    }
-  }
-  if (participantPersonIds.length > 0) {
-    for (const nodeId of await store.getNodesByConcepts(
-      participantPersonIds,
-      DEFAULT_PROJECT_NODE_LIMIT,
-    )) {
-      projectNodeIdSet.add(nodeId);
-    }
-  }
-  return [...projectNodeIdSet];
-}
-
-/**
- * 사람 엔티티 채널 수집(H-3 분해 — 옛 retrieve() step 3.9 블록 byte 동일). 1.2 T8.
+ * 사람 엔티티 채널 수집(H-3 분해 — 옛 retrieve() step 3.9 블록). 1.2 T8.
  * 검색어 → 사람(글자+의미 매칭) → 그 사람의 글(node_person_edges, getNodesByConcepts
- * 의 psn_ 통로) + 참여 프로젝트 글(getPersonProjectIds → getNodesByProjectId).
- * 프로젝트 채널의 거울. 직업·회사 같은 공유 특성("개발자")은 *개념 채널* 의
- * has_attribute 갈래로 들어가니 이 사람 채널은 사람 *이름·요약* 매칭만 담당한다
- * (spec 5.6 갈래 분리). mask.person 이 끄면 빈 배열을 회신한다(옛 `if (maskPerson)`
- * 가드 양식). 빈 색인 = 후보 0개(자연 degrade) → 빈 배열이면 RRF 안 0 기여라 검색
- * 결과가 도입 전과 byte 동일하다(회귀 0).
+ * 의 psn_ 통로). 직업·회사 같은 공유 특성("개발자")은 *개념 채널* 의 has_attribute
+ * 갈래로 들어가니 이 사람 채널은 사람 *이름·요약* 매칭만 담당한다(spec 5.6 갈래 분리).
+ * mask.person 이 끄면 빈 배열을 회신한다. 빈 색인 = 후보 0개(정직한 빈 결과).
+ *
+ * 작업 D1d(설계 단계 D 9장):
+ *   - 옛 "사람 → 참여 프로젝트 → 그 프로젝트의 아무 글 20개" 갈래를 없앴다. 사람과
+ *     이어지지 않은 글까지 후보로 들어오던 결점이었다(프로젝트 통로와 같은 결점).
+ *   - 의미 매칭에 cosine 하한(entityMatchThresholdOf)을 건다. 하한이 없으면 무관한
+ *     질의에도 가장 가까운 사람이 잡혀 그 사람의 글이 후보로 들어왔다.
  */
 export async function collectPersonChannel(
   store: SqliteMemoryStore,
@@ -312,7 +257,11 @@ export async function collectPersonChannel(
 
   const [psnFts, psnVec] = await Promise.all([
     store.searchPersonsByFts(ftsQuery, DEFAULT_PERSON_FTS_LIMIT),
-    store.searchPersonsByVector(queryVec, DEFAULT_PERSON_VECTOR_K),
+    store.searchPersonsByVector(
+      queryVec,
+      DEFAULT_PERSON_VECTOR_K,
+      entityMatchThresholdOf(DEFAULT_EMBEDDER_MODEL),
+    ),
   ]);
   // 글자·의미 매칭 사람 id 합집합(중복 제거 / 순서 = 글자 먼저).
   const personIdSet = new Set<string>();
@@ -325,22 +274,7 @@ export async function collectPersonChannel(
   if (matchedPersonIds.length > 0) {
     for (const nodeId of await store.getNodesByConcepts(
       matchedPersonIds,
-      DEFAULT_PROJECT_NODE_LIMIT,
-    )) {
-      personNodeIdSet.add(nodeId);
-    }
-  }
-  // 사람 → 참여 프로젝트 글.
-  const personProjectIds = new Set<string>();
-  for (const personId of personIdSet) {
-    for (const projectId of store.getPersonProjectIds(personId)) {
-      personProjectIds.add(projectId);
-    }
-  }
-  for (const projectId of personProjectIds) {
-    for (const nodeId of store.getNodesByProjectId(
-      projectId,
-      DEFAULT_PROJECT_NODE_LIMIT,
+      DEFAULT_PERSON_NODE_LIMIT,
     )) {
       personNodeIdSet.add(nodeId);
     }

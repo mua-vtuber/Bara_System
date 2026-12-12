@@ -8,8 +8,13 @@
  * 7 그룹은 memory-schema-groups-pipeline.ts 에 있다.
  */
 
-import { RERANKER_MAX_PAIR_TOKENS_MAX, RERANKER_MAX_PAIR_TOKENS_MIN } from "../memory/reranker-limits.ts";
+import {
+  RERANKER_MAX_PAIR_TOKENS_MAX,
+  RERANKER_MAX_PAIR_TOKENS_MIN,
+  RERANKER_MAX_WINDOWS_PER_CANDIDATE,
+} from "../memory/reranker-limits.ts";
 import type { GroupSchema } from "./memory-schema-types.ts";
+import { CONFLICT_MODES } from "./memory-settings-types.ts";
 
 export const searchGroup = {
   type: "object",
@@ -30,7 +35,7 @@ export const searchGroup = {
       type: "number",
       title: "충돌 검사 시작 점수 (모델 연동)",
       description:
-        "이 점수 위 노드 쌍은 충돌 후보 검사 대상 (옛 conflictLow). default -1 = 모델 연동 (bge-m3 0.55). 0~1 값을 직접 넣으면 그 값이 우선 (사용자 오버라이드). bge-m3 값은 실측 분포(관련 0.559 / 무관 0.49) 기반 추정 — 감사 H1 후 sweep 재측정 확정 대상.",
+        "이 점수 위 노드 쌍은 충돌 후보 검사 대상 (옛 conflictLow). default -1 = 모델 연동 (모델별 등록값 conflictLow). 0~1 값을 직접 넣으면 그 값이 우선 (사용자 오버라이드). bge-m3 값은 바뀐 사실 쌍과 충돌 아님 쌍의 실측 분포로 정했다(2026-12 재측정).",
       default: -1,
       minimum: -1,
       maximum: 1,
@@ -43,6 +48,15 @@ export const searchGroup = {
       default: -1,
       minimum: -1,
       maximum: 1,
+    },
+    conflictMode: {
+      type: "string",
+      title: "충돌 후보 처리 방식",
+      description:
+        '비슷하지만 서로 어긋나 보이는 두 기억을 찾았을 때 어떻게 할지 정한다. 표시만(flag): 두 기억 모두 검색에 그대로 나오고 "충돌 후보"로 표시된다. 옛 동작(hide): 새로 들어온 쪽을 "확인 필요(disputed)"로 바꿔 기본 검색에서 숨긴다. 서버를 다시 시작해야 적용된다.',
+      default: CONFLICT_MODES[0],
+      enum: CONFLICT_MODES,
+      "x-ui": { widget: "select" },
     },
     mentionBoost: {
       type: "number",
@@ -119,6 +133,15 @@ export const searchGroup = {
           minimum: -1,
           maximum: 1,
         },
+        rerankerAbsolute: {
+          type: "number",
+          title: "리랭커 점수 하한 (모델 연동)",
+          description:
+            "AI 검색에서 리랭커가 채점한 결과 중 점수가 이 값보다 낮은 것을 응답에서 뺀다. default -1 = 리랭커 모델 연동 (기본 리랭커 모델은 등록된 값을 쓴다). 0~1 값을 직접 넣으면 그 값이 우선한다 (사용자 지정). 등록되지 않은 리랭커 모델을 쓰면 이 칸에 값을 넣어야 서버가 시작된다. -1 또는 0~1 만 받는다. 서버 시작 때 한 번 읽으므로 바꾸면 재시작해야 반영된다.",
+          default: -1,
+          minimum: -1,
+          maximum: 1,
+        },
         margin: {
           type: "number",
           title: "기준선 여유값 (baselineMargin 방식 전용)",
@@ -170,9 +193,9 @@ export const rerankerGroup = {
     },
     topK_input: {
       type: "integer",
-      title: "재정렬 입력 후보 수",
+      title: "재정렬 채점 쌍 수 상한",
       description:
-        "운영 최종 점수 (중립 RRF + cue 가중치 / search-tuning.ts 상수) 상위 N 후보를 재정렬 입력으로 회수 (spec 11.1.1). default 30.",
+        `검색 한 번에 리랭커가 채점하는 (질의, 글 조각) 쌍 수의 상한 — index·full 공통. 긴 글은 한 쌍이 재정렬 쌍 최대 토큰 수(maxPairTokens) 안에 드는 조각 여러 개(후보당 최대 ${RERANKER_MAX_WINDOWS_PER_CANDIDATE}개)로 나눠 채점하므로 채점되는 후보 수는 이 값 이하다. 후보는 운영 최종 점수 순서로 쌍을 받는다 (단계 D 설계 5.4). default 30.`,
       default: 30,
       minimum: 1,
     },
@@ -180,7 +203,7 @@ export const rerankerGroup = {
       type: "integer",
       title: "재정렬 출력 결과 수",
       description:
-        "재정렬 후 상위 N 결과만 회신. default 5. topK_input 보다 작거나 같게 둔다.",
+        "AI 기본 검색(full)에서 재정렬 뒤 회신하는 결과 수의 상한. default 5. 리랭커가 채점한 결과가 이보다 적으면 그 수만큼만 회신한다 — 채점 쌍 수 상한(topK_input)에 막혀 채점받지 못한 후보로 채우지 않는다. topK_input 은 결과 수가 아니라 (질의, 글 조각) 쌍 수라 두 값의 크기를 견줄 필요는 없다. 목록 방식 검색(responseMode='index')은 이 값이 아니라 search.indexModeLimit(또는 요청의 limit)을 따른다.",
       default: 5,
       minimum: 1,
     },
@@ -188,7 +211,7 @@ export const rerankerGroup = {
       type: "integer",
       title: "재정렬 쌍 최대 토큰 수",
       description:
-        "(질의, 글) 한 쌍을 리랭커에 넣을 때의 최대 토큰 수. 넘으면 글 뒷부분을 자른다. default 512. 바꾸면 서버 재시작 뒤 반영된다.",
+        `(질의, 글 조각) 한 쌍을 리랭커에 넣을 때의 최대 토큰 수. 글을 자르지 않는다 — 이 한도에서 질의 토큰을 뺀 크기의 조각 여러 개로 글을 나눠 채점한다(후보당 최대 ${RERANKER_MAX_WINDOWS_PER_CANDIDATE}개, 더 긴 글은 그중 몇 조각만 채점하고 부분 채점으로 표시). 질의가 너무 길어 조각 자리가 모자라면 질의 앞부분만 쓴다. default 512. 바꾸면 서버 재시작 뒤 반영된다.`,
       default: 512,
       minimum: RERANKER_MAX_PAIR_TOKENS_MIN,
       maximum: RERANKER_MAX_PAIR_TOKENS_MAX,
@@ -219,14 +242,6 @@ export const valueDecayGroup = {
   description:
     "retriever + 메모리 자동 정리 주기가 공유하는 시간 감쇠 그룹 (Phase 5.7.1 W1 — search 그룹에서 이전).",
   properties: {
-    importanceDecay: {
-      type: "number",
-      title: "중요도 시간 감쇠 계수",
-      description: "검색 가중치 합산에 쓸 importance 감쇠 계수.",
-      default: 0.7,
-      minimum: 0,
-      maximum: 1,
-    },
     recencyHalfLifeDays: {
       type: "number",
       title: "최근성 반감기 (일)",
@@ -245,7 +260,6 @@ export const valueDecayGroup = {
     },
   },
   required: [
-    "importanceDecay",
     "recencyHalfLifeDays",
     "importanceHalfLifeDays",
   ] as const,

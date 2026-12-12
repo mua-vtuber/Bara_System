@@ -48,6 +48,7 @@ import { OllamaClient } from "../llm/ollama-client.ts";
 import { ExtractionMalformedResponseError } from "./extractor-internal/response-errors.ts";
 import { buildExtractionContext } from "./extraction-context.ts";
 import { inputChildSource } from "../test-utils/extraction-placement.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 // ── bge-m3 dedup 임계값 회귀 가드 ────────────────────────────────────────
 
@@ -56,8 +57,9 @@ describe("EXTRACTOR_DUPLICATE_SIM — bge-m3 fallback", () => {
     expect(EXTRACTOR_DUPLICATE_SIM).toBe(0.85);
   });
   test("dedup 임계는 conflict 상한 이상이어야 한다 (의미 거리감 보존)", async () => {
-    const { CONFLICT_SIM_HIGH } = await import("./conflict-checker.ts");
-    expect(EXTRACTOR_DUPLICATE_SIM).toBeGreaterThanOrEqual(CONFLICT_SIM_HIGH);
+    // C-3c 로 충돌 검사기의 상한 상수가 빠져, 남은 단일 출처(factory 맵의 bge-m3 conflictHigh)와 비교한다.
+    const { EMBEDDING_CONFLICT_THRESHOLDS } = await import("../embedding/factory.ts");
+    expect(EXTRACTOR_DUPLICATE_SIM).toBeGreaterThanOrEqual(EMBEDDING_CONFLICT_THRESHOLDS["bge-m3"].conflictHigh);
   });
 });
 
@@ -1058,7 +1060,7 @@ describe("MemoryExtractor — Phase 5.6 W1: provider='off' LLM skip", () => {
       baseUrl: "http://127.0.0.1:1",
       model: "exaone3.5:7.8b",
     });
-    extractor = new MemoryExtractor(llm, store, embedder);
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
   });
   afterEach(() => {
     db.close();
@@ -1097,7 +1099,8 @@ describe("MemoryExtractor — Phase 5.6 W1: provider='off' LLM skip", () => {
     expect(result.bumpedNodeIds).toEqual([]);
     expect(result.items).toEqual([]);
     expect(result.llmRawResponse).toBe("");
-    expect(result.conflictsDetected).toBe(0);
+    // 새로 만든 추출 노드가 없어 저장 뒤 충돌 검사 대기열에 넣은 것도 없다(C-3c).
+    expect(result.conflictScanQueued).toBe(0);
 
     // hashtag wiring 처리됨 — knowledge_nodes 에는 본문 노드 1개(태그는 concept_nodes 에 저장).
     const nodeCount = (
@@ -1149,7 +1152,7 @@ describe("MemoryExtractor — Phase 5.6 W5: skipHashtagWiring 옵션", () => {
       baseUrl: "http://127.0.0.1:1",
       model: "exaone3.5:7.8b",
     });
-    extractor = new MemoryExtractor(llm, store, embedder);
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
   });
   afterEach(() => {
     db.close();
@@ -1265,7 +1268,7 @@ describe("MemoryExtractor — T2 forceJsonFormat 형식 강제 조건부", () =>
   });
 
   test("forceJsonFormat=true → 요청 body 에 format 필드 (jsonSchema) 포함", async () => {
-    const extractor = new MemoryExtractor(llm, store, embedder, {
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder),
       forceJsonFormat: true,
     });
     await extractor.extract({ text: "커피는 좋아하지만 우유는 싫다." });
@@ -1276,7 +1279,7 @@ describe("MemoryExtractor — T2 forceJsonFormat 형식 강제 조건부", () =>
   });
 
   test("forceJsonFormat=false → 요청 body 에 format 필드 미포함 (자유 형식)", async () => {
-    const extractor = new MemoryExtractor(llm, store, embedder, {
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder),
       forceJsonFormat: false,
     });
     await extractor.extract({ text: "커피는 좋아하지만 우유는 싫다." });
@@ -1285,7 +1288,7 @@ describe("MemoryExtractor — T2 forceJsonFormat 형식 강제 조건부", () =>
   });
 
   test("forceJsonFormat 미지정 (default false) → format 필드 미포함", async () => {
-    const extractor = new MemoryExtractor(llm, store, embedder);
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
     await extractor.extract({ text: "커피는 좋아하지만 우유는 싫다." });
     expect(captured).not.toBeNull();
     expect("format" in captured!).toBe(false);
@@ -1364,7 +1367,7 @@ describe("MemoryExtractor — T3 형식-깨짐 한정 1회 재요청", () => {
     db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     store = new SqliteMemoryStore(db, embedder);
     llm = new OllamaClient({ baseUrl: "http://127.0.0.1:1", model: "exaone3.5:2.4b" });
-    extractor = new MemoryExtractor(llm, store, embedder, { forceJsonFormat: false });
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder), forceJsonFormat: false });
     callCount = 0;
     responses = [];
     // 호출마다 responses 의 다음 응답을 돌려준다. 호출 횟수를 센다.
@@ -1507,7 +1510,7 @@ describe("MemoryExtractor — Q2 짧은 단일 의미 스킵 (extract LLM 호출
   });
 
   test("짧은 단일 사실 메모 → LLM 호출 0 + 빈 items", async () => {
-    const extractor = new MemoryExtractor(llm, store, embedder);
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
     const result = await extractor.extract({
       text: "Bara System은 RAG 메모리 시스템이다",
     });
@@ -1517,7 +1520,7 @@ describe("MemoryExtractor — Q2 짧은 단일 의미 스킵 (extract LLM 호출
   });
 
   test("명사구 체언 종결 짧은 메모 → LLM 호출 0 (키워드 흩뜨림 차단)", async () => {
-    const extractor = new MemoryExtractor(llm, store, embedder);
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
     const result = await extractor.extract({
       text: "5월 12일 무지개의원에서 보습 관리 받음",
     });
@@ -1526,7 +1529,7 @@ describe("MemoryExtractor — Q2 짧은 단일 의미 스킵 (extract LLM 호출
   });
 
   test("절 접속 있는 짧은 글 → 스킵 안 함, LLM 호출 발생", async () => {
-    const extractor = new MemoryExtractor(llm, store, embedder);
+    const extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
     await extractor.extract({ text: "커피는 좋아하지만 우유는 싫다" });
     // 스킵 대상이 아니므로 게이트를 통과해 실제 LLM 호출에 도달한다.
     expect(fetchCalls).toBeGreaterThanOrEqual(1);
@@ -1900,7 +1903,7 @@ describe("MemoryExtractor — 명시 person 잠금 e2e (LLM 출력 적용 차단
     store = new SqliteMemoryStore(db, embedder);
     llm = new OllamaClient({ baseUrl: "http://127.0.0.1:1", model: "exaone3.5:2.4b" });
     // forceJsonFormat=false 로 자유 형식 — parseExtractionResponse 관대 파싱.
-    extractor = new MemoryExtractor(llm, store, embedder, { forceJsonFormat: false });
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder), forceJsonFormat: false });
     installLlmPersonResponder();
   });
   afterEach(() => {

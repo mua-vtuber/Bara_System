@@ -20,6 +20,8 @@ import type {
 } from "../../memory/types.ts";
 import type { Embedder } from "../../embedding/types.ts";
 import type { NeighborChunk } from "../../memory/neighbor-chunks.ts";
+import type { InputKind } from "../../memory/input-kind.ts";
+import type { SharedMemoryStatus } from "../../memory/shared-memory-contract.ts";
 import type { FtsHit, VectorHit } from "./args-types.ts";
 import { loadProjectVocab as loadProjectVocabFn } from "../../memory/project-vocab.ts";
 import { computeBM25Cross as computeBM25CrossFn } from "./bm25-cross.ts";
@@ -86,21 +88,21 @@ export class SearchRepository {
   }
 
   /**
-   * 프로젝트 스코프 한정 KNN (T16) — 같은 project_id 노드 안에서만 순위화한다.
-   * project_id NULL(무소속)도 하나의 스코프. 저장 시 유사-중복 검사가 다른
-   * 프로젝트 기억을 후보로 잡지 않게 하는 통로 — 상세는 vec-fts 자유 함수 JSDoc.
+   * 프로젝트 묶음 한정 원본 KNN (T16 → 2026-12-08 단계 B 설계 3.3) — 같은 프로젝트를 가리키는 값
+   * 묶음 안의 원본 노드만 순위화한다. null 은 무소속(project_id IS NULL) 범위. 저장 시 유사-중복
+   * 검사가 다른 프로젝트 기억·파생물을 후보로 잡지 않게 하는 통로 — 상세는 vec-fts 자유 함수 JSDoc.
    */
-  async searchByVectorInProject(
+  async searchOriginsByVectorInProjects(
     queryVec: Float32Array,
     k: number,
-    projectId: string | null,
+    projectIds: readonly string[] | null,
   ): Promise<VectorHit[]> {
-    return vecFts.searchByVectorInProject(
+    return vecFts.searchOriginsByVectorInProjects(
       this.db,
       this.embedder,
       queryVec,
       k,
-      projectId,
+      projectIds,
     );
   }
 
@@ -268,26 +270,6 @@ export class SearchRepository {
    */
   getRawParentOfExtract(extractNodeId: number): number | null {
     return nodeMeta.getRawParentOfExtract(this.db, extractNodeId);
-  }
-
-  /**
-   * 여러 image_caption 자식 → 부모 image_asset 을 한 질의로(T21 index 모드 치환).
-   * 상세는 search-repo-node-meta.getImageAssetParentsOfCaptions(위임 대상).
-   */
-  getImageAssetParentsOfCaptions(
-    captionNodeIds: readonly number[],
-  ): Map<number, number> {
-    return nodeMeta.getImageAssetParentsOfCaptions(this.db, captionNodeIds);
-  }
-
-  /**
-   * 여러 llm_extract 자식 → 부모 원본을 한 질의로(T21 index 모드 치환).
-   * 상세는 search-repo-node-meta.getRawParentsOfExtracts(위임 대상).
-   */
-  getRawParentsOfExtracts(
-    extractNodeIds: readonly number[],
-  ): Map<number, number> {
-    return nodeMeta.getRawParentsOfExtracts(this.db, extractNodeIds);
   }
 
   /**
@@ -620,29 +602,39 @@ export class SearchRepository {
   // 근사이지 누락 마스킹이 아니다 — 저장 구간이 검색 구간과 겹치면 잡고, 안 겹치면
   // 정직하게 뺀다. 순간 일정(event_until NULL)은 끝=시작이라 한 점 검색과 같다.
 
+  // 맞음 조건(검색은 저장 날짜까지, 계산은 사건 날짜만)은 basis 로 고르고, 조건 SQL 은
+  // search-repo-filters.ts 의 dateRangeMatchSql 한 곳이다(단계 E 설계 6.1).
+
   filterNodeIdsByDateRange(
     nodeIds: readonly number[],
     since: string,
     until: string,
+    basis: filters.DateMatchBasis,
   ): Set<number> {
-    return filters.filterNodeIdsByDateRange(this.db, nodeIds, since, until);
+    return filters.filterNodeIdsByDateRange(this.db, nodeIds, since, until, basis);
   }
 
   selectNodeIdsByDateRange(
     since: string,
     until: string,
     limit: number,
+    basis: filters.DateMatchBasis,
   ): Set<number> {
-    return filters.selectNodeIdsByDateRange(this.db, since, until, limit);
+    return filters.selectNodeIdsByDateRange(this.db, since, until, limit, basis);
   }
 
   /**
    * filterNodeIdsByDateRange 의 전역 변형(T4 pushdown) — 후보 목록 없이 *상한 없이*
-   * 겹치는 id 전부를 선별한다. 옆 selectNodeIdsByDateRange 와 달리 limit 이 없는
+   * 맞는 id 전부를 선별한다. 옆 selectNodeIdsByDateRange 와 달리 limit 이 없는
    * 이유는 통과 집합을 자르면 KNN 후보에서 조용히 누락되기 때문이다(자유 함수 JSDoc).
    */
-  selectAllNodeIdsByDateRange(since: string, until: string): Set<number> {
-    return filters.selectAllNodeIdsByDateRange(this.db, since, until);
+  selectAllNodeIdsByDateRange(since: string, until: string, basis: filters.DateMatchBasis): Set<number> {
+    return filters.selectAllNodeIdsByDateRange(this.db, since, until, basis);
+  }
+
+  /** 주어진 id 가운데 저장 날짜로만 날짜 범위에 맞은 id(받은 순서). 검색 응답 savedOnlyIds 용. */
+  selectNodeIdsSavedOnlyInRange(nodeIds: readonly number[], since: string, until: string): number[] {
+    return filters.selectNodeIdsSavedOnlyInRange(this.db, nodeIds, since, until);
   }
 
   // ── 같은 문서 인접 청크 조회 (14b T1 / 14.5 토대) ──────────────────────────
@@ -693,8 +685,9 @@ export class SearchRepository {
   // 검색 결과로 노출하지 않는다. 엔티티 검색은 *통로(conduit)* 다: 검색어가
   // 한 프로젝트·사람을 짚으면, 그 엔티티에 연결된 *자산 글* 을 후보 pool 로
   // 끌어올린다. 자산 글 합류 규칙(개념 채널과 같은 정신):
-  //   - 프로젝트 hit → getNodesByProjectId 로 그 project_id 를 가진 글을 끌어온다
-  //     (knowledge_nodes.project_id = 프로젝트 직접 연결).
+  //   - 프로젝트 hit 는 작업 D1d 부터 검색 후보를 만들지 않는다(프로젝트는 scope
+  //     거름과 저장 때 판정으로만 쓰인다). searchProjectsByFts 는 그래프 화면 검색이
+  //     쓴다.
   //   - 사람 hit → 이미 있는 node_person_edges(getNodesByConcepts 의 psn_ 통로)로
   //     그 사람이 언급·작성한 글을 끌어온다.
   // 실제 후보 합류·RRF 합산은 retriever(Task 8) 책임이다 — 이 task 는 *후보를
@@ -724,29 +717,6 @@ export class SearchRepository {
     return entityChannel.searchProjectsByFts(this.db, query, limit);
   }
 
-  /**
-   * 검색어 → 프로젝트 의미 매칭(entities_vec KNN). projectId + distance(분류 단계4 T7'b).
-   *
-   * 프로젝트 본체가 범용 entities 로 옮겨져 옛 project_summary_vec 대신 범용 색인
-   * entities_vec 를 KNN 한다. vec0 는 JOIN 으로 감싸면 "LIMIT or 'k = ?' constraint is
-   * required" 에러가 나므로 (1) entities_vec 단독 KNN 으로 rowid+distance 를 뽑고 (2)
-   * 그 rowid 를 entities 에서 type_name='project' 로 걸러 project_id 로 풀어 KNN 거리
-   * 순서를 보존해 회신한다. KNN 결과에 다른 종류가 섞여 프로젝트가 밀려날 수 있어 k 의
-   * 넉넉한 배수만큼 단독 KNN 으로 끌어온 뒤 프로젝트만 골라 k 개로 자른다(under-return
-   * 방지). 이름은 projectsByVector 이나 *내부는 범용 entities_vec 를 type_name='project'
-   * 로 필터*한다(T7'b 통일 — 옛 project_summary_vec 를 읽는다고 오해 금지·사람 A 의
-   * searchPersonsByVector(person_vec 전용)와 대칭). 시그니처·회신 모양 불변(호출처
-   * retrieve-channels 무접촉). 차원은
-   * embedder.dimension(글 모델 단일 출처)과 일치해야 한다 — 불일치는 throw(silent
-   * fallback 금지). graceful: entities_vec 가 비면 KNN 이 [] 를 돌려준다(에러 아님).
-   */
-  async searchProjectsByVector(
-    queryVec: Float32Array,
-    k: number,
-  ): Promise<Array<{ projectId: string; distance: number }>> {
-    return entityChannel.searchProjectsByVector(this.db, this.embedder, queryVec, k);
-  }
-
   /** 검색어 → 사람 글자 매칭(persons_fts trigram). personId + score. */
   async searchPersonsByFts(
     query: string,
@@ -757,24 +727,24 @@ export class SearchRepository {
 
   /**
    * 검색어 → 사람 의미 매칭(person_vec KNN). personId + distance.
-   * searchProjectsByVector 와 같은 KNN→rowid 풀이 패턴(person_rowid → persons.rowid
+   * KNN→rowid 풀이 패턴(person_rowid → persons.rowid
    * → person_id). graceful: person_vec 가 비면 KNN 이 [] 를 돌려준다(에러 아님).
+   * cosine 이 minCosine 미만인 사람은 뺀다(작업 D1d — 값은 entityMatchThresholdOf).
    */
   async searchPersonsByVector(
     queryVec: Float32Array,
     k: number,
+    minCosine: number,
   ): Promise<Array<{ personId: string; distance: number }>> {
-    return entityChannel.searchPersonsByVector(this.db, this.embedder, queryVec, k);
+    return entityChannel.searchPersonsByVector(this.db, this.embedder, queryVec, k, minCosine);
   }
 
   /**
    * 한 프로젝트(project_id)에 직접 연결된 자산 글 nodeId 목록을 반환한다.
    *
-   * 프로젝트 검색 hit 가 자기에 연결된 글을 후보 pool 로 끌어오는 통로다 —
-   * 프로젝트·사람은 INTEGER 자산 글이 *아니므로*, 검색어가 프로젝트를 짚으면
-   * 그 프로젝트의 글(knowledge_nodes.project_id 일치)을 후보로 합류시킨다.
-   * 사람 쪽 대응 통로는 node_person_edges(getNodesByConcepts 의 psn_ 갈래)다.
-   * 실제 합류·RRF 는 retriever(Task 8) — 이 메서드는 통로일 뿐 점수 계산 0.
+   * 집계 후보(compute-candidates.ts 의 프로젝트 칸)가 쓴다. 작업 D1d 에서 검색
+   * 통로(프로젝트 통로·사람 통로의 프로젝트 갈래)는 이 메서드를 더 부르지 않는다 —
+   * 그 프로젝트의 아무 글이나 후보로 넣던 결점이었다.
    *
    * graceful: 그 project_id 글이 0개면 빈 배열(정직한 빈 상태 — 에러 아님).
    * knowledge_nodes 테이블 누락은 SQLite 구체 에러를 전파한다(빈 배열 위장 안 함).
@@ -787,42 +757,6 @@ export class SearchRepository {
       )
       .all(projectId, limit) as Array<{ id: number }>;
     return rows.map((r) => r.id);
-  }
-
-  /**
-   * 한 프로젝트의 참여자 person_id 목록(프로젝트 → 사람 1-hop /
-   * entity_relation_edges(participated_by)). 같은 사람이 여러 번 잡혀도 person_id
-   * 1개로 묶는다(DISTINCT). graceful: 참여자 0명이면 빈 배열(에러 아님). 테이블
-   * 누락은 SQLite 에러 전파.
-   */
-  getProjectParticipantPersonIds(projectId: string): string[] {
-    if (!projectId) return [];
-    const rows = this.db
-      .query(
-        `SELECT DISTINCT target_id AS person_id FROM entity_relation_edges
-          WHERE source_type = 'project' AND source_id = ?
-            AND target_type = 'person' AND relation = 'participated_by'`,
-      )
-      .all(projectId) as Array<{ person_id: string }>;
-    return rows.map((r) => r.person_id);
-  }
-
-  /**
-   * 한 사람이 참여한 프로젝트 project_id 목록(사람 → 프로젝트 1-hop /
-   * entity_relation_edges(participated_by) 의 반대 방향). getProjectParticipantPersonIds
-   * 와 짝인 양방향 통로다. 같은 사람이 한 프로젝트에 여러 번 잡혀도 project_id
-   * 1개로 묶는다(DISTINCT). graceful: 참여 프로젝트 0개면 빈 배열(에러 아님).
-   */
-  getPersonProjectIds(personId: string): string[] {
-    if (!personId) return [];
-    const rows = this.db
-      .query(
-        `SELECT DISTINCT source_id AS project_id FROM entity_relation_edges
-          WHERE target_type = 'person' AND target_id = ?
-            AND source_type = 'project' AND relation = 'participated_by'`,
-      )
-      .all(personId) as Array<{ project_id: string }>;
-    return rows.map((r) => r.project_id);
   }
 
   // ── memory_type 한정 query 필터 (1.2 / 1.1c filter 가족 정합) ──────────────
@@ -859,4 +793,15 @@ export class SearchRepository {
   selectNodeIdsByMemoryType(memoryType: MemoryType): Set<number> {
     return filters.selectNodeIdsByMemoryType(this.db, memoryType);
   }
+
+  /** 원본의 inputKind 가 목록에 드는 노드(원본과 그 파생물) — 전역 선별(단계 E 5.2). */
+  selectNodeIdsByOriginInputKind(kinds: readonly InputKind[]): Set<number> {
+    return filters.selectNodeIdsByOriginInputKind(this.db, kinds);
+  }
+
+  /** 공유 기억 상태(칸 없음 = active)가 목록에 드는 노드 — 전역 선별(단계 E 5.2). */
+  selectNodeIdsByStatus(statuses: readonly SharedMemoryStatus[]): Set<number> {
+    return filters.selectNodeIdsByStatus(this.db, statuses);
+  }
 }
+

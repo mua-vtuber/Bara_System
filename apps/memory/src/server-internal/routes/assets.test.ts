@@ -16,6 +16,7 @@
  * 임베더 미사용이라 곧장 AssetStore + store 만 가동).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -141,6 +142,7 @@ beforeEach(() => {
   // 의존 0 회피 정신.
   const storeStub = { getRawDb: () => db } as unknown as SqliteMemoryStore;
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store: storeStub,
     // 본 두 라우트는 retriever / assembler 안 건드림 — undefined cast 한 한.
     retriever: undefined as unknown as MemoryApiDeps["retriever"],

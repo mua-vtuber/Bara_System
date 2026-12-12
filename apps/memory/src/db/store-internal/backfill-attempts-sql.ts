@@ -1,5 +1,5 @@
 /**
- * store-internal/backfill-attempts-sql.ts — 백필 실패 기록 표(v50)의 이름·종류·상태와 "막힘" SQL 조각 단일 출처
+ * store-internal/backfill-attempts-sql.ts — 백필 실패 기록 표(v50, 종류 목록은 v53)의 이름·종류·상태와 "막힘" SQL 조각 단일 출처
  * (2026-10-14 backfill-retry-ledger spec 4.1·4.5).
  *
  * "막힌 대상" = 멈춤(terminal_failure)이거나 다시 시도 시각(next_retry_at)이 아직 오지 않은 대상. 백필 스케줄러의 후보
@@ -9,11 +9,14 @@
 
 export const BACKFILL_ATTEMPTS_TABLE = "backfill_attempts";
 
-/** 기록 종류 — v50 CHECK 와 같은 목록. */
-export const BACKFILL_ATTEMPT_KINDS = ["extraction", "caption"] as const;
+/**
+ * 기록 종류 — v53 CHECK 와 같은 목록. conflict_scan = 저장 뒤 문장 단위 충돌 검사(2026-12-08 단계 C 16.7.6)의 실패,
+ * target_key 는 추출과 같은 노드 id 10진 문자열(extractionTargetKey).
+ */
+export const BACKFILL_ATTEMPT_KINDS = ["extraction", "caption", "conflict_scan"] as const;
 export type BackfillAttemptKind = (typeof BACKFILL_ATTEMPT_KINDS)[number];
 
-/** 기록 상태 — v50 CHECK 와 같은 목록. 성공은 줄을 지우므로 상태가 없다. */
+/** 기록 상태 — v50(v53 도 그대로) CHECK 와 같은 목록. 성공은 줄을 지우므로 상태가 없다. */
 export const BACKFILL_ATTEMPT_STATUSES = ["retryable_failure", "terminal_failure"] as const;
 export type BackfillAttemptStatus = (typeof BACKFILL_ATTEMPT_STATUSES)[number];
 

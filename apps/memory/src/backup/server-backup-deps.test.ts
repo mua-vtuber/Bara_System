@@ -15,7 +15,13 @@ import { createSettingsRoutes } from "../settings/routes.ts";
 import { SecretStore } from "../settings/secrets.ts";
 import { runBackupRound } from "./backup-runner.ts";
 import { makeEnv, type BackupTestEnv } from "./backup-test-env.ts";
-import { serverBackupRunDeps } from "./server-backup-deps.ts";
+import { serverBackupRouteDeps, serverBackupRunDeps } from "./server-backup-deps.ts";
+import { Hono } from "hono";
+import { OPS_REPAIR_ERROR_CODES } from "../memory/ops-repair/items.ts";
+import { runPreWriteBackup } from "../server-internal/pre-write-backup.ts";
+import { registerBackupRoutes } from "../server-internal/routes/backup.ts";
+import { MEMORY_DEFAULTS } from "../settings/memory-schema.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
 
 const KEY_PATH = "llm.cleanup.anthropicApiKey";
 const KEY = "sk-ant-test-backup-pair";
@@ -55,17 +61,36 @@ test("settings·비밀값이 data/ 밖(.env.example 배치)에 있으면 백업 
 
   const { roundDir, manifest } = await runBackupRound(
     serverBackupRunDeps({
-      db: e.db,
       dbPath: e.file,
       backupDir: e.backupDir,
       assetDir: e.assetDir,
       settingsFiles,
       sseTokenFilePath: join(e.dir, "sse-tokens.json"),
     }),
+    new AbortController().signal,
   );
 
   expect(manifest.files.map((f) => f.name)).toContain("secrets.json");
   expect(readFileSync(join(roundDir, "secrets.json"))).toEqual(readFileSync(realSecretsPath));
   expect(new SecretStore(join(roundDir, "secrets.json")).get(KEY_PATH)).toBe(KEY);
   expect(readFileSync(join(roundDir, "memory-settings.json"))).toEqual(readFileSync(settingsFiles.settingsPath));
+});
+
+test("라우트용 백업 묶음의 enabled 는 살아 있는 설정을 읽는다 — 저장으로 설정이 바뀌면 /backup/status 와 실행 전 백업이 바로 따른다", async () => {
+  const e = makeEnv();
+  envs.push(e);
+  let live = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+  live.backup.enabled = true;
+  const backup = serverBackupRouteDeps(() => live, { dbPath: e.file, settingsFilePath: e.settingsPath });
+  expect(backup.backupDir).toBe(live.backup.dir);
+  const app = new Hono();
+  registerBackupRoutes(app, { store: { getRawDb: () => e.db }, backup } as never);
+  const enabledOf = async () => ((await (await app.request("/backup/status")).json()) as { enabled: boolean }).enabled;
+  expect(await enabledOf()).toBe(true);
+  // index.ts 의 설정 다시 읽기처럼 변수 자체를 새 객체로 바꾼다.
+  live = { ...live, backup: { ...live.backup, enabled: false } };
+  expect(await enabledOf()).toBe(false);
+  expect(await runPreWriteBackup(backup)).toMatchObject({ ok: false, code: OPS_REPAIR_ERROR_CODES.BACKUP_UNAVAILABLE });
+  backup.runRoundNow = async () => "done";
+  expect(await runPreWriteBackup(backup)).toMatchObject({ ok: false, status: 503, code: OPS_REPAIR_ERROR_CODES.BACKUP_DISABLED });
 });

@@ -16,6 +16,7 @@
  *       (Phase 11d 회귀 게이트 — 옛 봇 전용 type="image" 케이스가 못 잡던 갭).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -73,7 +74,7 @@ beforeEach(() => {
   const assetStore = new AssetStore(dir);
   // getMemorySettings 는 nonexistent path 에서 default 반환 (settings.ts 동작 정합).
   const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
-  app = buildMemoryApi({ store, retriever, assembler, assetStore, getSettings: () => settings });
+  app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, assetStore, getSettings: () => settings });
 });
 
 afterEach(() => {
@@ -1177,6 +1178,7 @@ describe("POST /ingest", () => {
     };
     const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
     const appWithImage = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -1270,6 +1272,7 @@ describe("POST /ingest", () => {
     };
     const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
     const appWithImage = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -1369,6 +1372,7 @@ describe("POST /ingest", () => {
     };
     const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
     const appWithImage = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -1427,6 +1431,7 @@ describe("POST /ingest", () => {
     };
     const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
     const appWithImage = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -1545,6 +1550,7 @@ describe("POST /ingest", () => {
     };
     const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
     const appWithImage = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -1618,6 +1624,7 @@ describe("POST /ingest", () => {
     };
     const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
     return buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -1764,6 +1771,7 @@ describe("POST /ingest", () => {
     };
     const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
     const appWithImage = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -1845,6 +1853,7 @@ describe("POST /ingest", () => {
       embedImage: embedImageResult,
     };
     const appWithImage = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -1951,6 +1960,7 @@ describe("POST /ingest", () => {
     function buildAppWithImage(): Hono {
       const settings = getMemorySettings("/nonexistent-default-ingest-test", "/nonexistent-default-ingest-test.secrets.json");
       return buildMemoryApi({
+        cleanupSchedule: TEST_CLEANUP_SCHEDULE,
         store,
         retriever: new HybridRetriever(store, embedder),
         assembler: new ContextAssembler(),
@@ -2081,6 +2091,7 @@ describe("POST /ingest", () => {
     const db2 = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     const store2 = new SqliteMemoryStore(db2, embedder);
     const app2 = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store: store2,
       retriever: new HybridRetriever(store2, embedder),
       assembler: new ContextAssembler(),
@@ -2127,6 +2138,7 @@ describe("POST /ingest — S5 본문 # 태그 인식(폼 전송 없이)", () => 
     const assetStore = new AssetStore(dir2);
     const settings = getMemorySettings("/nonexistent-default-ingest-s5", "/nonexistent-default-ingest-s5.secrets.json");
     app3 = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store: store3,
       retriever,
       assembler,

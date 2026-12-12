@@ -34,6 +34,7 @@ import {
   commitBackfillCandidate,
   prepareBackfillCandidate,
 } from "../../memory/backfill-extraction.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING, requireLiveSettings, SettingsWiringMissingError } from "../settings-wiring.ts";
 
 /** 준비 단계가 후보를 건너뛴 이유(prepareBackfillCandidate 가 null 을 돌려준 경우). */
 const SKIPPED_AT_PREPARE_REASON =
@@ -69,6 +70,15 @@ export function registerCleanupRoutes(app: Hono, deps: MemoryApiDeps): void {
         "extractor not configured — backfill requires an LLM client",
       );
     }
+    // 설정 extractor.aiRecords.decompose 를 모르면 어떤 후보도 고르지 않는다(Bx1 — 배선 없으면 503).
+    let settings;
+    try {
+      settings = requireLiveSettings(deps.getSettings, AI_RECORDS_DECOMPOSE_SETTING);
+    } catch (e) {
+      if (e instanceof SettingsWiringMissingError) return err(c, 503, e.message);
+      throw e;
+    }
+    const excludeAiAuthored = settings.extractor.aiRecords.decompose !== true;
 
     let body: {
       since?: unknown;
@@ -96,13 +106,11 @@ export function registerCleanupRoutes(app: Hono, deps: MemoryApiDeps): void {
       limit,
       since,
       minImportance,
+      excludeAiAuthored,
     });
 
     // 저장 경로와 같은 청크 설정 — 긴 원문 후보는 추출하지 않고 재청크한다(WP-B1-31).
-    const chunkingSettings = deps.getSettings?.().chunking;
-    const chunking = chunkingSettings
-      ? { tokenCap: chunkingSettings.tokenCap, minChunkTokens: chunkingSettings.minChunkTokens }
-      : undefined;
+    const chunking = { tokenCap: settings.chunking.tokenCap, minChunkTokens: settings.chunking.minChunkTokens };
 
     let processed = 0;
     let stored = 0;
@@ -136,7 +144,8 @@ export function registerCleanupRoutes(app: Hono, deps: MemoryApiDeps): void {
           else processed += 1;
           continue;
         }
-        const outcome = await commitBackfillCandidate(deps.extractor, store, prepared);
+        // 잠금 안 재확인은 후보를 뽑을 때와 같은 변수(excludeAiAuthored)를 쓴다 — 설정을 다시 읽지 않는다.
+        const outcome = await commitBackfillCandidate(deps.extractor, store, prepared, { excludeAiAuthored });
         if (outcome.kind === "discarded") {
           console.warn(`[cleanup] 기억 ${candidate.id} 추출 결과 버림: ${outcome.reason}`);
           discarded.push({ nodeId: candidate.id, reason: outcome.reason });

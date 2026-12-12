@@ -85,9 +85,10 @@ export function scratch(name: string): string {
   return root;
 }
 
-/** A backup's manifest as the exporter writes it, with `attachments` attachment entries. */
-export function manifest(createdAt: string, memories: number, archived: number, attachments: number, extra: Record<string, number> = {}) {
-  return { format: "bara-memory", version: 1, archiveId: "a", createdAt, source: { appVersion: "0.1.0", schemaVersion: 47 },
+/** A backup's manifest as the exporter writes it, with `attachments` attachment entries. `version` is the text format's
+ * version (1, or 2 which also carries the item-register collections). */
+export function manifest(createdAt: string, memories: number, archived: number, attachments: number, extra: Record<string, number> = {}, version = 1) {
+  return { format: "bara-memory", version, archiveId: "a", createdAt, source: { appVersion: "0.1.0", schemaVersion: 47 },
     collections: Object.fromEntries(Object.entries({ memories, archivedMemories: archived, ...extra })
       .map(([name, count]) => [name, { file: `collections/${name}.json`, count, sha256: "0".repeat(64) }])),
     allocators: {}, attachments: Array.from({ length: attachments }, (_, index) => ({ sha256: String(index).repeat(64).slice(0, 64), extension: "png",

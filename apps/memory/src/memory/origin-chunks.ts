@@ -11,14 +11,16 @@ import type { SqliteMemoryStore } from "../db/store.ts";
 import type { AddNodeArgs } from "../db/store-internal/args-types.ts";
 import { chunkDocument, DEFAULT_TOKEN_CAP } from "./chunker.ts";
 import { contentHash } from "./content-hash.ts";
+import { INPUT_KIND_METADATA_KEY, readInputKind, type InputKind } from "./input-kind.ts";
 import type { NodeProvenance } from "./node-sources/source-ref.ts";
 import { toNfc } from "./nfc.ts";
+import { nodeEmbeddingText } from "./node-embedding-text.ts";
 import {
   inheritSharedMemoryForDerived,
   readSharedMemory,
   type SharedMemoryState,
 } from "./shared-memory-contract.ts";
-import { estimateTokens } from "./token-counter.ts";
+import { fitsChunkBudget } from "./token-counter.ts";
 import type { MemoryNode } from "./types.ts";
 
 /** 청크 분해 설정 — settings.chunking 슬롯에서 동적으로 읽어 넘긴다. */
@@ -39,17 +41,23 @@ export interface OriginChunkSource {
   chunking?: ChunkingSettings;
   /** 원문의 서버 신뢰 상태. 청크는 evidenceRefs 를 뺀 상태를 이어받는다(SA-0). */
   sharedMemory?: SharedMemoryState;
+  /**
+   * 원문의 저장 종류(2026-12-08 단계 B 설계 2.5 — 파생물은 원본의 inputKind 를 그대로 갖는다). 없으면(옛 데이터·문서)
+   * 청크에도 칸을 만들지 않는다.
+   */
+  inputKind?: InputKind;
 }
 
 /**
- * 긴 글 판정(D3) — 토큰 추정치가 청크 한도를 넘으면 원본에 검색·추출용 청크를 붙인다.
- * 한도 미지정 시 chunkDocument 와 같은 DEFAULT_TOKEN_CAP 을 쓴다(판정과 분해가 같은 한도).
+ * 긴 글 판정(D3) — 글 전체가 청크 하나로 들어가지 않으면(fitsChunkBudget 거짓) 원본에 검색·추출용 청크를 붙인다.
+ * fitsChunkBudget 은 어림 토큰 한도와 임베딩 모델 상한(단계 F 설계 2.3)을 함께 보고, chunkDocument 의 조각
+ * 나누기도 같은 함수를 본다. 한도 미지정 시 chunkDocument 와 같은 DEFAULT_TOKEN_CAP 을 쓴다(판정과 분해가 같은 한도).
  */
 export function exceedsChunkTokenCap(
   content: string,
   chunking: ChunkingSettings | undefined,
 ): boolean {
-  return estimateTokens(content) > (chunking?.tokenCap ?? DEFAULT_TOKEN_CAP);
+  return !fitsChunkBudget(content, chunking?.tokenCap ?? DEFAULT_TOKEN_CAP);
 }
 
 /** 청크 노드 인자 — 저장(saveChunks)과 재청크(writeOriginChunksAtomic)가 같은 모양을 쓴다. */
@@ -70,6 +78,7 @@ export function chunkNodeArgs(args: OriginChunkSource, originNodeId: number): Ad
     project_id: args.projectId,
     metadata: {
       ...(chunkSharedMemory !== undefined ? { sharedMemory: chunkSharedMemory } : {}),
+      ...(args.inputKind !== undefined ? { [INPUT_KIND_METADATA_KEY]: args.inputKind } : {}),
       parentNodeId: originNodeId,
       chunkIndex: chunk.index,
     },
@@ -106,7 +115,7 @@ export async function writeOriginChunksAtomic(
     throw new Error(`원문 ${origin.id}: 본문을 나눈 청크가 0개다`);
   }
   const contents = argsList.map((args) => toNfc(args.content));
-  const vectors = await store.embedder.embedBatch(contents);
+  const vectors = await store.embedder.embedBatch(contents.map(nodeEmbeddingText));
   if (vectors.length !== contents.length) {
     throw new Error(`원문 ${origin.id}: 청크 임베딩 수가 다르다(${vectors.length}/${contents.length})`);
   }
@@ -136,14 +145,18 @@ export async function writeOriginChunksAtomic(
   return chunkNodeIds;
 }
 
-/** 재청크 입력 — 원문 행에서 저장 때와 같은 칸을 만든다. 신뢰 상태는 원문의 현재 상태다. */
-function chunkSourceFromOrigin(
+/**
+ * 재청크 입력 — 원문 행에서 저장 때와 같은 칸을 만든다. 신뢰 상태는 원문의 현재 상태다. 파생물 다시 만들기의 재청크
+ * (memory/derived-rebuild/)도 이 함수와 chunkNodeArgs 로 나눈다(나누기 규칙 한 벌, 단계 F 설계 3.3 R62).
+ */
+export function chunkSourceFromOrigin(
   origin: MemoryNode,
   chunking: ChunkingSettings | undefined,
 ): OriginChunkSource {
   // 현재 원문(active)의 상태라 철회·대체 표시는 없다. 새 청크가 그런 칸을 이어받지 않게 뺀다.
   const { invalidatedBy: _invalidatedBy, supersededBy: _supersededBy, ...current } =
     readSharedMemory(origin.metadata);
+  const inputKind = readInputKind(origin.metadata);
   return {
     content: origin.content,
     source: origin.platform,
@@ -151,5 +164,6 @@ function chunkSourceFromOrigin(
     projectId: origin.projectId,
     chunking,
     sharedMemory: { ...current, revision: 0 },
+    ...(inputKind !== null ? { inputKind } : {}),
   };
 }

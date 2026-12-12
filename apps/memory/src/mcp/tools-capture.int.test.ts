@@ -5,6 +5,7 @@
  * (tools-memory.int.test.ts T4 harness 재사용). outer Hono(createAuthGate) 로
  * 인증 게이트를 실제로 태워 adapterId 전파(spec 7.3)까지 검증한다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -23,6 +24,7 @@ import { createAuthGate } from "../server-internal/auth-gate.ts";
 import type { MemoryApiDeps } from "../server-internal/types.ts";
 import { EventRepository, type EventRecord } from "../db/store-internal/event-repository.ts";
 import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
 import { EVENT_TYPES, EventBus } from "../server-internal/event-bus.ts";
 import { registerMcpRoutes } from "./server.ts";
 
@@ -40,6 +42,9 @@ let eventBus: EventBus;
 let receivedEvents: EventRecord[];
 let server: ReturnType<typeof Bun.serve>;
 let client: Client;
+/** 저장 도구가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+let deps: MemoryApiDeps;
 
 beforeEach(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), "bara-mcp-capture-"));
@@ -49,8 +54,8 @@ beforeEach(async () => {
   const assembler = new ContextAssembler();
   eventBus = new EventBus(new EventRepository(db));
   receivedEvents = [];
-  eventBus.subscribe("test-observer", (record) => receivedEvents.push(record));
-  const deps: MemoryApiDeps = { store, retriever, assembler, eventBus };
+  eventBus.subscribe("test-observer", (record) => receivedEvents.push(record), () => {});
+  deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, eventBus, getSettings: () => settings };
 
   const sseTokens = new SseTokenStore(join(tmpDir, "tokens.json"));
   const token = sseTokens.issueToken("claude-code");
@@ -153,6 +158,19 @@ test("(c-2) save_preference → tag 선호 + memoryType preference", async () =>
   expect(node!.memoryType).toBe("preference");
 });
 
+test("(c-3b) 설정 배선(getSettings)이 없으면 save_question 은 DISABLED 로 멈추고 아무것도 쓰지 않는다 (Bx1)", async () => {
+  deps.getSettings = undefined;
+  const nodesBefore = (db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n;
+  const sourcesBefore = (db.query("SELECT COUNT(*) AS n FROM memory_node_sources").get() as { n: number }).n;
+  const res = await client.callTool({ name: "save_question", arguments: { content: "배선 없는 질문 저장 시도" } });
+  expect(res.isError).toBe(true);
+  const body = toolResultJson(res) as { code: string; message: string };
+  expect(body.code).toBe("DISABLED");
+  expect(body.message).toContain("extractor.aiRecords.decompose");
+  expect((db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n).toBe(nodesBefore);
+  expect((db.query("SELECT COUNT(*) AS n FROM memory_node_sources").get() as { n: number }).n).toBe(sourcesBefore);
+});
+
 test("(c-3) save_question → tag 질문 + memoryType 저장 기본값(도구가 memoryType 인자 미전달)", async () => {
   const plain = await client.callTool({
     name: "store_memory",
@@ -172,6 +190,20 @@ test("(c-3) save_question → tag 질문 + memoryType 저장 기본값(도구가
   expect(node!.metadata?.tags).toContain("질문");
   // memoryType 인자를 넘기지 않았으므로 store_memory(무인자)와 같은 저장 기본값이어야 한다.
   expect(node!.memoryType).toBe(plainNode!.memoryType);
+});
+
+test("(c-4) 저장 도구의 종류가 metadata.inputKind 로 남는다 (2026-12-08 단계 B 설계 2.5)", async () => {
+  const question = toolResultJson(await client.callTool({
+    name: "save_question",
+    arguments: { content: "회고 모임은 격주가 나을까" },
+  }));
+  expect((await store.getNode(question.id))!.metadata?.inputKind).toBe("question");
+
+  const general = toolResultJson(await client.callTool({
+    name: "store_memory",
+    arguments: { content: "회고 모임 장소는 3층 회의실로 바꿨다" },
+  }));
+  expect((await store.getNode(general.id))!.metadata?.inputKind).toBe("general");
 });
 
 test("(d) project 인자 전달 시 노드 projectId 반영", async () => {

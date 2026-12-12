@@ -1,3 +1,4 @@
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -17,7 +18,7 @@ beforeEach(async () => {
   const embedder = new Bgem3Embedder();
   const store = new SqliteMemoryStore(db, embedder);
   app = new Hono();
-  registerArchiveRoutes(app, { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  registerArchiveRoutes(app, { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
   const insert = db.prepare("INSERT INTO knowledge_nodes (content, memory_type, created_at) VALUES (?, 'note', '2026-09-24 10:00:00')");
   const ids: number[] = [];
   for (let i = 1; i <= 205; i++) ids.push(Number(insert.run("기억 " + i).lastInsertRowid));

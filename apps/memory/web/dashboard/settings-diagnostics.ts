@@ -8,6 +8,38 @@ const STAGE_LABELS: Record<string, string> = {
   cleanup: "데이터 정리 작업", backup: "백업", disk: "저장 공간",
 };
 
+const DOCTOR_LABELS = {
+  noticesTitle: "알아 둘 것",
+  stateCountsTitle: "상태 건수",
+  warningsTitle: "참고 사항",
+  unavailableCount: "조회 실패",
+  countUnit: "건",
+} as const;
+
+const STATE_COUNT_LABELS: Record<keyof DoctorReport["stateCounts"], string> = {
+  oldRuleDerivatives: "바꿀 수 있는 옛 규칙 파생물",
+  openConflicts: "열린 충돌",
+  pendingProposals: "대기 중인 정리 제안",
+  hiddenPendingProposals: "숨은 대기 제안",
+  consecutiveFailedCleanupRuns: "정리 전체 실행 연속 실패",
+  originsWithoutInputKind: "저장 종류 기록이 없는 원본",
+  derivedProjectMismatch: "원본과 프로젝트가 다른 파생물",
+};
+
+function listSection(title: string, lines: string[]): HTMLElement {
+  const section = document.createElement("section");
+  const heading = document.createElement("h4");
+  heading.textContent = title;
+  const list = document.createElement("ul");
+  for (const line of lines) {
+    const item = document.createElement("li");
+    item.textContent = line;
+    list.append(item);
+  }
+  section.append(heading, list);
+  return section;
+}
+
 function paragraph(text: string, className = "document-processing-meta"): HTMLParagraphElement {
   const element = document.createElement("p");
   element.className = className;
@@ -36,6 +68,25 @@ export function renderDoctorReport(report: DoctorReport): HTMLElement {
     stages.append(item);
   }
   root.append(stages, paragraph(`기억 ${report.counters.knowledgeNodes}개 · 텍스트 검색 색인 ${report.counters.vecNodes}개 · 글자 검색 색인 ${report.counters.ftsRows}개`));
+  if (report.notices.length > 0) {
+    const section = listSection(DOCTOR_LABELS.noticesTitle, report.notices.map((notice) => notice.message));
+    section.className = "diagnostics-notices";
+    root.append(section);
+  }
+  const countSection = listSection(
+    DOCTOR_LABELS.stateCountsTitle,
+    (Object.keys(STATE_COUNT_LABELS) as Array<keyof typeof STATE_COUNT_LABELS>).map((key) => {
+      const value = report.stateCounts[key];
+      return `${STATE_COUNT_LABELS[key]}: ${value === null ? DOCTOR_LABELS.unavailableCount : `${value}${DOCTOR_LABELS.countUnit}`}`;
+    }),
+  );
+  countSection.className = "diagnostics-state-counts";
+  root.append(countSection);
+  if (report.warnings.length > 0) {
+    const section = listSection(DOCTOR_LABELS.warningsTitle, report.warnings);
+    section.className = "diagnostics-warnings";
+    root.append(section);
+  }
   return root;
 }
 
@@ -47,6 +98,13 @@ function isDoctorReport(value: unknown): value is DoctorReport {
     && report.stages.every((stage) => stage && typeof stage.name === "string" && typeof stage.healthy === "boolean"
       && (stage.detail === undefined || typeof stage.detail === "string"))
     && (cause === null || Boolean(cause && typeof cause.stage === "string" && typeof cause.problem === "string" && typeof cause.fix === "string"))
+    && Array.isArray(report.notices)
+    && report.notices.every((notice) => notice && typeof notice.code === "string" && typeof notice.message === "string")
+    && Array.isArray(report.warnings) && report.warnings.every((warning) => typeof warning === "string")
+    && Boolean(report.stateCounts && (Object.keys(STATE_COUNT_LABELS) as string[]).every((key) => {
+      const value = (report.stateCounts as unknown as Record<string, unknown>)[key];
+      return value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+    }))
     && Boolean(report.counters && [report.counters.knowledgeNodes, report.counters.vecNodes, report.counters.ftsRows]
       .every((count) => Number.isSafeInteger(count) && count >= 0));
 }

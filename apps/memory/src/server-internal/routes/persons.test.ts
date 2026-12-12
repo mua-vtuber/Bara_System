@@ -22,6 +22,7 @@
  * 실 bun:sqlite(:memory:) + 실 Bgem3Embedder. mock 0(데이터 fixture·실패 주입만). 운영 DB 비접근.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -61,7 +62,7 @@ function makeHarness(): Harness {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
   return { app, db, store };
 }
 
@@ -92,7 +93,7 @@ function makeFailingEmbedHarness(): Harness {
   const store = new SqliteMemoryStore(db, failing);
   const retriever = new HybridRetriever(store, failing);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
   return { app, db, store };
 }
 

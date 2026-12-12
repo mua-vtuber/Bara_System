@@ -49,6 +49,7 @@ import type { NodeRepository } from "./node-repository.ts";
 import type { DocumentRepository } from "./document-repository.ts";
 import { contentHash } from "../../memory/content-hash.ts";
 import { toNfc } from "../../memory/nfc.ts";
+import { nodeEmbeddingText } from "../../memory/node-embedding-text.ts";
 import { DocumentOwnerRepository } from "./document-owner-repository.ts";
 
 export interface AddDocumentGraphArgs {
@@ -127,7 +128,7 @@ export class DocumentGraphRepository {
       if (p.args.embedding) continue;
       if (!embedIndexByContent.has(p.content)) {
         embedIndexByContent.set(p.content, embedTexts.length);
-        embedTexts.push(p.content);
+        embedTexts.push(nodeEmbeddingText(p.content));
       }
     }
     const vectors =
@@ -183,9 +184,11 @@ export class DocumentGraphRepository {
     embedIndexByContent: Map<string, number>,
   ): AddNodeResult {
     if (p.sourceType !== "document_chunk") {
-      const existingId = this.nodeRepo.findNodeIdByContentHashSync(
+      // 원본 입력(문서 노드)은 원본에만 흡수한다 — 직접 저장과 같은 규칙(판정 R75).
+      const existingId = this.nodeRepo.findAbsorbingNodeIdForInputSync(
         p.content,
         p.args.project_id ?? null,
+        provenance,
       );
       if (existingId !== null) {
         this.nodeRepo.absorbInputSync(existingId, provenance);

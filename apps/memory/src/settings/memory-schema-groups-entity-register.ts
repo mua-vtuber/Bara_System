@@ -5,6 +5,7 @@
  * 그쪽은 끼우기만 한다. 사용자에게 보이는 제목·설명은 이 스키마가 단일 출처다.
  */
 import { ENTITY_REGISTER_BATCH_SIZE_MAX } from "../memory/cleanup-deep-pass/stage-constants";
+import { MEMORY_DEFAULTS } from "./memory-defaults.ts";
 
 export const cleanupTriggerSchema = {
   type: "string",
@@ -48,8 +49,8 @@ export const entityRegisterSchemaBlock = {
 export const entityRegisterAllocationSchema = {
   type: "number",
   title: "항목·일정 자동 등록 배분",
-  description: "항목·일정 자동 등록 단계 예산 비율. 기본 0.2(2026-10-10 사용자 결정).",
-  default: 0.2,
+  description: "항목·일정 자동 등록 단계 예산 비율. 기본 1/7(일곱 단계 균등).",
+  default: MEMORY_DEFAULTS.cleanupDeepPass.budget.stageAllocation.entityRegister,
   minimum: 0,
   maximum: 1,
 } as const;

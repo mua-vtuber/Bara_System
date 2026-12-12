@@ -2,8 +2,10 @@ import { z } from "zod";
 import type { EdgeRelation, SourceType } from "./types.ts";
 import type { RegexMetadata } from "./regex-l0/score-decision.ts";
 import type { Provenance } from "./provenance-vocabulary.ts";
+import { derivedKindOf } from "./derived-node.ts";
 
 export const SHARED_MEMORY_STATUSES = ["active", "disputed", "superseded", "retracted"] as const;
+export type SharedMemoryStatus = (typeof SHARED_MEMORY_STATUSES)[number];
 export const SHARED_MEMORY_ASSERTION_KINDS = ["unknown", "user_statement", "observation", "ai_inference"] as const;
 
 /**
@@ -51,9 +53,10 @@ export const REGEX_EDGE_PROVENANCE: Provenance = "regex";
  * Derived-shaped node: a derived source type, or a regex atom (auto_capture with the regex marker).
  * The store derives an omitted AddNodeArgs.provenance from this shape (WP-B1-20T design 3.5). The
  * lineage removal plan does not look at the shape: it asks whether a node has its own source row.
+ * The rule itself lives in derived-node.ts (derivedKindOf).
  */
 export function isDerivedShaped(sourceType: string, metadata: Record<string, unknown> | undefined): boolean {
-  return isDerivedSourceType(sourceType) || metadata?.source === REGEX_ATOM_SOURCE;
+  return derivedKindOf({ sourceType, metadata: metadata ?? {} }) !== null;
 }
 
 export const memoryReadScopeSchema = z.object({

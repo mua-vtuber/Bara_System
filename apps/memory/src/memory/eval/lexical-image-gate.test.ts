@@ -21,9 +21,11 @@
  *  - IM-1 전역 글자항: retrieve(tuning.blend.bm25=W). 모든 노드에 글자항이 실린다.
  *    이미지 순위는 오르지만, 전역이라 글 노드에도 bm25Cross 가 실린다(전역 on 위험).
  *  - IM-2 이미지 한정: w=0 baseline 결과의 각 노드 score 에, 이미지 노드(source_type=
- *    'image_asset')에만 W×bm25Cross 를 가산해 재정렬. blendedRrf = 1.0×boostedRrf +
- *    W×bm25Cross 식과 정확히 일치하되(assembleNodeScore) 이미지 노드에만 적용 →
+ *    'image_asset')에만 W×bm25Cross 를 가산해 재정렬. 관련도 항 blendedRrf = 1.0×boostedRrf +
+ *    W×bm25Cross(assembleRelevance)의 글자항을 이미지 노드에만 더하는 시연이다 →
  *    글 노드 score 는 baseline 과 byte 동일(글 회귀 0 을 수학적으로 보장·측정 확인).
+ *    D2 부터 운영 점수는 관련도를 질의 최댓값으로 나눈 뒤 더하므로(assembleFinalScore),
+ *    이 사후 가산은 운영 식의 근사다 — 순위 방향(비악화)만 본다.
  *  - IM-3 판정 요약: 섞인 결과(해석1)에서 LX1 이미지 8→5위 순위 변화.
  *  - IM-4 그림 전용 회수(해석2): 이미지 노드만 pool 로 좁혀, "노란후드" 정확일치 캡션
  *    이미지가 의미유사·무관 캡션 이미지보다 위인가. w=0(SigLIP+dense캡션FTS)만으로
@@ -139,8 +141,9 @@ describe("IM — 그림 글자항 측정 (이미지 순위·margin, 측정 표)"
         let prevRank = Infinity;
         for (const w of IMAGE_BM25_SWEEP) {
           // 이미지 노드에만 W×bm25Cross 가산. 글 노드는 base score 그대로.
-          //   blendedRrf = 1.0×boostedRrf + W×bm25Cross (assembleNodeScore 식과 동일)
+          //   blendedRrf = 1.0×boostedRrf + W×bm25Cross (assembleRelevance 의 글자항)
           //   이미지 노드에만 이 항을 켜므로 글 노드 finalScore 는 baseline byte 동일.
+          //   (D2 운영 식은 관련도를 질의 최댓값으로 나눈다 — 여기 사후 가산은 그 근사.)
           const rescored: MarginScorable[] = base.map((r) => {
             const isImage = r.node.sourceType === "image_asset";
             const add = isImage ? w * (bm25.get(r.node.id) ?? 0) : 0;

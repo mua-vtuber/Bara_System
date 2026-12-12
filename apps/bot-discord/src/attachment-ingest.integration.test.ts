@@ -34,6 +34,7 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TEST_CLEANUP_SCHEDULE } from "../../memory/src/test-utils/cleanup-schedule.ts";
 import { Bgem3Embedder } from "../../memory/src/embedding/bge-m3.ts";
 import { openMemoryDatabase } from "../../memory/src/db/migrations.ts";
 import { SqliteMemoryStore } from "../../memory/src/db/store.ts";
@@ -112,6 +113,7 @@ beforeEach(() => {
   const assetStore = new AssetStore(dir);
   const settings = getMemorySettings("/nonexistent-default-attach-test", "/nonexistent-default-attach-test.secrets.json");
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

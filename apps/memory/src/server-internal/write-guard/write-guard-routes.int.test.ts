@@ -13,6 +13,7 @@
  * 을 안 거쳐서 T12 울타리 sanitize 가 빠져 있던 자리 — 관문과 sanitize 둘 다 검증한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -44,7 +45,7 @@ interface Harness {
   db: Database;
 }
 
-/** secretRejection 을 원하는 값으로 둔 harness. undefined 면 getSettings 자체를 안 넘긴다. */
+/** secretRejection 을 원하는 값으로 둔 harness. undefined 면 getSettings 자체를 안 넘긴다(배선 없는 조립 — Bx1 의 503 시험). */
 function makeHarness(secretRejection?: boolean): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   openDbs.push(db);
@@ -52,12 +53,12 @@ function makeHarness(secretRejection?: boolean): Harness {
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
   if (secretRejection === undefined) {
-    // getSettings 미주입 — 관문이 fail-safe 로 가동해야 한다.
-    return { app: buildMemoryApi({ store, retriever, assembler }), store, db };
+    return { app: buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler }), store, db };
   }
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   settings.writeGuard.secretRejection = secretRejection;
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,
@@ -149,15 +150,18 @@ describe("POST /memories — 저장 관문(saveTextInput 통로)", () => {
     expect(nodeCount(db)).toBeGreaterThan(before);
   });
 
-  test("getSettings 미주입이면 관문이 가동한다(fail-safe)", async () => {
-    const { app } = makeHarness(undefined);
+  // Bx1 — 예전에는 배선이 없으면 관문이 기본값으로 가동했다(400 SECRET_DETECTED). 이제 POST /memories 는
+  // 설정 extractor.aiRecords.decompose 를 모르면 관문 전에 아무것도 쓰지 않고 503 으로 멈춘다.
+  test("getSettings 미주입이면 관문 전에 503 으로 멈추고 저장 0", async () => {
+    const { app, db } = makeHarness(undefined);
     const res = await app.request("/memories", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: `토큰 ${FAKE_TOKEN}` }),
     });
-    expect(res.status).toBe(400);
-    expect(((await res.json()) as { code: string }).code).toBe("SECRET_DETECTED");
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain("extractor.aiRecords.decompose");
+    expect(nodeCount(db)).toBe(0);
   });
 
   test("비밀값 없는 정상 글은 그대로 저장된다(오탐 0)", async () => {

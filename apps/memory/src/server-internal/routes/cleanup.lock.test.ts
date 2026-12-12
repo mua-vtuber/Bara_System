@@ -10,6 +10,7 @@
  *  3. 청크가 필요한 긴 원문은 LLM 을 부르지 않고 재청크한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -29,6 +30,7 @@ import {
   type DelayedOllamaChatServer,
 } from "../../test-utils/delayed-ollama-chat-server.ts";
 import { saveTextInput } from "../save-input.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const LLM_DELAY_MS = 3_000;
 /** 잠금이 비어 있으면 bumpMention 한 번은 LLM 지연보다 훨씬 짧다. */
@@ -87,7 +89,7 @@ function makeHarness(delayMs: number, chunkTokenCap?: number): Harness {
   });
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: server.url, model: "test-model" }),
-    store, embedder, { duplicateSim: 0.999, minImportance: 0 },
+    store, embedder, { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.999, minImportance: 0 },
   );
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   if (chunkTokenCap !== undefined) {
@@ -95,6 +97,7 @@ function makeHarness(delayMs: number, chunkTokenCap?: number): Harness {
     settings.chunking.minChunkTokens = 1;
   }
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
     extractor, getSettings: () => settings,
   });
@@ -155,7 +158,7 @@ describe("POST /cleanup — LLM 을 기다리는 동안의 편집", () => {
     expect(node.content).toBe(EDITED_TEXT);
     expect(node.metadata.extracted).toBe(0);
     expect(node.metadata).not.toHaveProperty("extractedTo");
-    expect(h.store.nodeRepo.isBackfillCandidateEligible(candidate)).toBe(true);
+    expect(h.store.nodeRepo.isBackfillCandidateEligible(candidate, { excludeAiAuthored: false })).toBe(true);
   }, 30_000);
 });
 
@@ -182,7 +185,7 @@ describe("POST /cleanup — 재확인이 맞으면 저장한다", () => {
       // 백필과 같이 원문 metadata(messageId 추적)를 자식이 이어받는다.
       expect((await h.store.getNode(child))!.metadata.messageId).toBe("msg-cleanup-1");
     }
-    expect(h.store.nodeRepo.isBackfillCandidateEligible(candidate)).toBe(false);
+    expect(h.store.nodeRepo.isBackfillCandidateEligible(candidate, { excludeAiAuthored: false })).toBe(false);
   }, 60_000);
 });
 
@@ -190,6 +193,7 @@ describe("POST /cleanup — 청크가 필요한 긴 원문", () => {
   test("청크 없이 추출 대기인 긴 원문은 LLM 을 부르지 않고 재청크한다", async () => {
     const h = makeHarness(0, CHUNK_TOKEN_CAP);
     const saved = await saveTextInput(h.store, {
+      aiRecordsDecompose: false,
       content: "배포 결정문 초안이다. 세부 내용은 다음 회의에서 정한다.", source: "test", author: AUTHOR, force: true,
       chunking: { tokenCap: CHUNK_TOKEN_CAP, minChunkTokens: 1 },
     });
@@ -207,6 +211,6 @@ describe("POST /cleanup — 청크가 필요한 긴 원문", () => {
       WHERE e.target_id = ? AND e.relation = 'parent_of' ORDER BY c.id`).all(origin) as Array<{ content: string }>;
     expect(chunks.map((row) => row.content)).toEqual(LONG_PARAGRAPHS);
     expect((await h.store.getNode(origin))!.metadata).not.toHaveProperty("extracted");
-    expect(h.store.nodeRepo.isBackfillCandidateEligible(origin)).toBe(false);
+    expect(h.store.nodeRepo.isBackfillCandidateEligible(origin, { excludeAiAuthored: false })).toBe(false);
   }, 60_000);
 });

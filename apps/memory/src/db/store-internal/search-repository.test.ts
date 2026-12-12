@@ -9,8 +9,12 @@ import {
 } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../../embedding/bge-m3.ts";
+import { DEFAULT_EMBEDDER_MODEL, entityMatchThresholdOf } from "../../embedding/factory.ts";
 import { openMemoryDatabase } from "../migrations.ts";
 import { SqliteMemoryStore } from "../store.ts";
+
+/** 항목 KNN 하한 — 운영과 같은 출처(작업 D1d). */
+const ENTITY_MIN_COSINE = entityMatchThresholdOf(DEFAULT_EMBEDDER_MODEL);
 
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
@@ -661,26 +665,6 @@ describe("프로젝트·사람 엔티티 검색 3채널 + memory_type 필터 (1.
     expect(typeof hits[0]!.score).toBe("number");
   });
 
-  test("searchProjectsByVector — project_summary_vec KNN hit", async () => {
-    const prj = await store.findOrCreateProject({
-      name: "주술회전 자료집",
-      summary: "고죠 사토루 캐릭터 정리",
-    });
-    await store.applyProjectEmbedding(prj.projectId);
-    const queryVec = await embedder.embed("주술회전 고죠");
-    const hits = await store.searchProjectsByVector(queryVec, 5);
-    expect(hits.length).toBeGreaterThan(0);
-    expect(hits.map((h) => h.projectId)).toContain(prj.projectId);
-    expect(typeof hits[0]!.distance).toBe("number");
-  });
-
-  test("searchProjectsByVector — 차원 불일치 throw", async () => {
-    const wrong = new Float32Array(embedder.dimension + 1);
-    await expect(store.searchProjectsByVector(wrong, 5)).rejects.toThrow(
-      /dim mismatch/,
-    );
-  });
-
   test("searchPersonsByFts — persons_fts 글자 매칭(≥3글자)", async () => {
     const psn = await store.findOrCreatePerson({
       displayName: "김민수개발자",
@@ -698,12 +682,42 @@ describe("프로젝트·사람 엔티티 검색 3채널 + memory_type 필터 (1.
     });
     await store.applyPersonEmbedding(psn.personId);
     const queryVec = await embedder.embed("고죠사토루");
-    const hits = await store.searchPersonsByVector(queryVec, 5);
+    const hits = await store.searchPersonsByVector(queryVec, 5, ENTITY_MIN_COSINE);
     expect(hits.map((h) => h.personId)).toContain(psn.personId);
 
     const wrong = new Float32Array(embedder.dimension + 1);
-    await expect(store.searchPersonsByVector(wrong, 5)).rejects.toThrow(
+    await expect(store.searchPersonsByVector(wrong, 5, ENTITY_MIN_COSINE)).rejects.toThrow(
       /dim mismatch/,
+    );
+  });
+
+  test("항목 하한(D1d) — 사람 '서지안' 저장, 무관 질의는 사람 hit 0 · 이름 질의는 hit", async () => {
+    const psn = await store.findOrCreatePerson({
+      displayName: "서지안",
+      userId: "u_seo",
+    });
+    await store.applyPersonEmbedding(psn.personId);
+
+    for (const unrelated of ["주말에 장 본 목록", "서버 배포 오류 기록", "커피 원두 고르는 법"]) {
+      const v = await embedder.embed(unrelated);
+      // 하한이 없으면 사람이 한 명뿐이라 KNN 이 무슨 질의든 서지안을 돌려준다.
+      expect(await store.searchPersonsByVector(v, 10, -1)).toHaveLength(1);
+      expect(await store.searchPersonsByVector(v, 10, ENTITY_MIN_COSINE)).toEqual([]);
+    }
+
+    const named = await store.searchPersonsByVector(
+      await embedder.embed("서지안"),
+      10,
+      ENTITY_MIN_COSINE,
+    );
+    expect(named.map((h) => h.personId)).toEqual([psn.personId]);
+    expect(named[0]!.distance).toBeLessThanOrEqual(1 - ENTITY_MIN_COSINE);
+  });
+
+  test("항목 하한(D1d) — minCosine 이 -1~1 밖이거나 숫자가 아니면 함수 이름을 적은 오류", async () => {
+    const v = await embedder.embed("아무 질의");
+    await expect(store.searchPersonsByVector(v, 5, 1.5)).rejects.toThrow(
+      /searchPersonsByVector: minCosine/,
     );
   });
 
@@ -729,51 +743,6 @@ describe("프로젝트·사람 엔티티 검색 3채널 + memory_type 필터 (1.
     expect(store.getNodesByProjectId(prj.projectId, 10)).toEqual([]);
     // 빈 인자도 빈 배열.
     expect(store.getNodesByProjectId("", 10)).toEqual([]);
-  });
-
-  test("참여자 양방향 1-hop — getProjectParticipantPersonIds / getPersonProjectIds", async () => {
-    const prj = await store.findOrCreateProject({ name: "협업프로젝트" });
-    const p1 = await store.findOrCreatePerson({
-      displayName: "참여자1",
-      userId: "u1",
-    });
-    const p2 = await store.findOrCreatePerson({
-      displayName: "참여자2",
-      userId: "u2",
-    });
-    await store.addProjectPersonEdge(prj.projectId, p1.personId, "creator", "user_input", null);
-    await store.addProjectPersonEdge(prj.projectId, p2.personId, "participant", "user_input", null);
-
-    const participants = store.getProjectParticipantPersonIds(prj.projectId);
-    expect(participants.sort()).toEqual([p1.personId, p2.personId].sort());
-
-    const p1Projects = store.getPersonProjectIds(p1.personId);
-    expect(p1Projects).toEqual([prj.projectId]);
-  });
-
-  test("참여자 — 같은 사람 여러 role 이어도 person_id 1개로 묶는다(DISTINCT)", async () => {
-    const prj = await store.findOrCreateProject({ name: "다중역할프로젝트" });
-    const p1 = await store.findOrCreatePerson({
-      displayName: "겸직자",
-      userId: "u_multi",
-    });
-    await store.addProjectPersonEdge(prj.projectId, p1.personId, "creator", "user_input", null);
-    await store.addProjectPersonEdge(prj.projectId, p1.personId, "contributor", "user_input", null);
-
-    const participants = store.getProjectParticipantPersonIds(prj.projectId);
-    expect(participants).toEqual([p1.personId]); // 중복 없음
-  });
-
-  test("참여자 — 참여자/프로젝트 0개면 빈 배열(에러 아님)", async () => {
-    const prj = await store.findOrCreateProject({ name: "외톨이프로젝트" });
-    const psn = await store.findOrCreatePerson({
-      displayName: "무소속",
-      userId: "u_solo",
-    });
-    expect(store.getProjectParticipantPersonIds(prj.projectId)).toEqual([]);
-    expect(store.getPersonProjectIds(psn.personId)).toEqual([]);
-    expect(store.getProjectParticipantPersonIds("")).toEqual([]);
-    expect(store.getPersonProjectIds("")).toEqual([]);
   });
 
   test("filterNodeIdsByMemoryType — episode 만 남기고 insight/fact 는 뺀다", async () => {
@@ -805,8 +774,7 @@ describe("프로젝트·사람 엔티티 검색 3채널 + memory_type 필터 (1.
     expect(await store.searchProjectsByFts("아무것도없음", 5)).toEqual([]);
     expect(await store.searchPersonsByFts("아무것도없음", 5)).toEqual([]);
     const queryVec = await embedder.embed("아무것도없음");
-    expect(await store.searchProjectsByVector(queryVec, 5)).toEqual([]);
-    expect(await store.searchPersonsByVector(queryVec, 5)).toEqual([]);
+    expect(await store.searchPersonsByVector(queryVec, 5, ENTITY_MIN_COSINE)).toEqual([]);
   });
 
   // ── 장소 소프트 검색 점수 (활용 단계4 T1 / search-field-filter D2) ──────────
@@ -877,5 +845,44 @@ describe("프로젝트·사람 엔티티 검색 3채널 + memory_type 필터 (1.
     // 저장 시 concept name 은 toLowerCase 정규화('강남 a마트'). 검색 값도 같게 정규화돼야 매칭.
     expect(store.searchPlaceNodeScores("  강남 A마트  ").get(nid)).toBe(1.0);
     expect(store.searchPlaceNodeScores("강남 a마트").get(nid)).toBe(1.0);
+  });
+});
+
+describe("getNodesByConcepts — 동점 순서는 개념 id 값과 무관(2026-12-08 결정성 수정)", () => {
+  let db: Database;
+  let store: SqliteMemoryStore;
+  beforeEach(() => {
+    db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
+    store = new SqliteMemoryStore(db, embedder);
+  });
+  afterEach(() => db.close());
+
+  /**
+   * 노드 n1 < n2 가 둘 다 가장 강한 개념 A 에 닿고 연결 개념 수도 2 로 같다(동점).
+   * n1 은 C, n2 는 B 에 더 닿는다. 개념 id 값만 바꿔 B 와 C 의 정렬 순서를 뒤집는다 —
+   * 예전에는 `concept_id IN (...)` 행이 id 순으로 나와 먼저 보인 노드가 앞섰다.
+   */
+  async function tiedOrder(ids: { a: string; b: string; c: string }): Promise<number[]> {
+    for (const [id, name] of [[ids.a, "동점가"], [ids.b, "동점나"], [ids.c, "동점다"]] as const) {
+      db.prepare("INSERT INTO concept_nodes (concept_id, name) VALUES (?, ?)").run(id, name);
+    }
+    const n1 = await store.addNode({ content: "동점 검사 글 하나" });
+    const n2 = await store.addNode({ content: "동점 검사 글 둘" });
+    await store.addNodeConceptEdge(n1, ids.a, "tag", "user_input", n1);
+    await store.addNodeConceptEdge(n2, ids.a, "tag", "user_input", n2);
+    await store.addNodeConceptEdge(n2, ids.b, "tag", "user_input", n2);
+    await store.addNodeConceptEdge(n1, ids.c, "tag", "user_input", n1);
+    const order = await store.getNodesByConcepts([ids.a, ids.b, ids.c], 10);
+    expect(order).toEqual([n1, n2]);
+    return order;
+  }
+
+  test("B 가 앞서는 id 와 C 가 앞서는 id 에서 같은 순서(노드 번호 오름차순)", async () => {
+    const first = await tiedOrder({ a: "cpt_zz-tie", b: "cpt_aa-tie", c: "cpt_mm-tie" });
+    db.close();
+    db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
+    store = new SqliteMemoryStore(db, embedder);
+    const second = await tiedOrder({ a: "cpt_zz-tie", b: "cpt_mm-tie", c: "cpt_aa-tie" });
+    expect(second).toEqual(first);
   });
 });

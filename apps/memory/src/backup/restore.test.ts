@@ -14,8 +14,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { basename, join } from "node:path";
 import { cleanupTempDir, makeWalTempDir } from "../db/wal-test-helpers.ts";
 import { runBackupRound } from "./backup-runner.ts";
-import { makeEnv, depsOf, TEST_ASSET_NAME } from "./backup-test-env.ts";
-import { planRestore, executeRestore, RestoreError } from "./restore.ts";
+import { makeEnv, depsOf, TEST_ASSET_BYTES, TEST_ASSET_NAME } from "./backup-test-env.ts";
+import { planRestore, executeRestore, RestoreAssetHashError, RestoreError } from "./restore.ts";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -41,7 +41,7 @@ function writeExistingDatabase(path: string): Buffer {
 test("기존 DB·사이드파일·덮어쓸 설정은 내용과 파일 식별자를 유지해 보존하고 자산은 옮기지 않는다", async () => {
   const e = makeEnv();
   tempDirs.push(e.dir);
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
   const { dir } = makeWalTempDir("bara-restore-preserve-");
   tempDirs.push(dir);
@@ -90,7 +90,7 @@ test("기존 DB·사이드파일·덮어쓸 설정은 내용과 파일 식별자
 test("빈 대상에는 보존 폴더를 만들지 않고 복원한다", async () => {
   const e = makeEnv();
   tempDirs.push(e.dir);
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
   const dir = join(e.dir, "empty-restore");
 
@@ -104,7 +104,7 @@ test("빈 대상에는 보존 폴더를 만들지 않고 복원한다", async ()
 test.skipIf(process.platform !== "win32")("실제 파일 잠금으로 중간 보존 이동이 실패하면 DB·사이드파일·설정을 원위치로 되돌린다", async () => {
   const e = makeEnv();
   tempDirs.push(e.dir);
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
   const { dir } = makeWalTempDir("bara-restore-rollback-");
   tempDirs.push(dir);
@@ -141,7 +141,7 @@ test.skipIf(process.platform !== "win32")("실제 파일 잠금으로 중간 보
 test.skipIf(process.platform !== "win32")("보존 뒤 단계가 실패하면 오류가 보존 폴더 경로를 알리고 원본은 그 폴더에 남는다", async () => {
   const e = makeEnv();
   tempDirs.push(e.dir);
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
   const { dir } = makeWalTempDir("bara-restore-after-preserve-");
   tempDirs.push(dir);
@@ -179,7 +179,7 @@ test("백업 → 원본 변경 → 깨끗한 대상 복원 → 백업 시점 행
   const e = makeEnv();
   tempDirs.push(e.dir);
   // 백업은 여기서 1행 시점을 담는다.
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   // 백업 이후 원본을 2행으로 바꿔, "복원이 백업 시점(1행)으로 실제로 되돌리는지"를
   // 삭제 성공 여부와 무관하게 판별할 수 있게 한다.
   e.db
@@ -219,7 +219,7 @@ test("백업 → 원본 변경 → 깨끗한 대상 복원 → 백업 시점 행
 test("복원은 목적지의 낡은 -wal/-shm 사이드파일을 제거한다", async () => {
   const e = makeEnv();
   tempDirs.push(e.dir);
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
 
   // 별도의 깨끗한 dataDir 로 복원한다 — 원본 DB 핸들(Windows 지연 해제)과 얽히지
@@ -246,7 +246,7 @@ test("복원은 목적지의 낡은 -wal/-shm 사이드파일을 제거한다", 
 test("이미 있는 복원 폴더·자산 폴더를 `..` 가 든 상대 경로(../dest)로 줘도 복원한다 — Bun 1.3.6 / Windows mkdir EEXIST 회귀", async () => {
   const e = makeEnv();
   tempDirs.push(e.dir);
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
 
   const { dir: base } = makeWalTempDir("bara-restore-rel-");
@@ -269,7 +269,7 @@ test("이미 있는 복원 폴더·자산 폴더를 `..` 가 든 상대 경로(.
 test("planRestore 는 스냅샷·설정·자산을 나열한다", async () => {
   const e = makeEnv();
   tempDirs.push(e.dir);
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
 
   const plan = planRestore(roundDir);
@@ -286,7 +286,7 @@ test("짝 표가 없는 스냅샷은 그 SQLite 오류를 담은 RestoreError �
   tempDirs.push(e.dir);
   // 기준 스키마는 짝 표를 늘 갖는다 — 손상·손으로 지운 경우를 재현하려고 백업 전에 표를 지운다.
   e.db.run("DROP TABLE asset_folder_pairing");
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
   const { dir: restoreDir } = makeWalTempDir("bara-restore-no-pairing-");
   tempDirs.push(restoreDir);
@@ -296,6 +296,41 @@ test("짝 표가 없는 스냅샷은 그 SQLite 오류를 담은 RestoreError �
     "의 DB·첨부 폴더 짝 표를 읽을 수 없다: no such table: asset_folder_pairing",
   );
   expect(await Bun.file(join(restoreDir, "bara.sqlite")).text()).toBe("existing");
+});
+
+test("manifest 2판 서버 회차의 파일 sha256 이 다르면(크기는 같음) 그 파일 이름을 적고 거절한다", async () => {
+  const e = makeEnv();
+  tempDirs.push(e.dir);
+  const { roundDir, manifest } = await runBackupRound(depsOf(e), new AbortController().signal);
+  e.db.close();
+  expect(manifest.manifestVersion).toBe(2);
+  expect(planRestore(roundDir).sourceFormat).toBe("server-round");
+  const settingsCopy = join(roundDir, "memory-settings.json");
+  const bytes = readFileSync(settingsCopy);
+  bytes[0] = bytes[0] === 0x20 ? 0x0a : 0x20;
+  writeFileSync(settingsCopy, bytes);
+  expect(() => planRestore(roundDir)).toThrow("회차 파일 memory-settings.json 의 sha256 이 manifest 와 다르다");
+});
+
+test("첨부 미러 파일의 내용이 이름의 sha256 과 다르면(크기는 같음) 아무것도 바꾸기 전에 RestoreAssetHashError", async () => {
+  const e = makeEnv();
+  tempDirs.push(e.dir);
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
+  e.db.close();
+  const mirrorDir = join(e.backupDir, "assets-mirror");
+  writeFileSync(join(mirrorDir, TEST_ASSET_NAME), "y".repeat(TEST_ASSET_BYTES.length));
+  const { dir: restoreDir } = makeWalTempDir("bara-restore-asset-hash-");
+  tempDirs.push(restoreDir);
+  writeFileSync(join(restoreDir, "bara.sqlite"), "existing");
+  let caught: unknown;
+  try { executeRestore(roundDir, mirrorDir, restoreDir); } catch (error) { caught = error; }
+  expect(caught).toBeInstanceOf(RestoreAssetHashError);
+  expect(caught).toBeInstanceOf(RestoreError);
+  expect((caught as Error).name).toBe("RestoreAssetHashError");
+  expect((caught as Error).message).toContain(TEST_ASSET_NAME);
+  expect(await Bun.file(join(restoreDir, "bara.sqlite")).text()).toBe("existing");
+  expect(readdirSync(restoreDir).filter((name) => name.startsWith("before-restore-"))).toEqual([]);
+  expect(existsSync(join(restoreDir, "assets", "content", TEST_ASSET_NAME))).toBe(false);
 });
 
 test("manifest 없는 회차 = RestoreError 거부", () => {
@@ -322,4 +357,32 @@ test("스냅샷(.sqlite) 없는 회차 = RestoreError 거부", () => {
     }),
   );
   expect(() => planRestore(dir)).toThrow(RestoreError);
+});
+
+test("상해 사본에서 빠진 첨부가 있는 회차를 복원하면 결과에 그 파일 이름을 알린다(판정 R113 Jx5-2)", async () => {
+  const e = makeEnv();
+  tempDirs.push(e.dir);
+  // 원본 첨부가 이름의 sha256 과 다른 내용으로 상했다 — 회차는 DB 를 남기고 이 첨부를 뺀다.
+  writeFileSync(join(e.assetDir, "content", TEST_ASSET_NAME), "z".repeat(TEST_ASSET_BYTES.length));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
+  e.db.close();
+  const plan = planRestore(roundDir);
+  expect(plan.assetsToRestore).toEqual([]);
+  expect(plan.corruptAssets).toEqual([TEST_ASSET_NAME]);
+  const dir = join(e.dir, "restore-missing-asset");
+  const out = executeRestore(roundDir, join(e.backupDir, "assets-mirror"), dir);
+  expect(out.assets).toBe(0);
+  expect(out.corruptAssets).toEqual([TEST_ASSET_NAME]);
+  expect(existsSync(join(dir, "assets", "content", TEST_ASSET_NAME))).toBe(false);
+});
+
+test("빠진 첨부 목록이 문자열 배열이 아니면 RestoreError 로 거부한다", async () => {
+  const e = makeEnv();
+  tempDirs.push(e.dir);
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
+  e.db.close();
+  const manifestPath = join(roundDir, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, corruptAssets: "a.png" }));
+  expect(() => planRestore(roundDir)).toThrow("빠진 첨부 목록");
 });

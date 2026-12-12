@@ -27,6 +27,7 @@ import {
 } from "../test-utils/delayed-ollama-chat-server.ts";
 import { inputChildSource } from "../test-utils/extraction-placement.ts";
 import { MemoryExtractor } from "./extractor.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 /** 고정 fixture 응답을 내는 루프백 Ollama 서버 + 실제 OllamaClient — LlmClient 배선. */
 function fixtureLlm(content: string): { client: OllamaClient; server: DelayedOllamaChatServer } {
@@ -64,7 +65,7 @@ describe("extractAndStore — Discord 출처 판별 배선(DA-5)", () => {
       client,
       store,
       embedder,
-      { duplicateSim: 0.99 },
+      { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.99 },
     );
     // 저장된 원문 없이 추출 배선만 본다 — 자식은 이 입력의 직접 출처를 받는다(WP-B1-20T 설계 6.2).
     const input = {
@@ -90,7 +91,7 @@ describe("extractAndStore — Discord 출처 판별 배선(DA-5)", () => {
       client,
       store,
       embedder,
-      { duplicateSim: 0.99 },
+      { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.99 },
     );
     const input = {
       text: "슬랙 채널 메시지다. 이 문장도 짧은글 게이트를 넘기려고 충분히 길게 썼다.",

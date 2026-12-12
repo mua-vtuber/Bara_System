@@ -1,3 +1,4 @@
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -16,6 +17,9 @@ import { saveSharedMemoryInput } from "../server-internal/shared-memory-write.ts
 import { buildBaraMcpServer } from "../mcp/server.ts";
 import { McpUsageRecorder } from "../mcp/usage-recorder.ts";
 import { readMemoryVisibility } from "./shared-memory-read.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
+import { conflictCheckDisabledWarning } from "./conflict-scan-queue.ts";
+import { CONFLICT_JUDGE_DISABLED_BY_PROVIDER_NONE } from "../server-internal/conflict-scan-wiring.ts";
 
 let embedder: Bgem3Embedder;
 let db: Database;
@@ -81,7 +85,9 @@ test("simultaneous identical requests share one committed mutation", async () =>
   expect(await store.getRevisionsForNode(id)).toHaveLength(1);
 });
 
-test("retraction invalidates owned children, preserves independent evidence, and can be restored by update", async () => {
+// 2026-12-08 단계 C 설계 7.3 — 예전에는 철회된 기억을 update 로 고쳐 되살릴 수 있었다(이 시험의 끝 단언). 이제 철회된 기억은
+// 고칠 수 없고(INVALID_INPUT), 아무것도 쓰지 않는다.
+test("retraction invalidates owned children, preserves independent evidence, and cannot be undone by update", async () => {
   const { retractSharedMemory, updateSharedMemory } = await mutations();
   const id = await store.addNode({ content: "철회할 원문", metadata: { sharedMemory: { assertionKind: "user_statement" } } });
   const child = await store.addNode({ content: "그 원문의 추출", sourceType: "llm_extract" });
@@ -95,9 +101,12 @@ test("retraction invalidates owned children, preserves independent evidence, and
   expect((await store.getNode(child))!.metadata.sharedMemory)
     .toMatchObject({ status: "retracted", invalidatedBy: id, invalidatedByRevision: retractRevision!.id, revision: 1 });
   expect((await store.getNode(independent))!.metadata.sharedMemory).toBeUndefined();
-  const restored = await updateSharedMemory(store, { nodeId: id, content: "검증 후 복원", expectedRevision: 1, requestId: "restore", actor });
-  expect(restored.node.metadata.sharedMemory).toMatchObject({ status: "active", revision: 2 });
+  const restore = updateSharedMemory(store, { nodeId: id, content: "검증 후 복원", expectedRevision: 1, requestId: "restore", actor });
+  await expect(restore).rejects.toMatchObject({ code: "INVALID_INPUT", message: "retracted memory cannot be edited", nodeId: id });
+  expect((await store.getNode(id))!.content).toBe("철회할 원문");
+  expect((await store.getNode(id))!.metadata.sharedMemory).toMatchObject({ status: "retracted", revision: 1 });
   expect((await store.getNode(child))!.metadata.sharedMemory).toMatchObject({ status: "retracted" });
+  expect(await store.getRevisionsForNode(id)).toHaveLength(1);
 });
 
 test("derived child supported by another live source is preserved", async () => {
@@ -384,7 +393,9 @@ test("legacy direct content edits invalidate dependent evidence in the same tran
     .toMatchObject({ status: "retracted", invalidatedBy: root, invalidatedByRevision: result!.revision.id });
 });
 
-test("supersede records its revision row on invalidated children, and a client's own update drops both markers", async () => {
+// 2026-12-08 단계 C 설계 7.3 — 예전에는 계보 무효화로 철회된 자식을 update 로 되살리며 두 표지를 지웠다. 이제 계보 무효화
+// (isLineageInvalidated)도 철회라 고칠 수 없고, 두 표지는 그대로 남는다.
+test("supersede records its revision row on invalidated children, and update cannot revive them", async () => {
   const { supersedeSharedMemory, updateSharedMemory } = await mutations();
   const root = await store.addNode({ content: "대체될 원래 주장" });
   const replacementId = await store.addNode({ content: "새로 채택한 주장" });
@@ -395,10 +406,11 @@ test("supersede records its revision row on invalidated children, and a client's
   expect((await store.getNode(child))!.metadata.sharedMemory)
     .toMatchObject({ status: "retracted", invalidatedBy: root, invalidatedByRevision: supersedeRevision!.id, revision: 1 });
 
-  const revived = await updateSharedMemory(store, { nodeId: child, content: "다시 확인한 추출", expectedRevision: 1, requestId: "revive-child", actor });
-  expect(revived.node.metadata.sharedMemory).toMatchObject({ status: "active", revision: 2 });
-  expect(revived.node.metadata.sharedMemory).not.toHaveProperty("invalidatedBy");
-  expect(revived.node.metadata.sharedMemory).not.toHaveProperty("invalidatedByRevision");
+  const revive = updateSharedMemory(store, { nodeId: child, content: "다시 확인한 추출", expectedRevision: 1, requestId: "revive-child", actor });
+  await expect(revive).rejects.toMatchObject({ code: "INVALID_INPUT", message: "retracted memory cannot be edited", nodeId: child });
+  expect((await store.getNode(child))!.metadata.sharedMemory)
+    .toMatchObject({ status: "retracted", invalidatedBy: root, invalidatedByRevision: supersedeRevision!.id, revision: 1 });
+  expect((await store.getNode(child))!.content).toBe("원래 주장의 추출");
 });
 
 test("detached work cannot reuse inherited mutation ownership after its parent lock releases", async () => {
@@ -450,7 +462,8 @@ test("replacement with expired dependency cannot withdraw an otherwise current m
 test("automatic cleanup emitted during a mutation waits before archiving any memory", async () => {
   const { withMemoryMutationLock } = await import("./shared-memory-mutation-lock.ts");
   const { startAutoCleanupTrigger } = await import("./auto-cleanup-trigger.ts");
-  const id = await store.addNode({ content: "정리보다 진행 중인 편집이 우선", importance: 0 });
+  // 직접 저장한 원본은 자동 휴지통 후보가 아니므로, 후보가 되는 파생물(정규식 조각)로 확인한다.
+  const id = await store.addNode({ content: "정리보다 진행 중인 편집이 우선", importance: 0, sourceType: "auto_capture", metadata: { source: "regex" } });
   const trigger = startAutoCleanupTrigger({ store, throttleMs: 0, enabled: () => true,
     cleanupOptions: { valueThreshold: 1 } });
   try {
@@ -478,14 +491,14 @@ const PARAGRAPH_CHUNKING = { tokenCap: 60, minChunkTokens: 1 };
 const WITHDRAWALS = ["retract", "supersede"] as const;
 
 async function saveEvidence(): Promise<number> {
-  return (await saveSharedMemoryInput(store, { content: "운영팀은 매주 배포 공지를 채널에 올린다.", source: "mcp", author: actor })).originNodeId!;
+  return (await saveSharedMemoryInput(store, { aiRecordsDecompose: false, content: "운영팀은 매주 배포 공지를 채널에 올린다.", source: "mcp", author: actor })).originNodeId!;
 }
 
 async function withdraw(operation: (typeof WITHDRAWALS)[number], nodeId: number) {
   const { retractSharedMemory, supersedeSharedMemory } = await mutations();
   const common = { nodeId, expectedRevision: 0, requestId: `${operation}-${nodeId}`, actor };
   if (operation === "retract") return retractSharedMemory(store, common);
-  const replacement = await saveSharedMemoryInput(store, { content: "배포 창구는 이제 화요일 오전으로 옮긴다.", source: "mcp", author: actor });
+  const replacement = await saveSharedMemoryInput(store, { aiRecordsDecompose: false, content: "배포 창구는 이제 화요일 오전으로 옮긴다.", source: "mcp", author: actor });
   return supersedeSharedMemory(store, { ...common, replacementId: replacement.originNodeId! });
 }
 
@@ -510,6 +523,7 @@ for (const operation of WITHDRAWALS) {
   test(`${operation} of an evidence-backed long memory withdraws chunks that carry no copied evidenceRefs`, async () => {
     const evidence = await saveEvidence();
     const saved = await saveSharedMemoryInput(store, {
+      aiRecordsDecompose: false,
       content: DECISION_PARAGRAPHS.join("\n\n"), source: "mcp", author: actor, chunking: PARAGRAPH_CHUNKING,
     }, { assertionKind: "user_statement", evidenceRefs: [evidence] });
     const decision = saved.originNodeId!;
@@ -534,11 +548,14 @@ for (const operation of WITHDRAWALS) {
     try {
       const extractor = new MemoryExtractor(
         new OllamaClient({ baseUrl: `http://127.0.0.1:${server.port}`, model: "extraction-fixture" }),
-        store, embedder, { duplicateSim: 0.999, minImportance: 0 },
+        store, embedder, { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.999, minImportance: 0 },
       );
       const evidence = await saveEvidence();
       const saved = await saveSharedMemoryInput(store, {
         content: "배포 창구는 금요일 오후로 정했다. 롤백 담당은 운영팀이 맡는다.", source: "mcp", author: actor,
+        // MCP 저장은 기본으로 작은 모델 재분해를 건너뛴다. 이 시험은 즉시 추출 자식의
+        // 철회를 보므로 "AI 기록도 조각내기" 설정을 켠 경우로 저장한다.
+        aiRecordsDecompose: true,
         extractor, extractorSettings: immediateExtractorSettings(),
       }, { assertionKind: "user_statement", evidenceRefs: [evidence] });
       const decision = saved.originNodeId!;
@@ -564,6 +581,7 @@ test("a chunk with a second live lineage parent survives withdrawal of the first
   const { retractSharedMemory } = await mutations();
   const evidence = await saveEvidence();
   const saved = await saveSharedMemoryInput(store, {
+    aiRecordsDecompose: false,
     content: DECISION_PARAGRAPHS.join("\n\n"), source: "mcp", author: actor, chunking: PARAGRAPH_CHUNKING,
   }, { assertionKind: "user_statement", evidenceRefs: [evidence] });
   const [shared, ...ownedOnly] = saved.chunkNodeIds;
@@ -591,7 +609,13 @@ async function connectMcp(): Promise<{ call: (name: string, args: Record<string,
   settings.chunking.tokenCap = PARAGRAPH_CHUNKING.tokenCap;
   settings.chunking.minChunkTokens = PARAGRAPH_CHUNKING.minChunkTokens;
   const server = buildBaraMcpServer({
-    deps: { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings },
+    // 2026-12-08 단계 C 설계 7.3 — update_memory 는 수정 뒤 충돌 재검사를 하므로 실제 대기열(판정기는 꺼진 실제 판정기)을 넣는다.
+    // 빠지면 응답 warnings 에 "queue not wired" 가 실린다.
+    deps: {
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
+      store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings,
+      conflictScan: createTestConflictScan(store, embedder),
+    },
     adapterId: actor, scope: "full", usage: new McpUsageRecorder(() => store.getRawDb()),
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -618,6 +642,7 @@ function activeChunks(origin: number): number[] {
 
 async function saveLongDecision() {
   const saved = await saveSharedMemoryInput(store, {
+    aiRecordsDecompose: false,
     content: DECISION_PARAGRAPHS.join("\n\n"), source: "mcp", author: actor, chunking: PARAGRAPH_CHUNKING,
   }, { assertionKind: "user_statement" });
   expect(saved.chunkNodeIds).toHaveLength(DECISION_PARAGRAPHS.length);
@@ -631,7 +656,12 @@ test("MCP update_memory on a long memory withdraws its old chunks and chunks the
     const updated = await mcp.call("update_memory", {
       id: origin, content: REVISED_PARAGRAPHS.join("\n\n"), expectedRevision: 0, requestId: "rechunk-long",
     });
-    expect(updated).toMatchObject({ affectedNodeIds: [origin, ...oldChunks], warnings: [] });
+    // 2026-12-08 단계 C 설계 7.3 — 수정 뒤 충돌 재검사가 붙었다. AI 가 저장한 여러 문장 기록은 저장 뒤 문장 단위 검사 대상인데
+    // 이 조립의 판정기가 꺼져 있으므로, 응답이 그 사실을 경고로 알린다(예전 기대값은 warnings: []).
+    expect(updated).toMatchObject({
+      affectedNodeIds: [origin, ...oldChunks],
+      warnings: [conflictCheckDisabledWarning(CONFLICT_JUDGE_DISABLED_BY_PROVIDER_NONE)],
+    });
   } finally {
     await mcp.close();
   }
@@ -649,24 +679,68 @@ test("MCP update_memory on a long memory withdraws its old chunks and chunks the
   expect((await store.getBackfillCandidates({ limit: 20 })).map((node) => node.id)).toEqual(rechunked);
 });
 
-test("reactivating a retracted long memory with the same body re-chunks it for backfill", async () => {
+// 2026-12-08 단계 C 설계 7.3 — 예전에는 철회한 긴 기억을 같은 본문으로 update 해 되살리면 다시 청크로 나눠 백필 대상이 됐다.
+// 이제 철회된 기억은 update 로 되살릴 수 없다: 거부되고, 옛 청크는 철회된 채, 새 청크도 백필 대상도 생기지 않는다.
+test("a retracted long memory cannot be reactivated by update_memory and is not re-chunked", async () => {
   const { origin, oldChunks } = await saveLongDecision();
   const mcp = await connectMcp();
   try {
     await mcp.call("retract_memory", { id: origin, expectedRevision: 0, requestId: "withdraw-long" });
     expect(await store.getBackfillCandidates({ limit: 20 })).toEqual([]);
-    const restored = await mcp.call("update_memory", {
+    await expect(mcp.call("update_memory", {
       id: origin, content: DECISION_PARAGRAPHS.join("\n\n"), expectedRevision: 1, requestId: "restore-long",
-    });
-    expect(restored).toMatchObject({ affectedNodeIds: [origin], warnings: [] });
+    })).rejects.toThrow("retracted memory cannot be edited");
   } finally {
     await mcp.close();
   }
   for (const id of oldChunks) {
     expect((await store.getNode(id))!.metadata.sharedMemory).toMatchObject({ status: "retracted", invalidatedBy: origin });
   }
-  const rechunked = activeChunks(origin);
-  expect(rechunked).toHaveLength(DECISION_PARAGRAPHS.length);
-  expect(rechunked.some((id) => oldChunks.includes(id))).toBe(false);
-  expect((await store.getBackfillCandidates({ limit: 20 })).map((node) => node.id)).toEqual(rechunked);
+  expect((await store.getNode(origin))!.metadata.sharedMemory).toMatchObject({ status: "retracted", revision: 1 });
+  expect(activeChunks(origin)).toEqual([]);
+  expect(await store.getBackfillCandidates({ limit: 20 })).toEqual([]);
+});
+
+// 2026-12-08 단계 C 설계 7.3·7.4 — 유효기간 칸.
+test("validFrom 이 validUntil 이후면 거부", async () => {
+  const { updateSharedMemory } = await mutations();
+  const id = await store.addNode({ content: "가상 은하 정류장은 밤에도 버스가 선다." });
+  const args = { nodeId: id, content: "가상 은하 정류장은 밤에도 버스가 선다.", expectedRevision: 0, actor };
+  await expect(updateSharedMemory(store, {
+    ...args, requestId: "valid-order", validFrom: "2026-12-10T00:00:00+09:00", validUntil: "2026-12-09T00:00:00+09:00",
+  })).rejects.toMatchObject({ code: "INVALID_INPUT", message: "validUntil must be after validFrom", nodeId: id });
+  await expect(updateSharedMemory(store, {
+    ...args, requestId: "valid-equal", validFrom: "2026-12-10T00:00:00+09:00", validUntil: "2026-12-10T00:00:00+09:00",
+  })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  await expect(updateSharedMemory(store, { ...args, requestId: "valid-format", validUntil: "2026-12-10" }))
+    .rejects.toMatchObject({ code: "INVALID_INPUT" });
+  // 지금 값과 합친 결과로도 잰다: 저장된 validFrom 보다 앞선 validUntil 만 보내도 거부한다.
+  await updateSharedMemory(store, { ...args, requestId: "valid-from", validFrom: "2026-12-10T00:00:00+09:00" });
+  await expect(updateSharedMemory(store, { ...args, expectedRevision: 1, requestId: "valid-until-early", validUntil: "2026-12-01T00:00:00+09:00" }))
+    .rejects.toMatchObject({ code: "INVALID_INPUT", message: "validUntil must be after validFrom" });
+  expect((await store.getNode(id))!.metadata.sharedMemory).toMatchObject({ revision: 1, validFrom: "2026-12-10T00:00:00+09:00" });
+  expect((await store.getNode(id))!.metadata.sharedMemory).not.toHaveProperty("validUntil");
+  expect(await store.getRevisionsForNode(id)).toHaveLength(1);
+});
+
+test("update keeps a disputed memory disputed, sets and clears validity, and leaves omitted fields as they are", async () => {
+  const { updateSharedMemory } = await mutations();
+  const id = await store.addNode({
+    content: "가상 호수 선착장은 겨울에 닫는다.",
+    metadata: { sharedMemory: { status: "disputed", revision: 0, assertionKind: "user_statement" } },
+  });
+  const first = await updateSharedMemory(store, {
+    nodeId: id, content: "가상 호수 선착장은 한겨울에만 닫는다.", expectedRevision: 0, requestId: "disputed-edit", actor,
+    validFrom: "2026-01-01T00:00:00+09:00", validUntil: "2027-01-01T00:00:00+09:00",
+  });
+  expect(first.node.metadata.sharedMemory).toEqual({
+    status: "disputed", revision: 1, assertionKind: "user_statement",
+    validFrom: "2026-01-01T00:00:00+09:00", validUntil: "2027-01-01T00:00:00+09:00",
+  });
+  const second = await updateSharedMemory(store, {
+    nodeId: id, content: "가상 호수 선착장은 한겨울에만 닫는다.", expectedRevision: 1, requestId: "clear-from", actor, validFrom: null,
+  });
+  expect(second.node.metadata.sharedMemory).toEqual({
+    status: "disputed", revision: 2, assertionKind: "user_statement", validUntil: "2027-01-01T00:00:00+09:00",
+  });
 });

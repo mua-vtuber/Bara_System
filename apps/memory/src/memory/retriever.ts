@@ -30,7 +30,6 @@
 
 import type { Embedder } from "../embedding/types.ts";
 import type { SqliteMemoryStore } from "../db/store.ts";
-import { computeEffectiveImportance, computeRecency } from "./scoring.ts";
 import type { MemoryNode } from "./types.ts";
 import type { SynonymDictionary } from "./synonym-dictionary.ts";
 import { expandQueryWithSynonyms } from "./query-expansion.ts";
@@ -39,7 +38,6 @@ import { getMemoryVisibilitySnapshot } from "./shared-memory-read.ts";
 // 벡터·FTS 채널의 가시성·필터 공급(통과 집합·제외 방식)은 retrieve-visibility-pushdown.ts 로
 // 옮겼다(WP-B1-02 — 가시성 스냅샷 재사용과 제외 방식 KNN).
 import {
-  hasClassificationFilter,
   planVisibleSupply,
   searchVisibleFts,
   searchVisibleVectors,
@@ -58,12 +56,11 @@ import {
   resolveRetrieveConfig,
   type RetrieveOptions,
 } from "./retrieve-config.ts";
-// 채널 수집 4개는 retrieve-channels.ts 자유 함수로 추출했다(H-3 분해 후속 — 800줄
+// 채널 수집(개념·image_vec·사람)은 retrieve-channels.ts 자유 함수로 추출했다(H-3 분해 후속 — 800줄
 // 천장 정착). retrieve() 가 this.store 를 첫 인자로 넘겨 호출한다(동작 변경 0).
 import {
   collectConceptChannel,
   collectImageVecChannel,
-  collectProjectChannel,
   collectPersonChannel,
 } from "./retrieve-channels.ts";
 // 후처리 점수 루프는 retrieve() 안에 그대로 남는다(불변식 2 / byte 동일). 그 루프가
@@ -78,9 +75,10 @@ import {
   applyBaselineFloor,
   CALIBRATION_FLOOR,
 } from "./calibration.ts";
-// 노드별 점수 조립 순수 함수는 retrieve-assemble.ts 로 추출했다(L7 분해 — retrieve()
-// step 9 루프 본체 byte 동일). 식·결합 순서·placeScore 두 갈래 분기가 그 함수 안에 있다.
-import { assembleNodeScore } from "./retrieve-assemble.ts";
+// 후보 축소 필터(4.5)와 점수 조립·정렬(9~10)은 retrieve-candidate-filter.ts · retrieve-rank.ts 로 옮겼다(동작 변경 0).
+import { filterChannelCandidates } from "./retrieve-candidate-filter.ts";
+import { rankCandidates } from "./retrieve-rank.ts";
+import { attachRelevanceCosine } from "./retrieve-relevance.ts";
 // 질의 임베딩 LRU 캐시 — 배치 결정·모델 교체 안전·복사 규약은 그 모듈 헤더 참조.
 import { QueryEmbeddingCache, embedQueryCached } from "./query-embedding-cache.ts";
 import { StageTimer, buildRetrieveTimings, type RetrieveStageTimings } from "./stage-timer.ts";
@@ -101,11 +99,9 @@ export {
   PARENT_OF_EXPANSION_MIN_WEIGHT,
   PARENT_OF_EXPANSION_LIMIT,
   DEFAULT_IMAGE_VEC_K,
-  DEFAULT_PROJECT_FTS_LIMIT,
-  DEFAULT_PROJECT_VECTOR_K,
   DEFAULT_PERSON_FTS_LIMIT,
   DEFAULT_PERSON_VECTOR_K,
-  DEFAULT_PROJECT_NODE_LIMIT,
+  DEFAULT_PERSON_NODE_LIMIT,
   DEFAULT_GRAPH_MAX_HOPS,
   DEFAULT_RETRIEVAL_LIMIT,
   DEFAULT_RECENCY_HALF_LIFE_DAYS,
@@ -130,7 +126,6 @@ export type RetrievalSource =
   | "graph"
   | "concept"
   | "imageVec"
-  | "project"
   | "person";
 
 export interface RetrievalResult {
@@ -154,6 +149,10 @@ export interface RetrievalResult {
      * 채널 boostedRrf 와 분리해 기록한다.
      */
     precisionStrength: number;
+    /** 나누기 전 관련도 합 = BM25 blend 를 거친 RRF 항 + precisionStrength(D2). */
+    relevance: number;
+    /** relevance 를 그 질의 후보(limit 절단 전) 중 최댓값으로 나눈 값, 0~1. score 에 들어간다(D2). */
+    relevanceScaled: number;
     /**
      * 정규식 cue 검출이 graph 채널에 적용한 가중치(1.0 = 중립). 1.1c T2 —
      * 관계/주제 cue 검출 시 RELATION/TOPIC_CUE_GRAPH_BOOST 를 적용한다(2026-07-10
@@ -175,6 +174,8 @@ export interface RetrievalResult {
      * 전용 — vectorRawCosine 과 같은 양식. imageVec 채널에 안 뜬 노드는 undefined.
      */
     imageVecRawCosine?: number;
+    /** 질의 cosine — 모든 후보(벡터 통로 밖 포함). 저장 글 벡터가 없으면 칸 없음(retrieve-relevance.ts). */
+    relevanceCosine?: number;
   };
 }
 
@@ -464,11 +465,6 @@ export class HybridRetriever {
     let imageVecCandidates = imageVecCandidatesInit;
     timer.lap("imageVecMs");
 
-    // 3.8 프로젝트 엔티티 채널 — 1.2 T8. 로직은 collectProjectChannel 로 추출했다
-    //     (H-3 분해 — byte 동일). mask.project 가 false 면 빈 배열을 회신한다.
-    let projectNodeIds = await collectProjectChannel(this.store, ftsQuery, queryVec, config);
-    timer.lap("projectMs");
-
     // 3.9 사람 엔티티 채널 — 1.2 T8. 로직은 collectPersonChannel 로 추출했다
     //     (H-3 분해 — byte 동일). mask.person 이 false 면 빈 배열을 회신한다.
     let personNodeIds = await collectPersonChannel(this.store, ftsQuery, queryVec, config);
@@ -485,139 +481,25 @@ export class HybridRetriever {
         });
     timer.lap("graphMs");
 
-    // 4.5 후보 축소 필터(RRF 합산 *전*) — pending_review 무조건 제외(6a T9.5 /
-    //     결정 #5) + polarity(D7 / spec 5.5 / 1.1c T3) + 학술 분류 filter(spec 5.7 /
-    //     1.1c T4). 셋 다 RRF 합산 전에 후보 pool 을 줄이는 필터다(가중치가 아니라
-    //     *축소*). 줄인 hits 가 아래 step 5 이후의 모든 RRF 계산에 들어가므로 RRF
-    //     동등 합산 코어(rrf.ts)는 시그니처·동작 0 변경 — 입력 후보 pool 만 줄어든다
-    //     (plan 회귀 함정 1·4 / [[retriever-fusion-rrf]]).
-    //
-    //     pending_review 제외는 *무조건* 적용한다 — opt-in 아님. Level 0 정규식이
-    //     3~4점 후보를 pending_review atomic 노드로 저장하므로(metadata.pending_review
-    //     =true), 검토 전 자산을 검색 결과에서 항상 뺀다. Phase 7 cleanup-AI 가 검토를
-    //     마치면 이 칸을 비워 자연 노출된다. 회귀 0 핵심: pending_review 노드가 0건이면
-    //     이 통과 Set 이 candidateUnion 전체와 같아 한 노드도 줄지 않고 기존 검색
-    //     결과·점수가 완전히 동일하다.
-    //
-    //     polarity·filter 는 지정 시에만 통과 Set 을 더한다 — 여러 통과 Set 은 채널
-    //     hits 가 *모두* 만족해야 살아남으므로 자연히 교집합(AND)이 된다.
-    //
-    //     polarity NULL 처리: filterNodeIdsByPolarity 가 NULL 노드를 제외한다(라벨된
-    //     자산만 — 의도된 필터 의미). filter 매칭 0개·polarity 일치 0개면 모든 채널
-    //     hits 가 빈 배열이 되어 step 5 에서 fusedRrf.size === 0 → 빈 결과(에러 아님 /
-    //     "그 라벨 자산 없음" = 정직한 빈 상태). 빈 결과를 fallback 으로 안 채운다.
-    const hasFilter = hasClassificationFilter(options);
-    const candidateUnion = new Set<number>();
-    for (const h of vectorHits) candidateUnion.add(h.nodeId);
-    for (const h of ftsHits) candidateUnion.add(h.nodeId);
-    for (const [id] of graphHits) candidateUnion.add(id);
-    for (const id of conceptNodeIds) candidateUnion.add(id);
-    for (const id of imageVecCandidates) candidateUnion.add(id);
-    for (const id of projectNodeIds) candidateUnion.add(id);
-    for (const id of personNodeIds) candidateUnion.add(id);
+    // 4.5 후보 축소 필터(RRF 합산 *전*) — retrieve-candidate-filter.ts 로 옮겼다(동작 변경 0).
+    ({
+      vectorHits,
+      ftsHits,
+      graphHits,
+      conceptNodeIds,
+      imageVecCandidates,
+      personNodeIds,
+    } = filterChannelCandidates(this.store, options, visibility, {
+      vectorHits,
+      ftsHits,
+      graphHits,
+      conceptNodeIds,
+      imageVecCandidates,
+      personNodeIds,
+    }));
 
-    // totalFound 는 통과 Set 을 거친 뒤(아래 step 5)에 센다 — candidateUnion.size 는 채널마다 시점이 달랐다.
-
-    // 통과 Set 들을 모은다 — 채널 hits 는 모든 Set 을 통과해야 살아남는다(AND).
-    const passSets: ReadonlySet<number>[] = [];
-
-    // (a) pending_review 무조건 제외(6a T9.5 / 결정 #5) — 항상 추가. pending_review
-    //     =true 노드만 빠지고 칸 없음·false·NULL 은 통과(0건이면 candidateUnion 전체).
-    passSets.push(this.store.filterOutPendingReview([...candidateUnion]));
-    if (visibility.allowedIds !== undefined) passSets.push(visibility.allowedIds);
-
-    // (b) polarity 축소(1.1c T3) — 지정 시에만.
-    if (options.polarity) {
-      passSets.push(
-        this.store.filterNodeIdsByPolarity(
-          [...candidateUnion],
-          options.polarity,
-        ),
-      );
-    }
-
-    // (c) 학술 분류 filter 축소(1.1c T4 / spec 5.7) — 지정 시에만. filter 의
-    //     여러 key 는 AND(모든 분류 만족) — 값별 매칭 Set 을 각각 통과 Set 으로
-    //     더하면 자연히 교집합이 된다. 값은 concept_nodes.name UNIQUE 로 매칭되며
-    //     role 무관(tag·classification 전부)이라 `#만화`/`review:만화` 통합.
-    if (hasFilter) {
-      for (const value of Object.values(options.filter!)) {
-        passSets.push(this.store.getNodeIdsByConceptName(value));
-      }
-    }
-
-    // (d) 시간 범위 축소(Phase 7 갈래 1 / Task 5) — 지정 시에만. 검색어의 닫힌
-    //     시간 표현("지난주"·"5월")을 eventDateRange 가 푼 [since, until] 구간으로
-    //     COALESCE(event_at, created_at) 후보를 거른다. polarity·filter 와 같은
-    //     통과 Set 이라 함께 지정되면 자연히 교집합(AND)이 된다. 미지정이면 이
-    //     Set 을 안 더해 후보가 한 노드도 안 줄어 검색 결과·점수가 도입 전과
-    //     byte 동일하다(시간 표현 없는 검색 회귀 0). RRF 코어는 불변.
-    if (options.dateRange) {
-      passSets.push(
-        this.store.filterNodeIdsByDateRange(
-          [...candidateUnion],
-          options.dateRange.since,
-          options.dateRange.until,
-        ),
-      );
-    }
-
-    // (e) memory_type 축소(1.2 T8 / 통일 원칙) — 지정 시에만. polarity·filter·
-    //     dateRange 와 같은 통과 Set 이라 함께 지정되면 자연히 교집합(AND)이 된다.
-    //     미지정이면 이 Set 을 안 더해 후보가 한 노드도 안 줄어 검색 결과·점수가
-    //     도입 전과 byte 동일하다(memory_type 없는 검색 회귀 0). RRF 코어는 불변.
-    if (options.memoryType) {
-      passSets.push(
-        this.store.filterNodeIdsByMemoryType(
-          [...candidateUnion],
-          options.memoryType,
-        ),
-      );
-    }
-
-    // (f) 종류 축소(활용 단계6 T4) — 지정 시에만. T3b 가 addClassificationTag 로 심은
-    //     종류 분류 링크를 store.getNodeIdsByConceptName(kind)(name UNIQUE·role 무관)로
-    //     읽어 그 종류 글로 후보를 줄인다. polarity·filter·dateRange 와 같은 통과 Set
-    //     이라 함께 지정되면 자연히 교집합(AND)이 된다. 미지정(undefined·빈 문자열)이면
-    //     이 Set 을 안 더해 후보가 한 노드도 안 줄어 검색 결과·점수가 도입 전과 byte
-    //     동일하다(종류 없는 검색 회귀 0 / 점수식 6파일 미접촉). RRF 코어는 불변.
-    if (options.kind !== undefined && options.kind.trim().length > 0) {
-      passSets.push(this.store.getNodeIdsByConceptName(options.kind));
-    }
-
-    // (g) 종류별 칸 축소(활용 단계6 T4) — 지정 시에만. 각 (키 → 값) 쌍을
-    //     store.getNodeIdsByMetadataField(key, value)(T3b 글-칸 정확 일치)로 통과 Set
-    //     을 더하면 여러 쌍은 자연히 AND(모든 칸 만족 글). kind 와 함께면 종류·칸이
-    //     함께 교집합이 된다. 미지정(undefined·빈 배열)이면 push 자체를 안 해 후보가
-    //     한 노드도 안 줄어 검색 결과·점수가 도입 전과 byte 동일하다(칸 없는 검색 회귀
-    //     0 / 점수식 6파일 미접촉). RRF 코어는 불변.
-    if (options.fieldFilters !== undefined && options.fieldFilters.length > 0) {
-      for (const ff of options.fieldFilters) {
-        passSets.push(this.store.getNodeIdsByMetadataField(ff.key, ff.value));
-      }
-    }
-
-    // 채널 hits 를 모든 통과 Set 을 만족하는 노드로 제한(AND / 교집합).
-    //
-    // 채널 간 비대칭(T4 / 후속 후보): 벡터 채널만 필터 pushdown 이 적용돼 절단 *전*
-    // 에 이미 통과 집합 안에서 뽑혔고, 나머지 채널(FTS·graph·concept·imageVec·
-    // project·person)은 여전히 여기서 절단 *후* 에 걸러진다. 즉 T3 §3-2 가 잰
-    // "정답이 전역 상위 k 밖" 결함은 벡터 채널에서만 해소된 상태다. 다른 채널은
-    // 각자 다른 질의 형태(FTS5 는 vec0 가 아니라 JOIN 안 MATCH)를 써서 같은 처치를
-    // 그대로 옮길 수 없어 별도 실사가 필요하다 — T3 이 실측한 범위가 벡터 채널까지였다.
-    // 벡터 채널에 대한 이 재확인은 무해하다(같은 Set 으로 두 번 거르면 결과 동일 / 멱등).
-    const passesAll = (id: number) => passSets.every((s) => s.has(id));
-    vectorHits = vectorHits.filter((h) => passesAll(h.nodeId));
-    ftsHits = ftsHits.filter((h) => passesAll(h.nodeId));
-    graphHits = graphHits.filter(([id]) => passesAll(id));
-    conceptNodeIds = conceptNodeIds.filter((id) => passesAll(id));
-    imageVecCandidates = imageVecCandidates.filter((id) => passesAll(id));
-    projectNodeIds = projectNodeIds.filter((id) => passesAll(id));
-    personNodeIds = personNodeIds.filter((id) => passesAll(id));
-
-    // 5. 7채널 통합 RRF — [[retriever-fusion-rrf]] 동등 합산 코어 불변.
-    //    reciprocalRankFusion 시그니처·동작 변경 0 (1.2 T8: project·person 두 ranking
-    //    추가 — 두 채널이 빈 배열이면 옛 5채널 결과와 수학적 동일 / image_vec 선례).
+    // 5. 6채널 통합 RRF — [[retriever-fusion-rrf]] 동등 합산 코어 불변. project 목록은
+    //    작업 D1d 에서 뺐다(프로젝트는 scope 거름과 저장 때 판정으로만 쓴다).
     //    출처 boost 는 post-RRF 후처리 단계(step 9)에서 채널별 기여에 곱한다.
     const fusedRrf = reciprocalRankFusion([
       vectorHits.map((h) => h.nodeId),
@@ -625,11 +507,10 @@ export class HybridRetriever {
       graphHits.map(([id]) => id),
       conceptNodeIds,
       imageVecCandidates,
-      projectNodeIds, // 1.2 T8 — 빈 배열이면 수학적 동일(image_vec 채널 선례)
       personNodeIds, // 1.2 T8
     ]);
 
-    // T10 stats — 7채널이 같은 통과 Set 을 거친 합집합이라 fusedRrf.size 가 곧 필터 통과 후보 수(추가 질의·순회 0).
+    // T10 stats — 6채널이 같은 통과 Set 을 거친 합집합이라 fusedRrf.size 가 곧 필터 통과 후보 수(추가 질의·순회 0).
     const totalFound = fusedRrf.size;
 
     // boost 적용을 위해 채널별 단독 RRF 기여량을 별도 추적한다.
@@ -720,7 +601,6 @@ export class HybridRetriever {
     const graphIds = new Set(graphHits.map(([id]) => id));
     const conceptIdsSet = new Set(conceptNodeIds);
     const imageVecIdsSet = new Set(imageVecCandidates);
-    const projectIdsSet = new Set(projectNodeIds);
     const personIdsSet = new Set(personNodeIds);
 
     // 7. Load nodes once for all candidates.
@@ -754,167 +634,54 @@ export class HybridRetriever {
       ? 1 / (RRF_K + fetchK + 1)
       : 0;
 
-    // 9. Post-process: 출처 boost + BM25 blend + recency / importance / mention / supersede.
-    //
-    //    출처 boost 적용 방식(post-RRF):
-    //      boostedRrf = Σ (채널별 단독 RRF 기여 × boost)
-    //    이 합산은 통합 RRF(fusedRrf) 와 *수학적으로 동등*하되 채널별 가중치를 더한다.
-    //    통합 RRF 순위를 기준점으로 쓰고, boost 는 최종 score 에만 반영한다.
-    //
-    //    missing-rank floor 적용: 채널에 0 기여인 노드에 floorScore 를 더해
-    //    해당 채널에서의 최소 기여로 인정한다.
-    //
-    //    finalScore 조립:
-    //      bm25Contrib  = (bm25RrfRaw ?? floorScore) × effectiveBm25Boost
-    //      vecContrib   = (vectorRrfRaw ?? floorScore) × effectiveVectorBoost
-    //      graphContrib = (graphRrfRaw ?? floorScore) × effectiveGraphBoost
-    //      cptContrib   = (conceptRrfRaw ?? floorScore) × effectiveConceptBoost
-    //      boostedRrf = rrfScore + Σ (채널 기여 × (boost - 1))  [floor 미적용 채널은 0]
-    //      blended = effectiveRrfBlendWeight × boostedRrf
-    //              + effectiveBm25CrossWeight × bm25Cross
-    //              + W_RECENCY × recency + W_IMPORTANCE × importance + mentionBoost
-    //      finalScore = blended × supersedePenalty
-    //
-    //    장소 칸 소프트 가산(활용 단계4 T3 / D1) — placeValue 지정 시에만 아래에서
-    //    placeBonus 를 blended 에 더한다. searchPlaceNodeScores(T1)를 루프 *밖* 에서
-    //    1회만 조회해 매 노드 N번 조회를 피한다(placeValue 미지정이면 조회조차 안 함 →
-    //    placeScores 가 빈 Map 이 아니라 undefined 라, 아래 분기가 코드 경로 자체를
-    //    건너뛴다 / 0 더하기 아님 → blended 식 글자·결합 순서 byte 동일·회귀 0).
-    const placeScores = options.placeValue
-      ? this.store.searchPlaceNodeScores(options.placeValue)
-      : undefined;
-    const results: RetrievalResult[] = [];
-    for (const [nodeId, rrfScore] of fusedRrf) {
-      const node = nodeMap.get(nodeId);
-      if (!node) continue;
-
-      const recency = computeRecency(node.lastAccessedAt, halfLifeDays);
-      const effectiveImportance = computeEffectiveImportance(
-        node.importance,
-        node.lastAccessedAt,
+    // 9~10. 후보 점수 조립 + 정렬·절단 — retrieve-rank.ts 로 옮겼다(동작 변경 0).
+    const { trimmed, afterFiltering } = rankCandidates(
+      this.store,
+      options,
+      {
+        limit,
+        halfLifeDays,
         importanceHalfLifeDays,
-      );
-
-      const bm25Cross = bm25CrossScores.get(nodeId) ?? 0;
-
-      // post-RRF 출처 boost: rrfScore + 채널별 (기여 × delta) 합산.
-      //   boostedRrf = rrfScore + Σ (채널 기여 × (boost - 1))
-      //
-      // floor 모드: 해당 채널에 0 기여인 노드에 floorScore 를 채널 기여로 인정.
-      // floor = false 이면 floorScore = 0 → 기존 동작 동일.
-      const bm25Contrib   = (bm25RrfRaw.get(nodeId) ?? floorScore);
-      const vectorContrib = (vectorRrfRaw.get(nodeId) ?? floorScore);
-      const graphContrib  = (graphRrfRaw.get(nodeId) ?? floorScore);
-      const conceptContrib = (conceptRrfRaw.get(nodeId) ?? floorScore);
-      // image_vec(SigLIP) 채널 — Phase 11b T5 / image-search-foundation T7(c-C1).
-      // 옛 11b 는 vector boost 를 재활용했으나, "유사 우선, 연결 보조" 를 위해
-      // imageVec 전용 boost(effectiveImageVecBoost / SOURCE_BOOST.imageVec)로 분리한다.
-      // 글 노드는 imageVecContrib 가 floorScore(floor off 시 0)라 가산 delta 가
-      // 0 → 글 검색 결과 불변. 이미지 노드만 유사도 기여가 커진다.
-      const imageVecContrib = (imageVecRrfRaw.get(nodeId) ?? floorScore);
-
-      // T4(강도-반영 정밀 재채점 / 설계 §4.2) — 유사도 채널(vector·imageVec)의
-      // 보정 강도. 누락 채널은 CALIBRATION_FLOOR 로 채워 외톨이 노드를 부당 감점하지
-      // 않는다(설계 §5). λ=0 이면 정밀 항이 0 → 현행 RRF(T1 baseline)와 동일.
-      const calVec = calibratedVector.get(nodeId) ?? vectorFloor;
-      const calImg = calibratedImageVec.get(nodeId) ?? imageVecFloor;
-
-      // 노드별 점수 조립은 순수 함수 assembleNodeScore 로 떼어냈다(L7 분해). 식·결합
-      // 순서·placeScore 두 갈래 분기는 retrieve-assemble.ts 안에 byte 동일하게 들어간다.
-      // placeScores 가 undefined(미지정)면 placeScore: undefined 로 넘겨 함수가 else
-      // 갈래(placeBonus 항 빠진 식)를 쓴다 — IEEE754 결합 순서 보존. 지정이면 그 노드의
-      // 장소 매칭 점수(없으면 0)를 넘긴다.
-      const assembled = assembleNodeScore({
-        rrfScore,
-        bm25Contrib,
-        vectorContrib,
-        graphContrib,
-        conceptContrib,
-        imageVecContrib,
-        effectiveBm25Boost,
-        effectiveVectorBoost,
-        effectiveGraphBoost,
-        effectiveConceptBoost,
-        effectiveImageVecBoost,
         effectiveRrfBlendWeight,
         effectiveBm25CrossWeight,
-        bm25Cross,
-        calVec,
-        calImg,
-        effectivePrecisionMode,
+        cueGraphBoostFactor,
+        effectiveGraphBoost,
+        effectiveBm25Boost,
+        effectiveVectorBoost,
+        effectiveConceptBoost,
+        effectiveImageVecBoost,
         effectivePrecisionWeight,
-        recency,
-        effectiveImportance,
-        mentionCount: node.mentionCount,
-        // P3 G3-d — settings.search.mentionBoost 노브가 config 를 거쳐 흘러온 값.
-        // 운영 default(0.05)면 MENTION_BOOST_PER_COUNT 와 같아 회귀 0.
-        mentionBoostPerCount: effectiveMentionBoostPerCount,
-        isSuperseded: superseded.has(nodeId),
-        placeScore:
-          placeScores !== undefined ? (placeScores.get(nodeId) ?? 0) : undefined,
-      });
-      const {
-        finalScore,
-        boostedRrf,
-        mentionBoost,
-        supersedePenalty,
-        precisionStrengthScore,
-      } = assembled;
-
-      const sources: RetrievalSource[] = [];
-      if (vectorIds.has(nodeId)) sources.push("vector");
-      if (ftsIds.has(nodeId)) sources.push("fts");
-      if (graphIds.has(nodeId)) sources.push("graph");
-      if (conceptIdsSet.has(nodeId)) sources.push("concept");
-      if (imageVecIdsSet.has(nodeId)) sources.push("imageVec");
-      if (projectIdsSet.has(nodeId)) sources.push("project");
-      if (personIdsSet.has(nodeId)) sources.push("person");
-
-      // 보정 전 raw cosine 노출(audit 전용 / D-N2). vectorMagnitude·imageVecMagnitude
-      // 는 step 2·3.7 에서 채운 *보정 전* 원시 cosine 맵이다 — 이미 계산된 값을
-      // 읽어 components 에 담을 뿐 점수·순위·정밀강도엔 안 쓴다. 채널에 안 뜬
-      // 노드는 .get() 이 undefined → 칸 미포함(정직한 생략 / 가짜 0 금지).
-      const vectorRawCosine = vectorMagnitude.get(nodeId);
-      const imageVecRawCosine = imageVecMagnitude.get(nodeId);
-
-      results.push({
-        node,
-        score: finalScore,
-        sources,
-        components: {
-          rrf: rrfScore,       // 통합 RRF(boost 미적용) — 기존 W_RRF 기준값
-          boostedRrf,           // 채널별 boost 적용 합산값(floor 포함)
-          bm25Cross,
-          recency,
-          importance: effectiveImportance,
-          mentionBoost,
-          supersedePenalty,
-          precisionStrength: precisionStrengthScore, // T4 — λ × 보정 강도 결합값
-          cueGraphBoost: cueGraphBoostFactor, // 1.1c T2 — cue 가 graph 에 적용한 가중치
-          // raw cosine audit 칸 — number 일 때만 담아 채널 미등장 노드는 키 자체를
-          // 생략한다(undefined 칸은 직렬화 시 빠진다 / 화면 줄도 생략됨).
-          ...(vectorRawCosine !== undefined ? { vectorRawCosine } : {}),
-          ...(imageVecRawCosine !== undefined ? { imageVecRawCosine } : {}),
-        },
-      });
-    }
-
-    // T10 stats out-channel — step 4.5 필터 통과 후 RRF 융합 후보 수. results.length
-    // (trim *전*)을 쓴다 — fusedRrf.size 와 값은 같지만 nodeMap 조회 실패로 스킵된
-    // id 가 있으면(드묾) results.length 가 실제 조립된 후보 수를 더 정확히 반영한다.
-    const afterFiltering = results.length;
-
-    // 10. Sort by final score and trim.
-    results.sort((a, b) => b.score - a.score);
-    const trimmed = results.slice(0, limit);
+        effectiveMentionBoostPerCount,
+        effectivePrecisionMode,
+      },
+      {
+        bm25RrfRaw,
+        vectorRrfRaw,
+        graphRrfRaw,
+        conceptRrfRaw,
+        imageVecRrfRaw,
+        calibratedVector,
+        calibratedImageVec,
+        vectorFloor,
+        imageVecFloor,
+        vectorMagnitude,
+        imageVecMagnitude,
+        vectorIds,
+        ftsIds,
+        graphIds,
+        conceptIdsSet,
+        imageVecIdsSet,
+        personIdsSet,
+      },
+      fusedRrf,
+      nodeMap,
+      superseded,
+      bm25CrossScores,
+      floorScore,
+    );
     timer.lap("scoreMs");
-
-    // 11. Touch returned nodes so recency reflects access patterns.
-    if (trimmed.length > 0) {
-      await this.store.touchNodesBatch(trimmed.map((r) => r.node.id));
-      timer.lap("touchMs");
-    }
-
-    return { results: trimmed, stats: { totalFound, afterFiltering }, timings: buildRetrieveTimings(timer, embedCacheHit) };
+    const results = await attachRelevanceCosine(trimmed, queryVec, this.store); // 11. 후보마다 질의 cosine(D1b)
+    timer.lap("relevanceMs");
+    return { results, stats: { totalFound, afterFiltering }, timings: buildRetrieveTimings(timer, embedCacheHit) };
   }
 }

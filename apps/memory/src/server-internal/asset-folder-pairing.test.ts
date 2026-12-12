@@ -15,6 +15,7 @@
  * 실제 SQLite(파일·:memory:) + 실제 bge-m3 + 임시 폴더의 실제 AssetStore + 실제 Hono 라우트. mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -25,7 +26,7 @@ import { ASSET_PAIRING_FILE_NAME, AssetFolderPairingError, createAssetFolderMark
 import { AssetStore, assetSha256 } from "../assets/asset-store.ts";
 import { runBackupRound } from "../backup/backup-runner.ts";
 import { depsOf, makeEnv } from "../backup/backup-test-env.ts";
-import { executeRestore, RestoreError } from "../backup/restore.ts";
+import { executeRestore } from "../backup/restore.ts";
 import { openMemoryDatabase } from "../db/migrations.ts";
 import { AssetFolderPairingRepository } from "../db/store-internal/asset-folder-pairing-repository.ts";
 import { ASSET_FILE_REMOVER_MISSING } from "../db/store-internal/asset-release.ts";
@@ -37,7 +38,7 @@ import { HybridRetriever } from "../memory/retriever.ts";
 import { buildMemoryApi, createMemoryApi } from "../server.ts";
 import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
 import type { MemorySettings } from "../settings/memory-settings.ts";
-import { EXPECTED_PAIRING_STOP, EXPECTED_RESTORE_PAIRING_MISMATCH } from "../test-utils/asset-folder-pairing-expected.ts";
+import { EXPECTED_PAIRING_STOP } from "../test-utils/asset-folder-pairing-expected.ts";
 import { ensureAssetFolderPairing, installAssetFileRemover } from "./asset-file-remover-boot.ts";
 
 const JSON_HEADERS = { "content-type": "application/json" };
@@ -154,6 +155,7 @@ function bootOptions(assetDir: string) {
 function appOf(boot: Boot) {
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   return buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store: boot.store, retriever: new HybridRetriever(boot.store, embedder), assembler: new ContextAssembler(),
     assetStore: boot.assetStore, getSettings: () => settings,
   });
@@ -403,12 +405,12 @@ describe("짝을 지키는 통로 — 데이터 초기화와 회차 복원(설�
     expect(await ensureAssetFolderPairing(restart.store, restart.assetStore)).toBe("matched");
   }, 120_000);
 
-  test("회차 복원: 새 dataDir 에는 복원한 DB 의 번호로 표시가 생기고, 다른 번호 폴더는 RestoreError·쓴 파일 0", async () => {
+  test("회차 복원: 새 dataDir 에는 복원한 DB 의 번호로 표시가 생기고, 다른 번호·표시 없는 폴더는 지우지 않고 보존 폴더로 옮긴 뒤 복원한다(단계 G Q11)", async () => {
     const env = makeEnv();
     dirs.push(env.dir);
     new AssetFolderPairingRepository(env.db).insertPairingIfAbsentSync(OTHER_ID, CREATED_AT);
     createAssetFolderMarker(env.assetDir, { pairingId: OTHER_ID, createdAt: CREATED_AT });
-    const { roundDir } = await runBackupRound(depsOf(env));
+    const { roundDir } = await runBackupRound(depsOf(env), new AbortController().signal);
     env.db.close();
     const mirrorDir = join(env.backupDir, "assets-mirror");
 
@@ -424,11 +426,17 @@ describe("짝을 지키는 통로 — 데이터 초기화와 회차 복원(설�
     const unmarkedDataDir = tempDir("bara-pairing-restore-unmarked-");
     writeContent(join(unmarkedDataDir, "assets"), `${sha("foreign")}.pdf`);
     for (const dataDir of [foreignDataDir, unmarkedDataDir]) {
-      const listing = () => readdirSync(dataDir, { recursive: true }).map(String).sort();
-      const before = listing();
-      expect(() => executeRestore(roundDir, mirrorDir, dataDir)).toThrow(RestoreError);
-      expect(() => executeRestore(roundDir, mirrorDir, dataDir)).toThrow(EXPECTED_RESTORE_PAIRING_MISMATCH);
-      expect(listing()).toEqual(before);
+      const assetDir = join(dataDir, "assets");
+      const oldMarker = markerText(assetDir);
+      const oldContent = contentSnapshot(assetDir);
+      const out = executeRestore(roundDir, mirrorDir, dataDir);
+      // 옛 폴더는 짝 표시·content/ 그대로 보존 폴더의 assets 로 옮겨졌고, 원래 자리는 스냅샷 번호로 다시 시작한다.
+      expect(out.movedAssetsDir).toBe(join(out.beforeRestoreDir!, "assets"));
+      expect(markerText(out.movedAssetsDir!)).toBe(oldMarker);
+      expect(contentSnapshot(out.movedAssetsDir!)).toEqual(oldContent);
+      expect(markerId(assetDir)).toBe(OTHER_ID);
+      const reopened = openBoot(join(dataDir, "bara.sqlite"), assetDir);
+      expect(await ensureAssetFolderPairing(reopened.store, reopened.assetStore)).toBe("matched");
     }
   }, 120_000);
 });

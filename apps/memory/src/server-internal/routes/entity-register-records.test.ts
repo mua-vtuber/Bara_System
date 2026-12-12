@@ -5,6 +5,7 @@
  * 정리 스케줄러가 꺼져 있어도(deps.cleanupRuns 없음) 지난 기록을 보고 되돌릴 수 있어야 하기 때문이다.
  * 모델은 부르지 않는다(기록·행을 SQL 로 직접 준비) — 저장소에는 실제 임베더 구현을 싣지 않고 넣는다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -30,7 +31,7 @@ beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const embedder = new Bgem3Embedder();
   const store = new SqliteMemoryStore(db, embedder);
-  deps = { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
+  deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
   records = new EntityRegisterRecordsRepository(db);
 });
 afterEach(() => db.close());

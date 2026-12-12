@@ -53,6 +53,7 @@ async function saveLikeRoute(
   content: string,
 ): Promise<number> {
   const saveResult = await saveTextInput(store, {
+    aiRecordsDecompose: false,
     content,
     source: "dashboard:manual",
   });

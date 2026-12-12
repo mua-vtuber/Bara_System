@@ -1,4 +1,4 @@
-import { connectionAudience, type CleanupFailure, type CleanupProposal, type CleanupRejection, type CleanupResult, type CleanupSkippedName, type RequestContext } from "../shared/contracts.ts";
+import { connectionAudience, type CleanupFailure, type CleanupJudgeOff, type CleanupProposal, type CleanupRejection, type CleanupResult, type CleanupSkippedName, type RequestContext } from "../shared/contracts.ts";
 import { AiClient } from "./ai.ts";
 import { HTTP_STATUS_FAILURE_CODES, MemoryClient, requestJson } from "./client.ts";
 import { runCliJson } from "./cli.ts";
@@ -7,18 +7,21 @@ import { ServiceError, serviceError } from "./errors.ts";
 import { causeOf, FETCH_FAILURE_CODES } from "./fetch-failure.ts";
 import { parseEntityRegisterDecision, type SkippedEntityName } from "./cleanup-entity-register.ts";
 import { cliPrompt, cliStageInstruction, hasServerInstruction, ownStageInstruction, PROPOSAL_JSON_MAX_CHARS } from "./cleanup-instruction.ts";
+import { parseConflictResolveDecision, parseDuplicateMergeDecision } from "./cleanup-conflict-merge.ts";
 import { parseRegexStrengthenDecision } from "./cleanup-regex-strengthen.ts";
 import { McpClient, type McpTool } from "./mcp.ts";
 import { messages } from "../ui/messages.ts";
 
-export type CleanupStage = "regexStrengthen" | "entityRegister" | "personLink" | "lensDraft";
+export type CleanupStage = "regexStrengthen" | "entityRegister" | "personLink" | "lensDraft" | "conflictResolve" | "duplicateMerge";
 export interface Candidate { targetKey: string; inputFingerprint: string; stageVersion: number; content: Record<string, unknown> }
-type Decision = { finding: false } | { finding: true; kind: "regex_pattern_add" | "entity_register" | "person_link" | "lens_draft"; payload: Record<string, unknown>; skippedNames?: SkippedEntityName[] };
-// entityRegister is last so the existing stages keep their turn while the backlog of all existing memos drains.
-const STAGES: CleanupStage[] = ["regexStrengthen", "personLink", "lensDraft", "entityRegister"];
+type Decision = { finding: false } | { finding: true; kind: "regex_pattern_add" | "entity_register" | "person_link" | "lens_draft" | "conflict_resolve" | "memory_merge"; payload: Record<string, unknown>; skippedNames?: SkippedEntityName[] };
+// entityRegister comes after the older stages so they keep their turn while the backlog of all existing memos drains;
+// conflictResolve and duplicateMerge come last for the same reason (the older stages' behaviour stays unchanged).
+// The stages share one `limit`, so when the stages before them fill it these two get no turn in that run.
+const STAGES: CleanupStage[] = ["regexStrengthen", "personLink", "lensDraft", "entityRegister", "conflictResolve", "duplicateMerge"];
 /** The per-memo stages "입력한 메모 바로 정리" runs (the others need the whole store, not one memo). */
 const ON_SAVE_STAGES: readonly CleanupStage[] = ["entityRegister", "personLink"];
-const KINDS = { regexStrengthen: "regex_pattern_add", entityRegister: "entity_register", personLink: "person_link", lensDraft: "lens_draft" } as const;
+const KINDS = { regexStrengthen: "regex_pattern_add", entityRegister: "entity_register", personLink: "person_link", lensDraft: "lens_draft", conflictResolve: "conflict_resolve", duplicateMerge: "memory_merge" } as const;
 const record = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const exact = (value: Record<string, unknown>, names: string[]): boolean => Object.keys(value).every((key) => names.includes(key));
 
@@ -46,6 +49,8 @@ export function parseProposalDecision(stage: CleanupStage, candidate: Candidate,
     return { finding: true, kind: "person_link", payload: { nodeId, personId: raw.personId } };
   }
   if (stage === "regexStrengthen") return parseRegexStrengthenDecision(candidate, raw);
+  if (stage === "conflictResolve") return parseConflictResolveDecision(candidate, raw);
+  if (stage === "duplicateMerge") return parseDuplicateMergeDecision(candidate, raw);
   if (!exact(raw, ["values"]) || !record(raw.values) || typeof content.typeName !== "string" || typeof content.entityId !== "string" || `${content.typeName}\u001f${content.entityId}` !== candidate.targetKey || !Array.isArray(content.emptyColumnKeys)) throw serviceError("AI_PROPOSAL", messages.cleanupService.entityEnrichUnconfirmed);
   const values = record(raw.values)!;
   const columns = record(values.columns);
@@ -73,6 +78,29 @@ export function parseSubmitResponse(kind: (typeof KINDS)[CleanupStage], value: R
   if (typeof value.proposalId === "string" || (value.proposalId === null && kind === "entity_register")) return { outcome: "submitted" };
   throw unreadable();
 }
+/** The code the cleanup server puts on its judge-off notice (bara apps/memory/src/memory/conflict-judge-off.ts). */
+const JUDGE_OFF_CODE = "CONFLICT_JUDGE_OFF";
+const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
+/** Reads the optional `conflictJudgeOff` notice of a `cleanup_list_candidates` answer: `null` when the server sent
+ * none, the notice when it is whole, and an `MCP_RESPONSE` failure when it is there but cannot be read (a notice
+ * that explains a zero is never dropped silently). */
+export function parseJudgeOff(stage: CleanupStage, value: unknown): CleanupJudgeOff | null {
+  if (value === undefined) return null;
+  const notice = record(value);
+  if (!notice || notice.code !== JUDGE_OFF_CODE || typeof notice.cause !== "string" || !notice.cause
+    || typeof notice.reason !== "string" || !notice.reason || !isCount(notice.pendingMemories)
+    || ("pendingPairs" in notice && !isCount(notice.pendingPairs))
+    || ("settingKey" in notice && (typeof notice.settingKey !== "string" || !notice.settingKey))) {
+    throw serviceError("MCP_RESPONSE", messages.cleanupService.candidateListUnreadable);
+  }
+  return {
+    stage, cause: notice.cause, reason: notice.reason, pendingMemories: notice.pendingMemories,
+    ...(isCount(notice.pendingPairs) ? { pendingPairs: notice.pendingPairs } : {}),
+    ...(typeof notice.settingKey === "string" ? { settingKey: notice.settingKey } : {}),
+  };
+}
+
 /** Whether the connected server's candidate tool offers `stage` in its enum (an older server does not know a newer stage). */
 export function stageSupported(tool: McpTool | undefined, stage: CleanupStage): boolean {
   const stageSchema = record(record(tool?.inputSchema.properties)?.stage);
@@ -172,6 +200,7 @@ export class CleanupService {
     const failures: CleanupFailure[] = [];
     const skippedNames: CleanupSkippedName[] = [];
     const rejections: CleanupRejection[] = [];
+    const judgeOff: CleanupJudgeOff[] = [];
     for (const stage of stages) {
       if (seen >= limit) break;
       ctx.signal.throwIfAborted();
@@ -190,6 +219,8 @@ export class CleanupService {
         continue;
       }
       if (listed.stage !== stage || !Array.isArray(listed.candidates)) throw serviceError("MCP_RESPONSE", messages.cleanupService.candidateListUnreadable);
+      const off = parseJudgeOff(stage, listed.conflictJudgeOff);
+      if (off) judgeOff.push(off);
       for (const item of listed.candidates) {
         if (seen >= limit) break;
         seen++;
@@ -217,6 +248,7 @@ export class CleanupService {
       submitted, noFinding, skipped, audience, failures,
       ...(skippedNames.length > 0 ? { skippedNames } : {}),
       ...(rejections.length > 0 ? { rejected: rejections.length, rejections } : {}),
+      ...(judgeOff.length > 0 ? { judgeOff } : {}),
     };
   }
 

@@ -32,7 +32,7 @@ beforeEach(() => {
 afterEach(() => db.close());
 
 async function saveAndReadProject(content: string): Promise<string | null> {
-  const saved = await saveSharedMemoryInput(store, { content, source: "mcp", author: "t", projectId: null, force: true });
+  const saved = await saveSharedMemoryInput(store, { aiRecordsDecompose: false, content, source: "mcp", author: "t", projectId: null, force: true });
   expect(saved.kind).toBe("memory");
   return (await store.getNode(saved.originNodeId!))!.projectId;
 }

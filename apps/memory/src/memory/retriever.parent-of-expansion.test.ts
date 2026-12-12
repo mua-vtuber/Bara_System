@@ -15,6 +15,13 @@ import {
   PARENT_OF_EXPANSION_LIMIT,
 } from "./retriever.ts";
 
+/**
+ * 검색 기준 시각(RetrieveOptions.now, D2). 모든 저장 시각보다 앞선 고정 시각이라 최근성은 1, 유효 중요도는
+ * 감쇠 없이 그대로다 — 언제 저장·검색했는지와 무관하게 같은 입력의 두 검색 점수가 같다(D2 부터 최근성은
+ * 실제 시각을 따라 두 검색 사이 몇 ms 에도 마지막 자릿수가 바뀐다).
+ */
+const SEARCH_NOW = new Date("2000-01-01T00:00:00Z");
+
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
   embedder = new Bgem3Embedder();
@@ -42,8 +49,8 @@ describe("HybridRetriever — parent_of 검색 펼침(TA2 회귀 가드)", () =>
     const jjk = await store.findOrCreateTagConcept("주술회전");
     const n = await store.addNode({ content: "탄지로가 동생을 지킨다" });
     await store.addNodeConceptEdge(n, jjk, "tag", "user_input", n);
-    const a = await retriever.retrieve("주술회전 기록", { limit: 15 });
-    const b = await retriever.retrieve("주술회전 기록", { limit: 15 });
+    const a = await retriever.retrieve("주술회전 기록", { limit: 15, now: SEARCH_NOW });
+    const b = await retriever.retrieve("주술회전 기록", { limit: 15, now: SEARCH_NOW });
     expect(a.length).toBe(b.length);
     for (let i = 0; i < a.length; i++) {
       expect(a[i]!.node.id).toBe(b[i]!.node.id);

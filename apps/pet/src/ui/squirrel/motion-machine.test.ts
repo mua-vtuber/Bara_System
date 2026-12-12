@@ -455,3 +455,12 @@ test("a frame without a change returns the one shared, frozen empty list", () =>
   expect(motion.visibility(3, false)).toBe(first);
   expect(Object.isFrozen(first)).toBe(true);
 });
+
+test("a memo refused as a near duplicate gets no reaction: think ends straight in idle, and an earlier reaction ends", () => {
+  const motion = idleMachine();
+  motion.feedback(10, working("m", 1));
+  expect(motion.feedback(20, { id: "m", kind: "duplicate", sequence: 2 })).toEqual([body(IDLE, true)]);
+  const reacting = idleMachine();
+  expect(reacting.feedback(10, { id: "s", kind: "saved", sequence: 1 })).toEqual(SAVED_REACTION);
+  expect(reacting.feedback(20, { id: "d", kind: "duplicate", sequence: 2 })).toEqual([faceClear(SAVED.face), body(IDLE, true)]);
+});

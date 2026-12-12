@@ -6,6 +6,9 @@
  * 안 함). index 는 0-based 연속 번호.
  *
  * token 추정: 기존 token-counter.ts 의 estimateTokens 재사용 (CJK-aware BPE 근사).
+ * "이 조각이 들어가는가"는 fitsChunkBudget 한 곳이 본다 — 어림 토큰 ≤ tokenCap 이면서 임베딩 모델 상한 어림
+ * ≤ 모델 입력 상한 − 특수 토큰 수(단계 F 설계 2.3). 긴 글 판정(origin-chunks.ts exceedsChunkTokenCap)도 같은
+ * 함수를 봐서 청크로 나누지 않은 글과 청크 하나하나가 모두 임베딩 모델이 보는 길이 안에 든다.
  *
  * 전략 옵션은 paragraph(default) / heading / heading_path 를 지원한다.
  * fixed_size·semantic 은 미구현 상태로 남아있던 옵션이라 enum·타입에서 제거됨
@@ -13,7 +16,9 @@
  * 장수 DB 등에서 지원 목록 밖 값이 들어오면 chunkDocument 가 console.warn 으로
  * 알리고 paragraph 로 처리한다(조용한 강등 금지 — 아래 SUPPORTED_STRATEGIES 참고).
  */
-import { estimateTokens } from "./token-counter.ts";
+import { DEFAULT_EMBEDDER_MODEL } from "../embedding/model-id.ts";
+import { embeddingContentTokenLimitOf } from "../embedding/token-limits.ts";
+import { embedTokenUpperBound, estimateTokens, fitsChunkBudget } from "./token-counter.ts";
 
 export type ChunkStrategy = "paragraph" | "heading" | "heading_path";
 
@@ -163,7 +168,7 @@ function mergeShortChunks(pieces: string[], minChunkTokens: number, tokenCap: nu
     // current 가 하한 미만인 동안, 합쳐도 tokenCap 을 넘지 않는 다음 조각을 흡수한다.
     while (estimateTokens(current) < minChunkTokens && i + 1 < pieces.length) {
       const candidate = `${current}\n\n${pieces[i + 1]!}`;
-      if (estimateTokens(candidate) > tokenCap) break; // 합치면 상한 초과 → 따로 둔다.
+      if (!fitsChunkBudget(candidate, tokenCap)) break; // 합치면 상한 초과 → 따로 둔다.
       current = candidate;
       i++;
     }
@@ -172,7 +177,7 @@ function mergeShortChunks(pieces: string[], minChunkTokens: number, tokenCap: nu
     if (estimateTokens(current) < minChunkTokens && out.length > 0) {
       const prev = out[out.length - 1]!;
       const candidate = `${prev}\n\n${current}`;
-      if (estimateTokens(candidate) <= tokenCap) {
+      if (fitsChunkBudget(candidate, tokenCap)) {
         out[out.length - 1] = candidate;
         i++;
         continue;
@@ -204,7 +209,7 @@ function mergeShortChunkPieces(
       canMergeChunkPieces(current, pieces[i + 1]!)
     ) {
       const candidate = mergeChunkPieces(current, pieces[i + 1]!);
-      if (estimateTokens(candidate.text) > tokenCap) break;
+      if (!fitsChunkBudget(candidate.text, tokenCap)) break;
       current = candidate;
       i++;
     }
@@ -216,7 +221,7 @@ function mergeShortChunkPieces(
     ) {
       const prev = out[out.length - 1]!;
       const candidate = mergeChunkPieces(prev, current);
-      if (estimateTokens(candidate.text) <= tokenCap) {
+      if (fitsChunkBudget(candidate.text, tokenCap)) {
         out[out.length - 1] = candidate;
         i++;
         continue;
@@ -267,7 +272,7 @@ function splitByParagraph(markdown: string, tokenCap: number): string[] {
 
   const pieces: string[] = [];
   for (const para of paragraphs) {
-    if (estimateTokens(para) <= tokenCap) {
+    if (fitsChunkBudget(para, tokenCap)) {
       pieces.push(para);
     } else {
       pieces.push(...splitOversized(para, tokenCap));
@@ -312,7 +317,7 @@ function splitByHeading(markdown: string, tokenCap: number): string[] {
     const section = lines.slice(start, end).join("\n").trim();
     if (section.length === 0) continue;
 
-    if (estimateTokens(section) <= tokenCap) {
+    if (fitsChunkBudget(section, tokenCap)) {
       sections.push(section);
     } else {
       sections.push(...splitOversized(section, tokenCap));
@@ -406,14 +411,14 @@ function splitBodyWithHeadingPrefix(
   tokenCap: number,
 ): string[] {
   const full = `${headingBlock}\n${body}`.trim();
-  if (estimateTokens(full) <= tokenCap) return [full];
+  if (fitsChunkBudget(full, tokenCap)) return [full];
 
   const bodyBudget = Math.max(1, tokenCap - estimateTokens(headingBlock));
   const bodyPieces = splitOversized(body, bodyBudget);
   const out: string[] = [];
   for (const bodyPiece of bodyPieces) {
     const candidate = `${headingBlock}\n${bodyPiece}`.trim();
-    if (estimateTokens(candidate) <= tokenCap) {
+    if (fitsChunkBudget(candidate, tokenCap)) {
       out.push(candidate);
     } else {
       out.push(...splitOversized(candidate, tokenCap));
@@ -456,29 +461,28 @@ function splitOversized(text: string, tokenCap: number): string[] {
 }
 
 /**
- * 단위 배열을 greedy 하게 합쳐 각 묶음이 tokenCap 이하가 되도록 만든다.
- * 단일 단위가 이미 tokenCap 을 초과하면 sliceByEstimatedTokens 로 추가 분리.
+ * 단위 배열을 greedy 하게 합쳐 각 묶음이 fitsChunkBudget 안에 들도록 만든다.
+ * 한 단위가 혼자서도 들어가지 않으면(어림 토큰이 tokenCap 초과, 또는 임베딩 상한 초과) 그 묶음은
+ * sliceByEstimatedTokens 로 더 쪼갠다 — 그 단위가 맨 끝이든 가운데든 같다. 내보내는 묶음마다 검사하므로
+ * 한도를 넘는 문장이 다음 문장에 밀려 그대로 청크로 나가는 일이 없다.
  */
 function greedyMerge(units: string[], tokenCap: number): string[] {
   const out: string[] = [];
+  const flush = (piece: string): void => {
+    if (fitsChunkBudget(piece, tokenCap)) out.push(piece);
+    else out.push(...sliceByEstimatedTokens(piece, tokenCap));
+  };
   let buf = "";
   for (const unit of units) {
     const candidate = buf.length > 0 ? `${buf} ${unit}` : unit;
-    if (estimateTokens(candidate) > tokenCap && buf.length > 0) {
-      out.push(buf);
+    if (!fitsChunkBudget(candidate, tokenCap) && buf.length > 0) {
+      flush(buf);
       buf = unit;
     } else {
       buf = candidate;
     }
   }
-  if (buf.length > 0) {
-    // buf 자체가 tokenCap 을 초과하는 단일 문장이면 글자 기준으로 추가 분리.
-    if (estimateTokens(buf) > tokenCap) {
-      out.push(...sliceByEstimatedTokens(buf, tokenCap));
-    } else {
-      out.push(buf);
-    }
-  }
+  if (buf.length > 0) flush(buf);
   return out;
 }
 
@@ -489,18 +493,31 @@ function greedyMerge(units: string[], tokenCap: number): string[] {
  * 글자 한도로 직접 사용한다. estimateTokens(CJK 글자) = chars * 2 이므로 CJK 위주
  * 텍스트는 tokenCap / 2 글자가 tokenCap 에 대응한다. 라틴 텍스트는 글자 < token 이라
  * tokenCap 글자 슬라이스는 보수 추정(더 잘게 잘릴 수 있음). 어느 쪽이든 tokenCap
- * 초과는 차단한다.
+ * 초과는 차단한다. 조각마다 fitsChunkBudget 으로 임베딩 모델 상한(단계 F 설계 2.3)도 함께 지킨다.
  *
  * 최소 1글자는 반드시 담아 무한 루프를 방지한다.
  */
 function sliceByEstimatedTokens(text: string, tokenCap: number): string[] {
+  const embedLimit = embeddingContentTokenLimitOf(DEFAULT_EMBEDDER_MODEL);
   const out: string[] = [];
   let start = 0;
   while (start < text.length) {
     // 처음엔 tokenCap 글자를 후보로 잡는다.
     let end = Math.min(start + tokenCap, text.length);
-    // 후보가 tokenCap 을 초과하면 1글자씩 줄인다(주로 CJK 고밀도 텍스트에서만 발생).
-    while (end > start + 1 && estimateTokens(text.slice(start, end)) > tokenCap) {
+    // 아주 큰 tokenCap 에서는 임베딩 상한이 먼저 걸린다. 한 글자씩 줄이면 오래 걸리므로 상한 안에 드는 끝을
+    // 이분 탐색으로 먼저 좁힌다(상한이 걸리지 않는 기본 한도에서는 이 단계를 지나치지 않아 결과가 그대로다).
+    if (end > start + 1 && embedTokenUpperBound(text.slice(start, end)) > embedLimit) {
+      let low = start + 1;
+      let high = end - 1;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (embedTokenUpperBound(text.slice(start, mid)) <= embedLimit) low = mid;
+        else high = mid - 1;
+      }
+      end = low;
+    }
+    // 후보가 한도를 넘으면 1글자씩 줄인다(주로 CJK 고밀도 텍스트에서만 발생).
+    while (end > start + 1 && !fitsChunkBudget(text.slice(start, end), tokenCap)) {
       end--;
     }
     // 최소 1글자 보장 — 단일 글자가 tokenCap 초과 시에도 진행.

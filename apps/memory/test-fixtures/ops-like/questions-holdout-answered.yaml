@@ -1,0 +1,195 @@
+# 따로 둔 확인 문항(답 있음) — 단계 H2 (판정 R91 의 과적합 걱정).
+# 기준값(하한·임계)을 고르는 데 쓰지 않고, 고른 값이 이 문항에서도 답을 잃지 않는지 확인하는 데만 쓴다.
+# 정답은 모두 기존 글(records-*.yaml·memos.yaml)이다 — 새 글을 더하지 않는다(더하면 기존 지표가 바뀐다).
+# 형식은 questions-answered.yaml 과 같다(README.md 참조). 이 파일의 지표는 결과 JSON 의 holdout 칸에 따로 나온다.
+# 값 고르기가 끝날 때까지 고치지 않는다(고쳤으면 H2 보고서에 이유를 적는다).
+questions:
+  # --- 긴 기록 뒤쪽 세부(두 번째 청크 이후) ---
+  - id: hd01
+    query: 독서 시간을 재다가 멈춤을 깜빡하고 잠든 경우를 거르려고, 기록이 몇 시간을 넘으면 다시 묻자고 했지?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: bk-03, phrase: 한 번 기록이 3시간을 넘으면 }
+    answers: [[bk-03]]
+    why: bk-03 시간 기록 정확도 문단에만 3시간 넘는 기록을 묻는 안이 있다.
+  - id: hd02
+    query: 앱 빌드 번호가 뒤로 가는 일을 막으려고 CI 소스 내려받기 설정에 넣은 값은?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: bk-10, phrase: "fetch-depth: 0" }
+    answers: [[bk-10]]
+    why: bk-10 주의할 점 문단에 얕은 복제를 막는 체크아웃 설정이 있다.
+  - id: hd03
+    query: 게임 저장이 날아가던 문제를 고친 뒤 강제 종료 시험을 실제 폰 몇 종에서 몇 번씩 되풀이했어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: sg-08, phrase: 실기기 3종에서 각각 20번씩 }
+    answers: [[sg-08]]
+    why: sg-08 확인 방법 문단에만 시험 반복 횟수가 있다.
+  - id: hd04
+    query: 카메라 바코드 인식을 고치기 전후를 갤럭시 중저가폰 한 대로만 따로 보면 수치가 어땠어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wh-04, phrase: 갤럭시 A32 가 58%→92% }
+    answers: [[wh-04]]
+    why: wh-04 시험 방법 문단에 기기별 전후 인식률이 있다.
+  - id: hd05
+    query: 수위 요약표를 새 결측 규칙으로 다시 계산했을 때 0미터로 찍혔던 구간 가운데 진짜로 값이 빠진 곳은 몇 곳이었어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wl-03, phrase: 구간 37곳 중 35곳 }
+    answers: [[wl-03]]
+    why: wl-03 과거 데이터 정리 문단에 37곳 중 35곳이 실제 결측이었다고 적혀 있다.
+  - id: hd06
+    query: 물길 백업으로 처음 복원 시험을 했을 때 전체를 되살리는 데 걸린 시간
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wl-11, phrase: 첫 시험 기준 약 25분 }
+    answers: [[wl-11]]
+    why: wl-11 복원 우선순위 문단 끝에 첫 복원 시험의 전체 시간이 있다.
+  - id: hd07
+    query: 책갈피 서버 쪽 기록 파일은 며칠만 두기로 줄였지?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: bk-09, phrase: 서버 로그는 14일 }
+    answers: [[bk-09]]
+    why: bk-09 보관 기간 문단에만 서버 로그 14일·외부 수집 7일이 있다.
+
+  # --- 프로젝트 범위 ---
+  - id: hs01
+    query: 화면 글씨를 얼마까지 키울 수 있게 막아 뒀지?
+    categories: [project_scope]
+    scope: 책갈피
+    paraphrased: true
+    answers: [[bk-07, bk-08]]
+    why: 글자 크기 최대 배율 결정은 글자까지 같은 bk-07, bk-08 이다. 하나면 된다.
+  - id: hs02
+    query: 특정 안드로이드 그래픽 칩에서 효과가 까만 네모로 깨지던 원인
+    categories: [project_scope]
+    scope: 별똥줍기
+    paraphrased: true
+    answers: [[sg-09, sg-10]]
+    why: 셰이더 정밀도 교훈은 글자까지 같은 sg-09, sg-10 이다.
+  - id: hs03
+    query: 매장끼리 물건을 넘긴 걸 장부에 몇 줄로 적을지 고민하던 것
+    categories: [project_scope]
+    scope: 창고지기
+    paraphrased: true
+    answers: [[wh-17]]
+    why: 지점 사이 재고 이동 기록 방식 질문은 wh-17 이다.
+  - id: hs04
+    query: 받은 값을 DB 에 쓰다 실패하면 그 값을 따로 모아 두는 곳
+    categories: [project_scope]
+    scope: 물길
+    paraphrased: true
+    answers: [[wl-08]]
+    why: 보류 함(ingest_dead_letters) 결정은 wl-08 이다.
+  - id: hs05
+    query: API 실패 응답 모양을 어떻게 맞추길 원했지?
+    categories: [project_scope]
+    scope: 창고지기
+    paraphrased: true
+    answers: [[wh-10, wh-11]]
+    why: 오류 응답 두 칸 선호는 글자까지 같은 wh-10, wh-11 이다.
+
+  # --- 날짜 말 ---
+  - id: ht01
+    query: 9일 전에 남긴 크래시 알림 질문
+    categories: [date]
+    paraphrased: false
+    answers: [[sg-15]]
+    why: 9일 전에 저장된 크래시 알림 열린 질문은 sg-15 다.
+  - id: ht02
+    query: 14일 전에 낸 자동 테스트 아이디어
+    categories: [date]
+    paraphrased: false
+    answers: [[sg-14]]
+    why: 14일 전에 저장된 GUT 자동 테스트 아이디어는 sg-14 다. wh-13 테스트 결정은 25일 전이다.
+  - id: ht03
+    query: 12일 전에 적은 입고 화면 베타 상태
+    categories: [date]
+    paraphrased: false
+    answers: [[wh-15]]
+    why: 12일 전 베타 상태 기록은 wh-15 다. 배포 갱신 wh-16 은 1일 전이다.
+
+  # --- 종류로 묻는 문항 ---
+  - id: hk01
+    query: 책갈피 앱 안내 문구 말투에 대한 선호
+    categories: [kind]
+    paraphrased: true
+    answers: [[bk-12]]
+    why: 안내 문구 존댓말 선호는 bk-12 다.
+  - id: hk02
+    query: 게임 자원 파일 이름을 붙이는 방식에 대한 선호
+    categories: [kind]
+    paraphrased: true
+    answers: [[sg-16]]
+    why: 자원 파일 접두어 선호는 sg-16 이다.
+  - id: hk03
+    query: 판본이 여러 개인 책 정보를 어떻게 다룰지 아직 못 정한 질문
+    categories: [kind]
+    paraphrased: true
+    answers: [[bk-05, bk-06]]
+    why: 판본 묶기 열린 질문은 거의 같은 글 bk-05, bk-06 이다.
+
+  # --- 그 밖의 문항 ---
+  - id: ho01
+    query: 날짜를 씨앗값으로 써서 모두가 같은 별 낙하 패턴을 받는 하루 한 판 모드
+    categories: [plain]
+    paraphrased: false
+    answers: [[sg-11]]
+    why: 오늘의 하늘 모드 아이디어는 sg-11 이다.
+  - id: ho02
+    query: DB 이관 파일 이름에 순번을 붙이자는 규칙
+    categories: [plain]
+    paraphrased: true
+    answers: [[wh-18]]
+    why: 마이그레이션 파일 네 자리 일련번호 선호는 wh-18 이다.
+  - id: ho03
+    query: 라이브러리 버전 올리기를 봇으로 묶어서 받자는 제안
+    categories: [plain]
+    paraphrased: true
+    answers: [[wh-14]]
+    why: Renovate 묶음 PR 아이디어는 wh-14 다.
+  - id: ho04
+    query: 분기마다 문 닫고 전부 세는 대신 매일 조금씩 세자는 제안
+    categories: [plain]
+    paraphrased: true
+    answers: [[wh-06]]
+    why: 순환 실사 아이디어는 wh-06 이다.
+  - id: ho05
+    query: 독서 통계 그래프에 외부 차트 도구를 들이지 않기로 한 결정
+    categories: [plain]
+    paraphrased: true
+    answers: [[bk-04]]
+    why: react-native-svg 로 직접 그리는 결정은 bk-04 다.
+  - id: ho06
+    query: 전파가 안 잡히는 지하 냉동 창고에서 찍은 입고 기록을 나중에 올리는 방법
+    categories: [plain]
+    paraphrased: true
+    answers: [[wh-05]]
+    why: 지하 냉동 창고 오프라인 입고 질문은 wh-05 다.
+  - id: ho07
+    query: 센서가 몇 시간 값을 안 보내는 사이에 물이 기준을 넘으면 알림이 안 나가는 문제
+    categories: [plain]
+    paraphrased: true
+    answers: [[wl-05]]
+    why: 결측 구간이 위험 알림을 가로막는 열린 질문은 wl-05 다.
+  - id: ho08
+    query: 30분 이하 짧은 빈 구간을 채우는 방법으로 고른 것
+    categories: [plain]
+    paraphrased: true
+    answers: [[wl-04, wl-03]]
+    why: 선형 보간 결정은 wl-04 이고, wl-03 처리 규칙 문단에도 30분 이하 선형 보간이 있다. 하나면 된다.
+  - id: ho09
+    query: 같이 밥 먹을 때 소스에 뭐가 들었는지 꼭 물어봐야 하는 사람
+    categories: [plain]
+    paraphrased: true
+    answers: [[m16]]
+    why: 땅콩 알레르기 메모는 m16 이다.
+  - id: ho10
+    query: 집들이 선물로 생각해 둔 것
+    categories: [plain]
+    paraphrased: true
+    answers: [[m18]]
+    why: 집들이 선물 메모는 m18 이다.

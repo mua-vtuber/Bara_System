@@ -69,6 +69,8 @@ const TEXT_INDEXED = ["memories", "concepts", "people", "entities", "chunkSummar
 const IMAGE_INDEXED = ["concepts", "images"];
 
 /** The manifest fields read from a backup (apps/memory `src/portable/format.ts` `PortableManifestV1`). */
+/** Text-format versions the bundled core reads (apps/memory `src/portable/collections.ts` `PORTABLE_FORMATS`). */
+const READABLE_ARCHIVE_VERSIONS: readonly number[] = [1, 2];
 interface ArchiveManifest { createdAt: string; collections: Record<string, { count: number }>; attachments: Array<{ byteSize: number }> }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -76,7 +78,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function parseManifest(value: unknown): ArchiveManifest | null {
-  if (!isObject(value) || value.format !== "bara-memory" || value.version !== 1 || typeof value.createdAt !== "string" ||
+  if (!isObject(value) || value.format !== "bara-memory" || !READABLE_ARCHIVE_VERSIONS.includes(value.version as number) || typeof value.createdAt !== "string" ||
       Number.isNaN(Date.parse(value.createdAt)) || !isObject(value.collections) || !Array.isArray(value.attachments)) return null;
   const collections = value.collections as Record<string, unknown>;
   if (!Object.values(collections).every((entry) => isObject(entry) && Number.isSafeInteger(entry.count) && (entry.count as number) >= 0) ||

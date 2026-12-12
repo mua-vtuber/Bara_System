@@ -9,6 +9,7 @@
  *
  * 4 라우트:
  *   1. GET  /cleanup-proposals?status=pending&limit=N&offset=N — 대기 목록 + 총 개수
+ *      GET  /cleanup-proposals?status=applied — 되돌릴 수 있는 충돌 정리·중복 합치기 적용 목록(최근 것부터)
  *   2. GET  /cleanup-proposals/:id — 한 건 본문 또는 404
  *   3. POST /cleanup-proposals/:id/approve — kind 분기 후 적용 + status='approved'
  *   4. POST /cleanup-proposals/:id/reject  — status='rejected' (적용 함수 호출 안 함)
@@ -34,7 +35,7 @@
  * 옛 concept-aliases.ts 라우트 양식 정합 — `app.route('/', api)` + Hono 한 묶음.
  */
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { MemoryApiDeps } from "../types.ts";
 import { err, parseLimit } from "../http-helpers.ts";
 import { CleanupProposalsRepository } from "../../db/store-internal/cleanup-proposals-repository.ts";
@@ -54,11 +55,15 @@ import {
 } from "../cleanup-external/proposal-items.ts";
 import { ENTITY_REGISTER_KIND } from "../../memory/cleanup-deep-pass/entity-register/constants.ts";
 import { approveEntityRegisterRoute, rejectEntityRegisterRoute } from "./cleanup-proposals-entity-register.ts";
+import { CONFLICT_MERGE_KINDS } from "../cleanup-external/conflict-merge-payload.ts";
+import { approveConflictMergeRoute, undoConflictMergeRoute } from "./cleanup-proposals-conflict-merge.ts";
 
 /** GET 목록 default limit — 대시보드 한 화면 한 묶음. */
 const DEFAULT_LIMIT = 20;
 /** GET 목록 max limit — 과도 회신 차단. parseLimit 가 자연 clamp. */
 const MAX_LIMIT = 100;
+/** GET ?status=applied(되돌릴 수 있는 충돌 정리·중복 합치기 적용 목록)가 돌려주는 최대 건수 — 최근 것부터. */
+export const APPLIED_UNDOABLE_LIST_LIMIT = 50;
 
 // KNOWN_KINDS 단일 출처는 cleanup-external/proposals.ts — 등록·승인 두 경로가 같은
 // kind 집합을 쓴다(라우트→cleanup-external 한 방향 import, 순환 차단). 새 kind 추가 시
@@ -81,17 +86,35 @@ export function registerCleanupProposalsRoutes(
 
   const api = new Hono({ strict: false });
 
+  // 적용된 충돌 정리·중복 합치기 제안 — 페이지를 다시 열어도 되돌리기에 닿게 하는 목록. 쪽 넘김이 없어 offset 을 주면
+  // 조용히 무시하지 않고 400 으로 알린다. limit 은 상한 안에서만 줄일 수 있다.
+  function listAppliedUndoable(c: Context): Response {
+    const rawOffset = c.req.query("offset");
+    if (rawOffset !== undefined && Number(rawOffset) !== 0) {
+      return err(c, 400, `status 'applied' 목록은 offset 을 받지 않음 — 최근 ${APPLIED_UNDOABLE_LIST_LIMIT}건 한정`);
+    }
+    const limit = parseLimit(c.req.query("limit"), APPLIED_UNDOABLE_LIST_LIMIT, APPLIED_UNDOABLE_LIST_LIMIT);
+    const kinds = [...CONFLICT_MERGE_KINDS];
+    const proposals = repo.findAppliedByKinds(kinds, limit).map((p) => ({
+      ...p,
+      items: listProposalItems(p.kind, p.payload),
+    }));
+    return c.json({ proposals, total: repo.countAppliedByKinds(kinds), limit });
+  }
+
   // ── GET /cleanup-proposals — 대기 목록 + 총 개수 ───────────────────────────
   //
-  // status query param = 'pending' 한정 가동. 다른 값 = 400 (옛 결정 외 status
-  // 가족 도입 차단 — 추후 spec 확장 시 본 분기 갱신).
+  // status query param = 'pending' 이 기본. 'applied' 는 되돌릴 수 있는 충돌 정리·중복 합치기 적용 목록만
+  // (판정 R98 F1cx — 최근 것부터, APPLIED_UNDOABLE_LIST_LIMIT 건까지, offset 없음). 다른 값 = 400 (옛 결정 외
+  // status 가족 도입 차단 — 추후 spec 확장 시 본 분기 갱신).
   api.get("/cleanup-proposals", (c) => {
     const status = c.req.query("status") ?? "pending";
+    if (status === "applied") return listAppliedUndoable(c);
     if (status !== "pending") {
       return err(
         c,
         400,
-        `지원 안 하는 status '${status}' — pending 한정 가동`,
+        `지원 안 하는 status '${status}' — pending 한정 가동(applied 는 충돌 정리·중복 합치기 적용 목록만)`,
       );
     }
 
@@ -149,6 +172,8 @@ export function registerCleanupProposalsRoutes(
     }
     // entity_register 는 항목별 선택(choices) 승인 — 몸통은 별도 모듈(spec 6장: 라우트에 직접 쓰지 않는다).
     if (proposal.kind === ENTITY_REGISTER_KIND) return approveEntityRegisterRoute(c, deps, repo, proposal);
+    // 충돌 정리·중복 합치기 — 바뀐 것 기록을 남기는 적용·되돌리기(단계 F 설계 4.2). 끝줄 approved 에 닿지 않는다.
+    if (CONFLICT_MERGE_KINDS.has(proposal.kind)) return approveConflictMergeRoute(c, deps, repo, proposal);
 
     // 부분 승인 선택 — body 의 itemKeys 배열(선택). 없으면 전건 승인(옛 계약 그대로:
     // body 없는 POST 가 지금까지처럼 전부 적용). 파괴형 kind 한정으로 읽는다.
@@ -424,6 +449,10 @@ export function registerCleanupProposalsRoutes(
       201,
     );
   });
+
+  // ── POST /cleanup-proposals/:id/undo — 충돌 정리·중복 합치기 적용 되돌리기(단계 F 설계 4.3) ─────
+  // 적용 때 남긴 바뀐 것 기록으로만 되돌린다. 적용 뒤 바뀐 것이 있으면 아무것도 바꾸지 않고 409. 전체 권한 토큰만.
+  api.post("/cleanup-proposals/:id/undo", (c) => undoConflictMergeRoute(c, deps, repo, c.req.param("id")));
 
   app.route("/", api);
 }

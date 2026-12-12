@@ -1,8 +1,9 @@
 import { el } from "./ui/dom.ts";
 import { setTheme } from "./ui/theme-switch.ts";
+import { CONFLICT_STRINGS } from "./home/conflict-strings.ts";
 
 /** 세로 줄 항목 식별자. */
-export type NavRailItem = "dashboard" | "graph" | "archive" | "proposals" | "settings";
+export type NavRailItem = "dashboard" | "graph" | "archive" | "proposals" | "conflicts" | "settings";
 
 const NAV_RAIL_ITEMS: Array<{
   id: NavRailItem;
@@ -15,6 +16,7 @@ const NAV_RAIL_ITEMS: Array<{
   { id: "graph",     label: "그래프",    href: "/web/graph.html",                   icon: "graph" },
   { id: "archive",   label: "휴지통",    href: "/web/dashboard.html#archive",       icon: "archive", sectionStart: true },
   { id: "proposals", label: "정리 제안", href: "/web/dashboard.html#proposals",     icon: "spark" },
+  { id: "conflicts", label: CONFLICT_STRINGS.navLabel, href: "/web/dashboard.html#conflicts", icon: "graph" },
   { id: "settings",  label: "설정",      href: "/web/dashboard/settings.html",      icon: "settings" },
 ];
 

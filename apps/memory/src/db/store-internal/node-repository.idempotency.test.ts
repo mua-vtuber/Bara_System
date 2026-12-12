@@ -63,7 +63,16 @@ describe("addNode 멱등 흡수 — 계보 무효화된 행 (SL-2)", () => {
     expect(regenerated.id).not.toBe(invalidated);
     expect(countRows(db, "SELECT mention_count AS c FROM knowledge_nodes WHERE id = ?", invalidated)).toBe(mentionsBefore);
     expect(await repo.findNodeIdByContentHash(fact)).toBe(regenerated.id);
-    expect(await repo.addNodeIdempotent({ content: fact })).toEqual({ id: regenerated.id, reused: true });
+    // 새로 만든 행은 흡수 대상이다 — 같은 본문의 파생 입력(같은 source_type)은 이 행에 흡수된다.
+    expect(await repo.addNodeIdempotent({ content: fact, sourceType: "llm_extract" })).toEqual({ id: regenerated.id, reused: true });
+    // 직접 저장(출처 provenance 가 source)은 원본에만 흡수된다(2026-12-08 단계 B 설계 3.2·3.3 — B2).
+    // 같은 본문의 파생 행이 있어도 새 원본이 되고, 파생 행의 언급 수는 그대로다.
+    const mentionsOfRegenerated = countRows(db, "SELECT mention_count AS c FROM knowledge_nodes WHERE id = ?", regenerated.id);
+    const direct = await repo.addNodeIdempotent({ content: fact });
+    expect(direct.reused).toBe(false);
+    expect([invalidated, regenerated.id]).not.toContain(direct.id);
+    expect(countRows(db, "SELECT mention_count AS c FROM knowledge_nodes WHERE id = ?", regenerated.id)).toBe(mentionsOfRegenerated);
+    expect(await repo.addNodeIdempotent({ content: fact })).toEqual({ id: direct.id, reused: true });
 
     // 클라이언트가 직접 철회한 행(invalidatedBy 없음)은 같은 본문 재저장이 되살리지 않는다.
     const withdrawn = await repo.addNode({

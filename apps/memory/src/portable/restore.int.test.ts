@@ -3,6 +3,8 @@ import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMemoryDatabase } from '../db/migrations.ts';
+import { Bgem3Embedder } from '../embedding/bge-m3.ts';
+import { cosineSimilarity } from '../embedding/vector-utils.ts';
 import { exportPortableArchive } from './export.ts';
 import { validatePortableArchive } from './validate.ts';
 import { restorePortableArchive } from './restore.ts';
@@ -12,7 +14,7 @@ afterEach(async () => {
     for (const root of roots.splice(0))
         await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
-test('all41 real collections survive restore/re-export and all8 fresh vectors are searchable', async () => {
+test('every current-format collection survives restore/re-export and all8 fresh vectors are searchable', async () => {
     const root = await mkdtemp(join(tmpdir(), 'bara-restore-model-'));
     roots.push(root);
     const source = await createRestoreFixture(root);
@@ -92,6 +94,28 @@ test('all41 real collections survive restore/re-export and all8 fresh vectors ar
                 match.finalize();
             }
         }
+        // 기억 7번은 embedding_text(벡터를 만든 글)가 본문과 다르다 — 복원은 본문이 아니라 그 글로 벡터를 만들어야 한다(단계 H3).
+        const node7 = db.query('SELECT content, embedding_text FROM knowledge_nodes WHERE id = 7').get() as {
+            content: string;
+            embedding_text: string | null;
+        };
+        expect(node7.embedding_text).not.toBeNull();
+        expect(node7.embedding_text).not.toBe(node7.content);
+        const storedQuery = db.prepare('SELECT embedding FROM vec_nodes WHERE node_id = 7');
+        let stored: Float32Array;
+        try {
+            const raw = (storedQuery.get() as { embedding: Uint8Array }).embedding;
+            stored = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+        }
+        finally {
+            storedQuery.finalize();
+        }
+        const embedder = new Bgem3Embedder();
+        await embedder.load();
+        const fromEmbeddingText = cosineSimilarity(stored, await embedder.embed(node7.embedding_text!));
+        const fromContent = cosineSimilarity(stored, await embedder.embed(node7.content));
+        expect(fromEmbeddingText).toBeGreaterThan(0.999);
+        expect(fromContent).toBeLessThan(fromEmbeddingText - 0.05);
         expect(db.query("SELECT CAST(seq AS TEXT) AS seq FROM sqlite_sequence WHERE name='knowledge_nodes'").get()).toEqual({ seq: '1000000' });
         expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
     }

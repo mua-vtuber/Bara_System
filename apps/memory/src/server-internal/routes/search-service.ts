@@ -16,10 +16,15 @@ import type {
   SearchBody,
   SearchEnrichedResult,
   ProcessingInfo,
+  RerankProcessingInfo,
+  ScoreBasis,
 } from "../types.ts";
+import type { RetrievalResult } from "../../memory/retriever.ts";
+import type { RerankStats } from "../../memory/reranker.ts";
 import { isPositiveString, parseLimit } from "../http-helpers.ts";
 import { toNfc } from "../../memory/nfc.ts";
-import { parseMemoryReadScope, type ResolvedMemoryScope } from "../../memory/shared-memory-contract.ts";
+import { parseMemoryReadScope, SHARED_MEMORY_STATUSES, type ResolvedMemoryScope } from "../../memory/shared-memory-contract.ts";
+import { INPUT_KINDS } from "../../memory/input-kind.ts";
 import { resolveMemoryReadScope } from "../../memory/project-scope-resolver.ts";
 import type { SqliteMemoryStore } from "../../db/store.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
@@ -37,6 +42,7 @@ import {
   parsePlace,
   parseImageSearch,
   resolveDateRange,
+  parseEnumList,
 } from "./search-params.ts";
 import {
   retrieveEntities,
@@ -45,19 +51,30 @@ import {
 import { explicitDisplayKind } from "../../memory/entity-type-classifier.ts";
 import { buildEnriched } from "./search-enrich.ts";
 import { readAncillaryVisibility } from "./search-ancillary-visibility.ts";
-import { runSearchRetrieval } from "./search-retrieval.ts";
+import { runSearchRetrieval, withSavedOnlyIds } from "./search-retrieval.ts";
 import {
   applyNeighborContext,
   applyOpenConflicts,
+  applyRankFields,
   applyRevisionFlags,
   applySummaries,
   dedupChildToParent,
+  rowRankFieldsOf,
+  UNSCORED_RANK,
+  type RankedRow,
 } from "./search-post-process.ts";
-import { applyResultFloor } from "./search-result-floor.ts";
 import {
-  buildIndexItems,
+  applyRelevanceGate,
+  applyRerankerFloor,
+  type RelevanceGateOutcome,
+  type RerankerFloorSetting,
+} from "./search-result-floor.ts";
+import {
+  assembleIndexList,
+  INDEX_RETRIEVAL_CANDIDATE_LIMIT,
   parseResponseMode,
   POINTER_SENTENCE,
+  type IndexAssembly,
 } from "./search-index-mode.ts";
 import { StageTimer } from "../../memory/stage-timer.ts";
 import {
@@ -87,6 +104,11 @@ export interface SearchPipelineOptions {
    * 안 주면 body.scope 를 여기서 해석한다(없으면 거름 없음, spec 10.1 단계 1).
    */
   resolvedScope?: ResolvedMemoryScope;
+  /**
+   * runIndexSearchForContext 만 쓴다(단계 E 설계 7.3) — index 갈래가 조립한 IndexAssembly 를 받아 간다.
+   * 응답 모양은 바뀌지 않는다.
+   */
+  onIndexAssembly?: (assembly: IndexAssembly) => void;
 }
 
 /**
@@ -113,6 +135,64 @@ const INDEX_MODE_DEFAULT_LIMIT = 40;
  */
 function resolveIndexModeLimit(settings: MemorySettings | undefined): number {
   return settings?.search?.indexModeLimit ?? INDEX_MODE_DEFAULT_LIMIT;
+}
+
+/**
+ * 응답에 실제로 실은 노드의 접근 시각·접근 횟수만 고친다(D1a / 판정 R35 가·R55).
+ * 검색기는 DB 에 쓰지 않는다 — 하한·리랭커에서 떨어진 후보나 캐시 적중 전 결과를
+ * 건드리지 않도록, 응답이 다 만들어진 뒤 이 함수가 한 번만 부른다. 캐시 적중도 같다.
+ * 같은 번호가 여러 번 들어와도 한 번만 고치고, 빈 배열이면 아무것도 안 한다.
+ * DB 오류는 삼키지 않고 그대로 올려 검색 응답도 실패하게 한다.
+ */
+async function touchReturnedNodes(
+  store: SqliteMemoryStore,
+  ids: readonly number[],
+): Promise<void> {
+  if (ids.length === 0) return;
+  await store.touchNodesBatch([...new Set(ids)]);
+}
+
+/**
+ * AI 경로에서 리랭커가 채점했는데 서버 시작 때 정한 리랭커 점수 하한이 deps 에 없으면 멈춘다.
+ * createMemoryApi 는 리랭커를 만들 때 하한을 함께 정하므로, 이 오류는 deps 를 직접 조립한 호출자가
+ * rerankerFloor 를 빠뜨린 경우다. 하한을 조용히 건너뛰지 않는다.
+ */
+function requireRerankerFloor(floor: RerankerFloorSetting | undefined): RerankerFloorSetting {
+  if (floor === undefined) {
+    throw new Error("deps.rerankerFloor 가 없음 — 리랭커를 넣을 때 resolveRerankerResultFloor 로 정한 하한도 함께 넣어야 함");
+  }
+  return floor;
+}
+
+/** processing_info.rerank(설계 7.2). 리랭커가 실제로 채점한 응답에만 싣는다 — 꺼졌거나 채점하지 않았으면 칸이 없다. */
+function rerankProcessingInfo(stats: RerankStats | null, unscoredReturned: number): Partial<ProcessingInfo> {
+  if (stats === null || !stats.scored) return {};
+  const rerank: RerankProcessingInfo = {
+    scoredCandidates: stats.scoredCandidates,
+    pairs: stats.pairs,
+    partialCandidates: stats.partialCandidates,
+    unscoredReturned,
+  };
+  return { rerank };
+}
+
+/** processing_info 의 판정 칸(설계 6.5). 판정이 돈 응답에만 싣고, 꺼진 경로는 도입 전 모양 그대로 둔다. */
+function relevanceProcessingInfo(
+  gate: RelevanceGateOutcome,
+  rerankerFloor: { dropped: number; floor: RerankerFloorSetting } | null,
+): Partial<ProcessingInfo> {
+  if (!gate.applied) return {};
+  return {
+    relevanceGate: {
+      droppedBelowFloor: gate.droppedBelowFloor,
+      droppedUnmeasured: gate.droppedUnmeasured,
+      droppedUnmeasuredImages: gate.droppedUnmeasuredImages,
+      lexicalExemptions: gate.lexicalExemptions,
+    },
+    ...(rerankerFloor
+      ? { rerankerFloorDropped: rerankerFloor.dropped, rerankerFloor: { ...rerankerFloor.floor } }
+      : {}),
+  };
 }
 
 /**
@@ -161,6 +241,25 @@ export function resolvePlaceSignal(
 }
 
 /**
+ * recall_context 용 index 검색(단계 E 설계 7.3). runSearchPipeline 의 index 갈래를 그대로 돌리고(하한선·접기·
+ * 접근 기록 모두 같다), 응답 대신 그 갈래가 조립한 IndexAssembly(줄·접힌 구성원)를 돌려준다 —
+ * MCP search_memory 응답에는 foldMembers 가 없으므로 recall_context 가 맞은 부분을 실으려면 이것이 필요하다.
+ */
+export async function runIndexSearchForContext(
+  deps: MemoryApiDeps,
+  body: Omit<SearchBody, "responseMode">,
+  options: Omit<SearchPipelineOptions, "onIndexAssembly">,
+): Promise<IndexAssembly> {
+  let assembly: IndexAssembly | undefined;
+  await runSearchPipeline(deps, { ...body, responseMode: "index" }, new URLSearchParams(), {
+    ...options,
+    onIndexAssembly: (built) => { assembly = built; },
+  });
+  if (assembly === undefined) throw new Error("index 검색이 줄 조립 결과(IndexAssembly)를 내지 않음");
+  return assembly;
+}
+
+/**
  * POST /search 파이프라인 본체. body 검증 + 하이브리드 검색 + 후처리 + 선택적
  * 컨텍스트 조립까지 REST 라우트와 MCP search_memory 도구가 공유하는 단일 실행부.
  *
@@ -197,7 +296,17 @@ export async function runSearchPipeline(
   // 값은 ProjectScopeError 로 그대로 던진다(REST 400 / MCP 도구 오류 — 빈 결과로 가리지 않음).
   const scope = options?.resolvedScope ?? await resolveMemoryReadScope(store, requestedScope, "unfiltered");
   if (body.includeInactive !== undefined && typeof body.includeInactive !== "boolean") throw new SearchInputError("includeInactive must be a boolean");
-  const includeInactive = body.includeInactive === true;
+  // 저장 종류·상태 한정(단계 E). 모르는 값·빈 목록은 조용히 미적용하지 않고 입력 오류로 되돌린다.
+  const inputKinds = parseEnumList(body.inputKind, INPUT_KINDS);
+  if (inputKinds === null) throw new SearchInputError(`inputKind must be a non-empty array of: ${INPUT_KINDS.join(", ")}`);
+  const statuses = parseEnumList(body.status, SHARED_MEMORY_STATUSES);
+  if (statuses === null) throw new SearchInputError(`status must be a non-empty array of: ${SHARED_MEMORY_STATUSES.join(", ")}`);
+  if (body.autoDateRange !== undefined && typeof body.autoDateRange !== "boolean") throw new SearchInputError("autoDateRange must be a boolean");
+  // 상태 목록에 active 가 아닌 값이 있으면 기본 보기(비활성을 뺀 보기)로는 그 기억이 후보에 들지 못한다.
+  // 그래서 보기를 includeInactive 로 넓힌 뒤 상태 통과 Set 으로 거른다. 넓힌 값이 이 요청의 실제 보기다
+  // (가시성·캐시 키·부가 출력 판정·appliedFilters 모두 이 값을 쓴다).
+  const statusWidensView = statuses?.some((status) => status !== "active") === true;
+  const includeInactive = body.includeInactive === true || statusWidensView;
 
   // settings snapshot 한 번 — 캐시 키·retriever 노브·인접 청크 한도·요약 토글·
   // 하한선·index 건수 상한이 같은 호출 시점 값을 본다(deps.getSettings 동적
@@ -215,11 +324,12 @@ export async function runSearchPipeline(
   // default 도 갈린다: full 은 10, index 는 settings.search.indexModeLimit(40).
   // 하드 최대 100 은 여기 리터럴이 아니라 아래 INDEX_MODE_LIMIT_MAX 단일 출처다.
   //
-  // **이 limit 이 캐시 키의 기존 `limit` 칸으로 그대로 흘러간다**(search-retrieval.ts
-  // → SearchCacheKeyInput.limit). 캐시 키 신설 칸은 필요 없다 — responseMode 는
-  // retriever 결과 자체를 안 바꾸고 그 뒤 후처리만 가르기 때문이다. 같은 질의를
-  // 같은 limit 으로 full·index 두 번 부르면 두 번째가 캐시 hit 이 된다(spec C
-  // "full/index 가 같은 RRF 캐시를 공유해 적중률이 오히려 오른다").
+  // 검색기에 넘기는 건수(retrievalLimit)는 양식별로 다르다(단계 E 설계 3.3·판정 R58): full 은 이
+  // limit 그대로, index 는 통로 합집합을 자르지 않는 INDEX_RETRIEVAL_CANDIDATE_LIMIT 이다 — index 는
+  // 파생물을 원본으로 접은 뒤 limit 까지 자르므로(assembleIndexList), 검색기가 접기 전에 limit 으로
+  // 자르면 같은 글의 청크·조각이 자리를 차지해 다른 기억이 밀려난다. 이 retrievalLimit 이 캐시 키의
+  // `limit` 칸으로 흘러가므로 index 호출끼리는 요청 limit 과 무관하게 한 슬롯을 쓰고, full 과는 슬롯이
+  // 갈린다(옛 "full/index 같은 슬롯" 공유는 이 변경으로 없어졌다).
   const limit =
     responseMode === "index"
       ? parseLimit(
@@ -228,6 +338,7 @@ export async function runSearchPipeline(
           INDEX_MODE_LIMIT_MAX,
         )
       : parseLimit(body.limit, 10, 50);
+  const retrievalLimit = responseMode === "index" ? INDEX_RETRIEVAL_CANDIDATE_LIMIT : limit;
   const contextBudget =
     typeof body.contextBudget === "number" && body.contextBudget >= 0
       ? Math.floor(body.contextBudget)
@@ -274,7 +385,12 @@ export async function runSearchPipeline(
   // 검색어에서 닫힌 시간 표현 자동 추출. 지정되면 retriever 가 RRF 합산 *전*
   // COALESCE(event_at, created_at) 후보를 이 구간으로 거른다(RRF 코어 불변).
   // 시간 표현 없으면 undefined → 필터 미적용(전 후보 통과 / 회귀 0).
-  const dateRange = resolveDateRange(body.since, body.until, query, new Date());
+  // autoDateRange:false 면 질의의 날짜 말을 읽지 않는다(명시 since/until 은 그대로). 출처는 응답
+  // appliedFilters.dateRange.source 로 드러난다.
+  const resolvedDateRange = resolveDateRange(body.since, body.until, query, new Date(), {
+    autoDateRange: body.autoDateRange !== false,
+  });
+  const dateRange = resolvedDateRange?.range;
 
   // 장소 칸 소프트 가산 신호(활용 단계4 T2·T4 / search-field-filter D6·D3) — 명시
   // body.place 우선, 없으면 query 에서 저장 장소 이름 부분일치 자동 추출
@@ -300,20 +416,24 @@ export async function runSearchPipeline(
   // 캐시를 속이는 게 아니다.
   //
   // 효과 범위를 정확히 적어 둔다: 이 고정은 **budget 이 어떻든 모든 index 호출을 한
-  // 슬롯으로 모으고, budget 없는 full 호출과도 슬롯을 공유하게** 한다. 다만
-  // budget > 0 인 full 호출과는 여전히 갈리는데, 그쪽은 컨텍스트를 실제로 조립하므로
-  // 조립 분기 값이 다른 것이 맞다(같은 슬롯에 넣으면 캐시가 거짓말을 한다).
+  // 슬롯으로 모은다**. full 호출과는 슬롯이 갈린다 — index 는 검색 건수(retrievalLimit)가
+  // 통로 합집합 크기라 캐시 키의 건수 칸이 full 의 limit 과 다르기 때문이다(위 limit 주석).
+  // budget > 0 인 full 호출은 컨텍스트를 실제로 조립하므로 조립 분기 값도 달라 더욱 갈린다
+  // (같은 슬롯에 넣으면 캐시가 거짓말을 한다).
   const timer = new StageTimer(); // 단계 시간(speed-step1 5.2) — 로그 한 줄용
   const outcome = await runSearchRetrieval(deps, store, retriever, settings, {
     scope,
     includeInactive,
     query,
-    limit,
+    limit: retrievalLimit,
     contextBudget: responseMode === "index" ? 0 : contextBudget,
     project,
     polarity,
     filter,
     dateRange,
+    dateRangeSource: resolvedDateRange?.source,
+    inputKinds,
+    statuses,
     memoryType,
     placeValue,
     kindFilter,
@@ -333,52 +453,74 @@ export async function runSearchPipeline(
   const { searchMode, relaxed, strictCount, removedFilters, stats, appliedFilters } =
     outcome;
 
+  // ── 관련도 판정 — 리랭커 *앞* (단계 D 설계 6.1 / spec F / 결정 D-B / 단락 11 확정 3) ──
+  // 검색기가 모든 후보에 붙인 질의 cosine(components.relevanceCosine)으로 무관한 후보를 버린다.
+  // 전부 떨어지면 0건을 그대로 회신한다(빈 결과가 정직한 상태 — D-B).
+  //   - 캐시 뒤라서 캐시 키 확장이 필요 없다 — 캐시는 판정 전 검색기 결과를 보관하고, 계수를 바꿔도
+  //     캐시 무효화 없이 즉시 반영되며 AI·대시보드 두 경로가 같은 캐시 슬롯을 계속 공유한다.
+  //   - 리랭커 앞이라서 무관한 후보가 리랭커 쌍 수 상한을 차지하지 않는다.
+  //   - enrich 앞이라서 떨어진 결과의 후처리 비용을 아예 안 쓴다.
+  // 대시보드 REST(applyResultFloor 거짓)는 판정하지 않는다(설계 Q3). 판정은 search-result-floor.ts.
+  const gate = applyRelevanceGate(results, query, settings, options?.applyResultFloor === true);
+  results = gate.kept;
+  const floorMs = timer.lap("floor");
+
   // ── R5 리랭커 (6b T6 / spec 10.2.3 캐시↔리랭커 순서 / 11.1.1) ────────────
-  // 위 results 는 *리랭커 이전* 운영 최종 점수(중립 RRF + cue 가중치) 결과다.
-  // 캐시에 들어가는 값도 바로 이 리랭커 이전 결과다(retrieval 안 set 은 재정렬
-  // 전에 끝남) — 리랭커는 캐시 hit/miss 둘 다 그 뒤에 오는 별도 단계라 그 산출은
-  // 캐시하지 않는다(spec 10.2.3). 그래서 같은 query 가 캐시 hit 이어도 리랭커는
-  // 다시 돈다.
+  // 리랭커는 캐시 hit/miss 둘 다 그 뒤에 오는 별도 단계라 그 산출은 캐시하지 않는다(spec 10.2.3).
+  // 그래서 같은 query 가 캐시 hit 이어도 리랭커는 다시 돈다.
   //
   // deps.reranker 가 주입됐을 때만 가동한다 — createMemoryApi 는
   // settings.reranker.enabled 가 true 일 때만 인스턴스를 채운다. undefined 면
-  // 이 단계를 통째로 건너뛰어 RRF 순서·점수가 pre-6b 와 byte 동일하다(회귀 0 /
-  // 정직한 토글 OFF). 모델 로드 실패(available=false)면 인스턴스는 있되 rerank 가
-  // RRF 순서를 정직하게 회신한다(spec 11.2 degrade). 입력 상위 N(topKInput) 선별·
-  // 회신 상위 N(topKOutput) 한도·정렬은 Reranker 가 책임진다(라우트는 wiring 만).
+  // 이 단계를 통째로 건너뛰어 검색기 순서·점수 그대로다(정직한 토글 OFF). 모델 로드 실패
+  // (available=false)면 인스턴스는 있되 rerank 가 검색기 순서를 정직하게 회신한다(spec 11.2
+  // degrade). 쌍 수 상한(topKInput) 배정·정렬은 Reranker 가 책임진다.
+  // 활성 청크가 있는 원본은 첫 창만 채점하므로(단계 D 설계 5.3) 후보 원본의 청크 여부를
+  // 계보로 한 번에 물어 넘긴다.
+  //
+  // 돌려주는 줄 수(단계 D 설계 7.1): full 은 topKOutput(5)까지, 상한 밖 후보로 채우지 않는다.
+  // index 는 리랭커 단계에서 자르지 않는다(후보 전체) — 접은 뒤 limit 자르기는 assembleIndexList 가 한다.
+  // 상한 밖 후보(unscored)는 index 에서만 채점분 뒤에 붙인다(설계 7.2 ③).
+  //
+  // 리랭커 점수 하한(설계 6.3·6.5): AI 경로 판정이 켜졌고 리랭커가 실제로 채점했을 때만 건다.
+  // 리랭커가 꺼졌거나 불러오기에 실패하면 걸지 않는다(rerank.scored=false 가 알린다). 하한은 채점한
+  // 글에만 걸린다 — 상한 밖 줄은 리랭커 점수가 없어 하한을 받지 않는다(cosine 판정은 위에서 받았다).
+  //
+  // 응답 score 의 근거(설계 7.4): 리랭커가 실제로 채점했으면 "reranker", 아니면(꺼짐·실패·글 0건) "retrieval".
   const rerankerStage = deps.reranker;
   let rerank: SearchTimingRecord["rerank"] = null;
+  let rerankerFloorApplied: { dropped: number; floor: RerankerFloorSetting } | null = null;
+  let scoreBasis: ScoreBasis = "retrieval";
+  let unscored: RetrievalResult[] = [];
   if (rerankerStage) {
-    const reranked = await rerankerStage.rerankWithStats(query, results);
+    const chunkedOrigins = store.nodeRepo.listOriginsWithActiveChunks(results.map((r) => r.node.id));
+    const outputLimit = responseMode === "index" ? results.length : rerankerStage.topKOutput;
+    const reranked = await rerankerStage.rerankWithStats(
+      query,
+      results,
+      { maxPairs: rerankerStage.topKInput, outputLimit },
+      chunkedOrigins,
+    );
     results = reranked.results;
+    if (reranked.stats.scored) {
+      scoreBasis = "reranker";
+      unscored = reranked.unscored;
+    }
+    if (gate.applied && reranked.stats.scored) {
+      const floor = requireRerankerFloor(deps.rerankerFloor);
+      const floored = applyRerankerFloor(reranked.results, query, floor, true);
+      results = floored.kept;
+      rerankerFloorApplied = { dropped: floored.dropped, floor };
+    }
     rerank = { ms: timer.lap("rerank"), stats: reranked.stats };
   }
-
-  // ── T20 결과 하한선 (spec F / 결정 D-B / 단락 11 확정 3) ────────────────
-  // 무관한 글로 top-k 를 채우던 동작을 여기서 끝낸다. 하한선 미달 결과는 목록에서
-  // 버리고, 전부 미달이면 0건을 그대로 회신한다(빈 결과가 정직한 상태 — D-B).
-  //
-  // **적용 위치가 계약이다**: 캐시·리랭커 *뒤*, enrich 후처리 *앞*(D-D).
-  //   - 캐시 뒤라서 SearchCacheKeyInput 확장이 불필요하다 — 캐시는 리랭커 이전 RRF
-  //     결과를 보관하고 하한선은 그걸 읽은 뒤의 후처리 단계라, 계수를 바꿔도 캐시
-  //     무효화 없이 즉시 반영되고 AI·대시보드 두 경로가 같은 캐시 슬롯을 계속 공유한다.
-  //   - enrich 앞이라서 탈락 결과의 후처리 비용을 아예 안 쓴다 — 아래 개념 펼침
-  //     (buildEnriched)·인접 청크·요약 합류·revision 플래그가 전부 걸러진 뒤의
-  //     결과만 본다. 하한선이 동작 비용을 오히려 낮추는 자리다.
-  //
-  // 관측 대상은 융합 점수가 아니라 components.vectorRawCosine 이다(T19 실측 —
-  // 융합 점수로는 무관 결과와 정답이 안 갈린다). 판정은 search-result-floor.ts.
-  const floorOutcome = applyResultFloor(
-    results,
-    settings,
-    options?.applyResultFloor === true,
-  );
-  results = floorOutcome.kept;
-  const floorMs = timer.lap("floor");
+  // 한 응답의 모든 줄이 같은 근거의 score 를 갖는다(설계 7.4). 채점분·구역 안 이미지 뒤에 index 만 상한 밖 꼬리.
+  const rankedRows: RankedRow[] = results.map((result) => ({ result, rank: rowRankFieldsOf(result, scoreBasis) }));
+  const rerankStats = rerank?.stats ?? null;
+  const relevanceInfo = relevanceProcessingInfo(gate, rerankerFloorApplied);
   // 두 갈래(index·full) 모두 return 직전에 한 번 부른다. 질의 글은 길이만 쓴다.
   const logTiming = (resultCount: number, tail: SearchTimingRecord["tail"]): void => {
     console.log(formatSearchTimingLine({
-      totalMs: timer.elapsed(), floorOn: floorOutcome.applied, queryChars: query.length,
+      totalMs: timer.elapsed(), floorOn: gate.applied, queryChars: query.length,
       resultCount, retrievalMs, passes: outcome.passes, ancillaryMs, rerank, floorMs, tail,
     }));
   };
@@ -403,18 +545,26 @@ export async function runSearchPipeline(
   // 상태가 된다. 두 수가 같은 모집단을 가리키도록 index 는 항상 손에 든 결과 수를
   // 센다(totalFound >= afterFiltering >= returned 단조성 유지).
   if (responseMode === "index") {
-    const indexItems = await buildIndexItems(store, results, ancillary);
+    const indexRows = [...rankedRows, ...unscored.map((result) => ({ result, rank: UNSCORED_RANK }))];
+    const indexAssembly = await assembleIndexList(store, indexRows, ancillary, limit, statuses);
+    const { items: indexItems, touchIds } = indexAssembly;
+    options?.onIndexAssembly?.(indexAssembly);
+    // 돌려준 줄과 그 줄로 접힌 자식 id 가 같은 배열(touchIds)에서 나온다(R55).
+    await touchReturnedNodes(store, touchIds);
     const indexMs = timer.lap("index");
     const omittedAncillary = ancillary.omittedKinds(indexItems.map((item) => item.id));
     const indexProcessingInfo: ProcessingInfo = {
       totalFound: stats.totalFound,
-      afterFiltering: results.length,
+      // 손에 든 줄 수 — 채점분·구역 안 이미지 + 상한 밖 꼬리(접기·limit 자르기 전).
+      afterFiltering: indexRows.length,
       // dedup 으로 항목이 합쳐질 수 있어 afterFiltering 과 다를 수 있다 — 실제로
       // 회신한 항목 수를 그대로 센다.
       returned: indexItems.length,
       // index 모드는 컨텍스트 조립을 안 한다 — 예산 절단이 원천적으로 발생할 수
       // 없으므로 0 이 정직한 값이다(fallback 아님 / T10 contextBudget=0 선례와 동형).
       trimmedByBudget: 0,
+      ...relevanceInfo,
+      ...rerankProcessingInfo(rerankStats, indexItems.filter((item) => item.rerankScored === false).length),
     };
     logTiming(indexItems.length, { kind: "index", indexMs });
     return {
@@ -422,6 +572,7 @@ export async function runSearchPipeline(
       responseMode,
       count: indexItems.length,
       results: indexItems,
+      scoreBasis,
       ...(omittedAncillary.length > 0 ? { omittedAncillary } : {}),
       // 절단은 항상 포인터 동반(spec C) — oneLine 이 조각이라는 사실과 본문을
       // 어디서 받는지를 회신 자체가 말한다. 문구는 search-index-mode.ts 단일 출처.
@@ -431,7 +582,8 @@ export async function runSearchPipeline(
       strictCount,
       removedFilters,
       processing_info: indexProcessingInfo,
-      appliedFilters,
+      // 저장 날짜로만 맞은 줄(접힌 줄 id) — 단계 E 설계 6.1.
+      appliedFilters: withSavedOnlyIds(store, appliedFilters, indexItems.map((item) => item.id)),
       ...(scope ? { appliedScope: scope } : {}),
     };
   }
@@ -463,17 +615,20 @@ export async function runSearchPipeline(
   // 아래 후처리가 상위 K document_chunk 항목만 채워 일반 노드는 빈 상태로 남는다.
   // 이 매핑은 results 순서를 그대로 유지하므로 RRF 순위·점수·count 가 불변이다.
   const enriched: SearchEnrichedResult[] = await Promise.all(
-    results.map((r) =>
+    rankedRows.map(async ({ result: r, rank }) =>
       // 11b T7 — image_asset 노드 분기 표시 통로(buildEnriched 헬퍼).
-      // 이 매핑은 results 순서를 그대로 유지하므로 RRF 순위·점수·count 가 불변이다.
-      buildEnriched(
-        store,
-        r.node,
-        r.score,
-        r.sources,
-        r.components,
-        displayKindByNodeId.get(r.node.id) ?? null,
-        ancillary,
+      // 이 매핑은 results 순서를 그대로 유지한다. score 는 순서를 정한 값으로 덮는다(설계 7.4).
+      applyRankFields(
+        await buildEnriched(
+          store,
+          r.node,
+          r.score,
+          r.sources,
+          r.components,
+          displayKindByNodeId.get(r.node.id) ?? null,
+          ancillary,
+        ),
+        rank,
       ),
     ),
   );
@@ -488,7 +643,7 @@ export async function runSearchPipeline(
   applyNeighborContext(store, results, enriched, maxContextTokens, ancillary);
 
   // ── 자식 노드 → 부모 원본 치환 + dedup — search-post-process.ts ──────────
-  const dedupedResults = await dedupChildToParent(store, enriched, ancillary);
+  const { results: dedupedResults, droppedChildIds } = await dedupChildToParent(store, enriched, ancillary, statuses);
 
   // ── Phase 7 ④ Task 7 revision 양방향 플래그 — search-post-process.ts ─────
   await applyRevisionFlags(store, dedupedResults);
@@ -541,9 +696,16 @@ export async function runSearchPipeline(
   // 이 0(미지정)이면 조립 자체가 안 돌아 trim 이 원천적으로 발생할 수 없으므로
   // 0(정직한 값 — fallback 아님). assemble() 은 여기서 한 번만 호출해 response.context
   // 와 processing_info 양쪽이 같은 산출을 공유한다(D-D — 중복 조립 0).
+  //
+  // 문맥 재료는 검색기 결과(results — 맞은 자식 글 그대로)에서, 부모로 바꾸는 단계가 줄에서 뺀 자식
+  // (droppedChildIds — 부모 상태가 요청 밖)을 덜어 낸 것이다(판정 R95·R108). 덜어 내지 않으면 줄에는
+  // 없는데 문맥에는 그 자식 글이 남아, 요청하지 않은 상태의 기억에서 나온 글이 실린다. 덜어 낸 자식은
+  // 예산 때문에 잘린 것이 아니므로 trimmedByBudget 에도 세지 않는다(조립 입력에서 빠지므로 저절로 그렇다).
+  const droppedSet = new Set(droppedChildIds);
+  const contextMemories = droppedSet.size === 0 ? results : results.filter((r) => !droppedSet.has(r.node.id));
   const assembled =
     contextBudget > 0
-      ? assembler.assemble(results, { memoryBudget: contextBudget, scope, includeInactive })
+      ? assembler.assemble(contextMemories, { memoryBudget: contextBudget, scope, includeInactive })
       : undefined;
 
   const assembleMs = assembled ? timer.lap("assemble") : null;
@@ -569,17 +731,31 @@ export async function runSearchPipeline(
   // 있는 게 없음"을 구분해서 읽는다.
   const processingInfo: ProcessingInfo = {
     totalFound: stats.totalFound,
-    afterFiltering: floorOutcome.applied
+    afterFiltering: gate.applied
       ? results.length
       : stats.afterFiltering,
     returned: dedupedResults.length,
     trimmedByBudget: assembled?.memoriesTrimmed ?? 0,
+    ...relevanceInfo,
+    // full 은 상한 밖 후보로 채우지 않는다(설계 7.1) — 돌려준 상한 밖 줄은 늘 0.
+    ...rerankProcessingInfo(rerankStats, 0),
   };
+
+  // 응답에 실린 결과 id(부모로 치환된 뒤의 id)와, 부모로 바뀌어 그 줄에 합쳐진 자식(추출 문장·캡션) id 를
+  // 함께 갱신한다(단계 E 판정 R55·R92). 자식은 맞아서 돌려준 것이므로, 갱신하지 않으면 "한 번도 안 쓰인 것"으로
+  // 보여 자동 휴지통 후보가 된다. dedup 은 자식을 부모로 바꿀 때 부모 상태를 다시 보고, 요청한 상태가 아닌 부모의
+  // 줄은 뺀다(droppedChildIds). 그렇게 빠진 줄을 빼면 enriched 의 나머지 줄은 그대로든 부모로든 응답에 실린다.
+  // 요청 상태에 안 맞아 줄에서 빠진 부모의 자식은 돌려준 것이 아니므로 갱신하지 않는다(droppedSet 은 위 문맥 조립과 같은 것).
+  await touchReturnedNodes(store, [
+    ...dedupedResults.map((item) => item.id),
+    ...enriched.filter((item) => !droppedSet.has(item.id)).map((item) => item.id),
+  ]);
 
   const response: Record<string, unknown> = {
     query,
     count: dedupedResults.length,
     results: dedupedResults,
+    scoreBasis,
     ...(omittedAncillary.length > 0 ? { omittedAncillary } : {}),
     searchMode,
     relaxed,
@@ -589,7 +765,7 @@ export async function runSearchPipeline(
     entityHits,
     // T10 — 항상 존재하는 두 칸(additive only / 기존 칸 무변경).
     processing_info: processingInfo,
-    appliedFilters,
+    appliedFilters: withSavedOnlyIds(store, appliedFilters, dedupedResults.map((item) => item.id)),
     // 실제로 적용한 읽기 범위(해석 결과). 범위를 안 주면 거름이 없어 칸을 생략한다.
     ...(scope ? { appliedScope: scope } : {}),
   };

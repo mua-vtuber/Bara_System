@@ -20,7 +20,7 @@ import {
 import type { MemoryApiDeps } from "../types.ts";
 import { computeNodeValue } from "../../memory/scoring.ts";
 import { readDocumentChunkMetadata } from "../../memory/document-chunk-metadata.ts";
-import { isProtected } from "../../memory/auto-cleanup-runner.ts";
+import { autoTrashExemptionOf } from "../../memory/auto-cleanup-runner.ts";
 import { representativeConceptType } from "../../memory/graph-concept-display.ts";
 import { parseTags } from "../../memory/tag-extractor.ts";
 
@@ -77,31 +77,11 @@ export const MEMBER_OF_WEIGHT = 0.6;
  */
 export const OWNS_MEMORY_EDGE_TYPE = "owns_memory";
 /**
- * 글 → 1급 엔티티(works 행) 구조 간선의 엣지 type 문자열 단일 출처(하드코딩 금지).
- *
- * graph-augment 가 분리 잎 개념을 거쳐 합류한 works 행을 글의 주 부모로 승격할 때
- * 이 type 으로 간선을 그린다. buildHierarchy(radial-hierarchy.ts)는 이 type 을
- * STRUCTURAL_PRIORITY 70(parent_of 40 < 70 < member_of 90 < owns_memory 100)으로
- * 받아, 글이 매체 허브(소설) mention 60 이 아니라 자기 works 행 아래 직접 매달리게 한다.
- * from = works 행(부모) · to = 글(자식) 컨벤션(PARENT_IS_FROM).
- *
- * web edges.ts 가 같은 값을 자기 단일 출처로 두고 전용 색으로 가른다(브라우저 번들에
- * 서버 모듈을 import 하지 않으므로 두 곳이 같은 문자열을 각자 보유 — OWNS_MEMORY 양식).
+ * 글 → works 행 승격 간선·곁다리 간선 type. 대시보드 그래프 화면(브라우저 묶음)도 같은
+ * 이름을 쓰므로 가져오는 모듈이 없는 memory/graph-edge-types.ts 에 두고 여기서 다시
+ * 내보낸다(서버 쪽 가져오는 곳은 그대로). 설명은 그 파일에 있다.
  */
-export const MENTION_ENTITY_EDGE_TYPE = "mentions_entity";
-/**
- * 사람 주체 글(node_person_edges 보유)의 글 → works 행 곁다리 간선 type 단일 출처
- * (하드코딩 금지·plan G4·Q2-4).
- *
- * 사람 주체 글(#사람: 선언이 글→person mention 을 만든 글)은 작품을 mention 하되 작품이
- * 글의 주 부모가 되면 안 된다(주 부모 = 사람). 그래서 글→works 행 간선을 부모 승격
- * type(MENTION_ENTITY_EDGE_TYPE·prio 70) 대신 이 비부모 type 으로 emit 한다. 이 문자열은
- * radial-hierarchy.ts 의 PARENT_IS_FROM·PARENT_IS_TO 어디에도 들지 않으므로 buildHierarchy
- * 가 부모 후보로 쓰지 않고 cross-edge(곁다리 선)로만 남긴다. 그러면 글의 주 부모가 글→사람
- * mention(60) 이 되고 작품과는 옆 연결만 유지된다. web edges.ts 의 edgeKind 도 이 미등록
- * type 을 memory_link(글 연결선 색)로 자동 처리하므로 web 색 분기 추가가 불필요하다.
- */
-export const MENTION_ENTITY_SIDE_EDGE_TYPE = "mentions_entity_side";
+export { MENTION_ENTITY_EDGE_TYPE, MENTION_ENTITY_SIDE_EDGE_TYPE } from "../../memory/graph-edge-types.ts";
 /**
  * 글 → works 행 승격/곁다리 간선 표시 weight(planner-chosen default·plan G1·G2·G4).
  * 굵기·tie-break 미세값. 라이브 sanity 에서 사용자가 최종 확정한다.
@@ -339,14 +319,15 @@ export function toGraphNode(node: MemoryNode): GraphNode {
         }
       : {};
   // 생명력 점수 — scoring.ts 의 computeNodeValue 단일 출처를 호출만 한다(공식 미변경).
-  // 보호 판정은 auto-cleanup-runner.isProtected 4조건 단일 출처와 공유한다
-  // (preservedRaw / is_protected / user_explicit / protectUntil 미래). 색이
-  // 실제 archive(휴지통) 경계와 같은 규칙을 보도록 맞춘다 — 색=생사 약속 일치(qa M-1).
+  // 보호 판정은 auto-cleanup-runner.autoTrashExemptionOf 단일 출처와 공유한다
+  // (보호 4조건 / 직접 저장한 원본 / 청크). 색이 실제 archive(휴지통) 경계와 같은 규칙을
+  // 보도록 맞춘다 — 색=생사 약속 일치(qa M-1). 계보 조상이 AI 프로젝트 기억인 파생물은
+  // SQL 판정이라 색에는 반영하지 않는다(단계 D 설계 Q4).
   const vitality = computeNodeValue({
     importance: node.importance,
     lastAccessedAt: node.lastAccessedAt,
     mentionCount: node.mentionCount,
-    isProtected: isProtected(node, new Date()),
+    isProtected: autoTrashExemptionOf(node, new Date()) !== null,
   });
   return {
     id: nodeKey(node.id),

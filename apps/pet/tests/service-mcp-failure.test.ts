@@ -205,7 +205,7 @@ windowsOnly("a cleanup run records a redirect on one stage as that stage's failu
     const body = await request.json() as { id: number; method: string; params?: { arguments?: { stage?: string } } };
     const respond = (result: unknown) => Response.json({ jsonrpc: "2.0", id: body.id, result });
     if (body.method === "initialize") return respond({ protocolVersion: "2025-06-18", serverInfo: { name: "bara-memory" } });
-    if (body.method === "tools/list") return respond({ tools: tools.map((name) => ({ name, inputSchema: { type: "object", properties: Object.fromEntries(fields[name]!.map((field) => [field, field === "stage" ? { type: "string", enum: ["regexStrengthen", "personLink", "lensDraft", "entityRegister"] } : {}])) } })) });
+    if (body.method === "tools/list") return respond({ tools: tools.map((name) => ({ name, inputSchema: { type: "object", properties: Object.fromEntries(fields[name]!.map((field) => [field, field === "stage" ? { type: "string", enum: ["regexStrengthen", "personLink", "lensDraft", "entityRegister", "conflictResolve", "duplicateMerge"] } : {}])) } })) });
     const stage = body.params?.arguments?.stage;
     if (stage === "personLink") return Response.redirect(new URL("/elsewhere", `http://127.0.0.1:${target.port}`), 302);
     return respond({ content: [{ type: "text", text: JSON.stringify({ stage, candidates: [] }) }] });

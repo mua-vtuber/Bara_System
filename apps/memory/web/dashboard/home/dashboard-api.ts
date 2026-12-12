@@ -5,15 +5,19 @@ import type {
   CleanupProposal,
   CleanupProposalActionResult,
   CleanupProposalDetail,
+  CleanupProposalUndoResult,
   CleanupRunAvailability,
+  ConflictMergeApproveBody,
   CleanupRunView,
   DashboardStats,
+  DismissConflictResult,
   DashboardSearchOptions,
   DateOccurrencesResponse,
   EntityRegisterRevertResult,
   GraphOverviewResponse,
   MemoriesResponse,
   MemoryDetailResponse,
+  OpenConflictPage,
   PersonDetailResponse,
   ProjectDetailResponse,
   RecentAutoRegisterItem,
@@ -107,10 +111,23 @@ export function listArchivePage(limit = 50, cursor?: string): Promise<ArchivePag
   return jsonFetch<ArchivePage>("/archive?" + params.toString());
 }
 
-export function restoreArchiveItem(id: number): Promise<{ restored: boolean }> {
-  return jsonFetch<{ restored: boolean }>(`/archive/${encodeURIComponent(String(id))}/restore`, {
+/**
+ * POST /archive/:id/restore 응답 — restored 는 되살린 기억, warnings 는 되살린 뒤 충돌 재검사를 맡기지 못한 이유 같은
+ * 경고 문장(없으면 빈 배열). 서버는 warnings 를 늘 보낸다(routes/archive.ts).
+ */
+export interface RestoreArchiveResponse {
+  restored: { id: number };
+  warnings: string[];
+}
+
+export async function restoreArchiveItem(id: number): Promise<RestoreArchiveResponse> {
+  const body = await jsonFetch<RestoreArchiveResponse>(`/archive/${encodeURIComponent(String(id))}/restore`, {
     method: "POST",
   });
+  if (!Array.isArray(body.warnings)) {
+    throw new Error("복구 응답에 warnings 칸이 없습니다");
+  }
+  return body;
 }
 
 export async function listCleanupProposals(limit = 20, offset = 0): Promise<{
@@ -120,6 +137,18 @@ export async function listCleanupProposals(limit = 20, offset = 0): Promise<{
   return jsonFetch<{ proposals: CleanupProposal[]; total: number }>(
     `/cleanup-proposals?status=pending&limit=${limit}&offset=${offset}`,
   );
+}
+
+/**
+ * 적용된 충돌 정리·중복 합치기 제안(되돌릴 수 있는 목록, 판정 R98 F1cx). 서버가 최근 것부터 상한(limit)까지 돌려주고
+ * total 은 자르기 전 개수다. 실패는 jsonFetch 가 오류로 던진다(빈 목록으로 바꾸지 않는다).
+ */
+export async function listAppliedCleanupProposals(): Promise<{ proposals: CleanupProposal[]; total: number; limit: number }> {
+  const body = await jsonFetch<{ proposals: CleanupProposal[]; total: number; limit: number }>("/cleanup-proposals?status=applied");
+  if (!Array.isArray(body.proposals) || typeof body.total !== "number") {
+    throw new Error("적용된 제안 응답에 proposals·total 칸이 없습니다");
+  }
+  return body;
 }
 
 export function getPersonDetail(id: string): Promise<PersonDetailResponse> {
@@ -155,6 +184,23 @@ export function actOnCleanupProposal(
       } : {}),
     },
   );
+}
+
+/**
+ * 충돌 정리·중복 합치기 제안 승인(단계 F 설계 4.2). 본문은 { decision? }(충돌 정리) 또는 { swapSurvivor? }(중복 합치기).
+ * 409 면 needs_revision 으로 닫힌 것이고 body 에 바뀐 번호(changedNodeIds)가 있다.
+ */
+export function approveConflictMergeProposal(id: string, body: ConflictMergeApproveBody): Promise<CleanupProposalActionResult> {
+  return jsonFetch<CleanupProposalActionResult>(`/cleanup-proposals/${encodeURIComponent(id)}/approve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** 충돌 정리·중복 합치기 적용 되돌리기(단계 F 설계 4.3). 적용 뒤 바뀐 것이 있으면 409 { code: "CLEANUP_UNDO_STALE", changedNodeIds }. */
+export function undoCleanupProposal(id: string): Promise<CleanupProposalUndoResult> {
+  return jsonFetch<CleanupProposalUndoResult>(`/cleanup-proposals/${encodeURIComponent(id)}/undo`, { method: "POST" });
 }
 
 /** 기억(원문 + 추출 자식)을 휴지통으로 이동한다. 영구 삭제가 아니라 /archive 에서 복원 가능. */
@@ -204,4 +250,37 @@ export function listEntityRegisterRecords(offset = 0): Promise<{ records: Recent
 
 export function revertEntityRegisterRecord(id: number): Promise<{ reverted: number; result: EntityRegisterRevertResult }> {
   return jsonFetch(`/api/entity-register/records/${encodeURIComponent(String(id))}/revert`, { method: "POST" });
+}
+
+/** 서로 어긋나 보이는 열린 충돌 쌍을 쪽 단위로 읽는다. 쪽 크기를 빼면 서버 기본값이 정한다. */
+export function listOpenConflicts(limit?: number, cursor?: string): Promise<OpenConflictPage> {
+  const params = new URLSearchParams();
+  if (limit !== undefined) params.set("limit", String(limit));
+  if (cursor !== undefined) params.set("cursor", cursor);
+  const query = params.toString();
+  return jsonFetch<OpenConflictPage>(query === "" ? "/conflicts" : `/conflicts?${query}`);
+}
+
+/** 두 기억을 "충돌 아님"으로 기록한다. 글은 그대로 두고 후보에서만 뺀다. */
+export function dismissConflict(aId: number, bId: number, reason?: string): Promise<DismissConflictResult> {
+  return jsonFetch<DismissConflictResult>("/conflicts/dismiss", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ aId, bId, ...(reason !== undefined ? { reason } : {}) }),
+  });
+}
+
+/** 옛 기억(id)을 이미 저장된 새 기억(replacementId)으로 대체한다. requestId 는 호출마다 새로 만든다. */
+export function supersedeMemory(id: number, replacementId: number, expectedRevision: number): Promise<unknown> {
+  return jsonFetch<unknown>(`/memories/${encodeURIComponent(String(id))}/supersede`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ replacementId, expectedRevision, requestId: crypto.randomUUID() }),
+  });
+}
+
+/** 기억을 철회한다. 기록은 남고 기본 검색에서만 빠진다. */
+export function retractMemory(id: number, expectedRevision: number): Promise<unknown> {
+  return jsonFetch<unknown>(`/memories/${encodeURIComponent(String(id))}/retract`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expectedRevision, requestId: crypto.randomUUID() }),
+  });
 }

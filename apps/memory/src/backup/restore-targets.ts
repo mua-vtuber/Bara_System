@@ -4,7 +4,9 @@
  * `flatTargets` is the one-folder layout restores always used (`<dataDir>/<name>`, attachments under
  * `<dataDir>/assets/content/`). `managedTargets` is the pet-managed layout (db/, config/, tokens/, assets/) that
  * `managedLayout` defines; the managed settings file's paths must sit inside it (and db.path on layout.dbPath). restore.ts
- * re-exports everything here; `executeRestore` takes either layout.
+ * re-exports everything here; `executeRestore` takes either layout. `roundSourceKind` is the one place that tells a server
+ * round from a pet copy; the CLI sends server rounds through `assertManagedRound` and the other kinds through
+ * restore-managed-portable-kinds.ts.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
@@ -14,7 +16,47 @@ import { RestoreError } from "./restore-validation.ts";
 /** Asset store base under a one-folder data dir: `<dataDir>/assets`, whose `content/` holds the attachments. */
 export const FLAT_ASSET_SUBDIR = "assets";
 /** Round file that carries the settings the round was made with. */
-const ROUND_SETTINGS_FILE = "memory-settings.json";
+export const ROUND_SETTINGS_FILE = "memory-settings.json";
+
+/**
+ * 복원 원천의 종류 — 원천별로 다르게 하는 일은 모두 이 값으로 가른다(단계 G 설계 8.3).
+ * server-round = 서버가 만든 회차 폴더, pet-copy = 펫이 받아 둔 서버 밖 사본(회차 모양 + manifest `offsite` 칸),
+ * download-zip = 대시보드에서 내려받은 ZIP(DB·설정만).
+ */
+export type RestoreSourceKind = "server-round" | "pet-copy" | "download-zip";
+
+/**
+ * 회차 모양 폴더의 원천 종류를 manifest 로 정한다. `offsite` 칸이 있으면 펫 사본이다. 그 칸이 있는데 받아 온 회차 이름
+ * (`sourceRound`)이 없으면 어느 쪽인지 단정할 수 없어 RestoreError.
+ */
+export function roundSourceKind(manifest: object, roundDir: string): "server-round" | "pet-copy" {
+  if (!("offsite" in manifest)) return "server-round";
+  const offsite = (manifest as { offsite?: unknown }).offsite;
+  if (offsite === null || typeof offsite !== "object" || typeof (offsite as { sourceRound?: unknown }).sourceRound !== "string")
+    throw new RestoreError(`무효 사본 — manifest 의 offsite 칸에 받아 온 회차 이름(sourceRound)이 없다: ${roundDir}`);
+  return "pet-copy";
+}
+
+/**
+ * 펫 사본을 한 폴더 방식(`--data-dir`, flatTargets)으로 넣으려 했다. 펫 사본의 설정은 다른 서버의 DB·첨부·백업 경로와
+ * 연결 포트를 그대로 담고 있어, 한 폴더 방식은 그 설정을 이 폴더에 덮어써 복원한 서버가 엉뚱한 자리를 가리킨다.
+ * 설정 경로를 이 폴더 값으로 바꿔 쓰는 관리 배치 복원(`--managed-data`)만 받는다 — 여기서 경로를 고쳐 쓰지는 않는다.
+ */
+export class PetCopyNeedsManagedRestoreError extends RestoreError {
+  constructor(roundDir: string) {
+    super(
+      `펫 사본은 한 폴더 방식(--data-dir)으로 복원하지 않는다 — 사본의 설정 파일이 다른 서버의 DB·첨부·백업 경로와 연결 설정을 ` +
+        `그대로 담고 있어 이 폴더의 설정을 덮어쓴다. 펫 방식 서버 폴더에 --managed-data <서버 폴더>/data 로 복원하라` +
+        `(설정 경로를 그 폴더 값으로 바꿔 쓴다): ${roundDir}`,
+    );
+    this.name = "PetCopyNeedsManagedRestoreError";
+  }
+}
+
+/** 한 폴더 방식이 받는 원천인지 본다. 펫 사본이면 PetCopyNeedsManagedRestoreError(아무것도 바꾸기 전에). */
+export function assertFlatRestoreSource(sourceFormat: RestoreSourceKind | undefined, roundDir: string): void {
+  if (sourceFormat === "pet-copy") throw new PetCopyNeedsManagedRestoreError(roundDir);
+}
 
 /** Where a restore puts each round file and the attachments. */
 export interface RestoreTargets {

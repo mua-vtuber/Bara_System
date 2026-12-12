@@ -20,10 +20,13 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../db/migrations.ts";
 import { RegexL0Extractor } from "../regex-l0/extractor.ts";
+import { CLEANUP_STAGE_LLM_LIMITS } from "./stage-constants.ts";
 import {
   findRegexMissedCandidates,
   REGEX_PATTERN_ADD_KIND,
 } from "./candidate-query.ts";
+
+const REGEX_STAGE_VERSION = CLEANUP_STAGE_LLM_LIMITS.regex_strengthen.stageVersion;
 
 /**
  * 실 기준 스키마를 적용한 :memory: DB. openMemoryDatabase 가 sqlite-vec 를 로드하고
@@ -103,7 +106,7 @@ test("정규식 0매치 + 추출기 atomic 있는 raw 만 후보", () => {
   expect(ext.extract("이거 진짜 몰랐어").candidates.length).toBe(0);
   expect(ext.extract("Bun 런타임으로 결정했어").candidates.length).toBeGreaterThan(0);
 
-  const got = findRegexMissedCandidates(db, ext, 50);
+  const got = findRegexMissedCandidates(db, ext, 50, REGEX_STAGE_VERSION);
   expect(got.map((c) => c.id)).toEqual([missed]);
   expect(got[0]?.content).toBe("이거 진짜 몰랐어");
   expect(got[0]?.atomics).toEqual(["이거 진짜"]);
@@ -119,7 +122,7 @@ test("llm_extract 자식 없는 raw 는 후보 아님", () => {
   const docRaw = insertRaw(db, "문서 한 조각", "2026-06-05 10:01:00");
   insertChild(db, docRaw, "문서 한 조각 청크", "document_chunk");
 
-  expect(findRegexMissedCandidates(db, ext, 50)).toEqual([]);
+  expect(findRegexMissedCandidates(db, ext, 50, REGEX_STAGE_VERSION)).toEqual([]);
   db.close();
 });
 
@@ -133,7 +136,7 @@ test("이미 regex_pattern_add 제안 있는 노드 제외(멱등 · status 무�
     "INSERT INTO cleanup_proposals (id, kind, payload_json, status) VALUES (?, ?, ?, 'rejected')",
   ).run("cp_x", REGEX_PATTERN_ADD_KIND, JSON.stringify({ sourceNodeId: missed }));
 
-  expect(findRegexMissedCandidates(db, ext, 50)).toEqual([]);
+  expect(findRegexMissedCandidates(db, ext, 50, REGEX_STAGE_VERSION)).toEqual([]);
   db.close();
 });
 
@@ -151,7 +154,7 @@ test("다른 kind 또는 다른 노드 대상 제안은 제외하지 않는다",
     "INSERT INTO cleanup_proposals (id, kind, payload_json) VALUES (?, ?, ?)",
   ).run("cp_other", REGEX_PATTERN_ADD_KIND, JSON.stringify({ sourceNodeId: 999 }));
 
-  expect(findRegexMissedCandidates(db, ext, 50).map((c) => c.id)).toEqual([missed]);
+  expect(findRegexMissedCandidates(db, ext, 50, REGEX_STAGE_VERSION).map((c) => c.id)).toEqual([missed]);
   db.close();
 });
 
@@ -173,7 +176,7 @@ test("정규식이 ignore 레벨로만 매치하는 글은 후보 제외(booster
   expect(res.candidates.filter((c) => c.decision !== "ignore").length).toBe(0);
 
   // candidates.length > 0 라 검출에서 빠진다(decision 별로 가르지 않고 length 로 거름).
-  expect(findRegexMissedCandidates(db, ext, 50)).toEqual([]);
+  expect(findRegexMissedCandidates(db, ext, 50, REGEX_STAGE_VERSION)).toEqual([]);
   db.close();
 });
 
@@ -201,7 +204,7 @@ test("batchSize 제한 + last_accessed_at ASC 정렬(access_count 0 · 미접근
   }
 
   // batchSize 2 → 가장 이른 두 개만(c1, c2), 시각순.
-  const got = findRegexMissedCandidates(db, ext, 2);
+  const got = findRegexMissedCandidates(db, ext, 2, REGEX_STAGE_VERSION);
   expect(got.map((c) => c.id)).toEqual([c1, c2]);
   db.close();
 });
@@ -225,7 +228,7 @@ test("자주 열어본 글은 access_count damping 으로 뒤로 밀림(spec 5-5
     "UPDATE knowledge_nodes SET last_accessed_at = '2026-06-05 10:30:00', access_count = 0 WHERE id = ?",
   ).run(recent);
 
-  const got = findRegexMissedCandidates(db, ext, 50);
+  const got = findRegexMissedCandidates(db, ext, 50, REGEX_STAGE_VERSION);
   expect(got.map((c) => c.id)).toEqual([recent, old]);
   db.close();
 });
@@ -260,7 +263,7 @@ test("선호(memory_type='preference') raw 는 정규식 0매치·atomic 있어�
   expect(ext.extract("이거 진짜 몰랐어").candidates.length).toBe(0);
   expect(ext.extract("그건 잘 몰랐어").candidates.length).toBe(0);
 
-  const got = findRegexMissedCandidates(db, ext, 50);
+  const got = findRegexMissedCandidates(db, ext, 50, REGEX_STAGE_VERSION);
   expect(got.map((c) => c.id)).toEqual([fact]);
   db.close();
 });

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connectionAudience } from "../src/shared/contracts.ts";
-import { MemoryClient, normalizeMemory, normalizeReceipt, normalizeSearch, requestJson } from "../src/service/client.ts";
+import { DuplicateRefusal, MemoryClient, normalizeMemory, normalizeReceipt, normalizeSearch, readDuplicateDetails, requestJson } from "../src/service/client.ts";
+import { ServiceError } from "../src/service/errors.ts";
 import { ConfigStore } from "../src/service/config.ts";
 import { rebindSnapshot } from "../src/service/install/connection-policy.ts";
 import { CredentialRoutes } from "../src/service/install/credential-routes.ts";
@@ -457,5 +458,88 @@ test("update() without expectedRevision is refused before any request, never fil
       .rejects.toMatchObject({ code: "INVALID_INPUT", publicMessage: messages.memory.editRevisionMissing });
     expect(fixture.seen.patch).toHaveLength(0);
     expect(fixture.seen.get).toBe(0);
+  } finally { fixture.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// B5b: `/ingest` answers a near duplicate with 409 `{code:"DUPLICATE", message, details:{existingId, similarity, excerpt,
+// existingCreatedAt}}` and `X-Ingest-Retryable: true` (B5a). Only that answer becomes the `duplicate` refusal.
+const DUPLICATE_BODY = { code: "DUPLICATE", message: "이미 거의 같은 기억이 있어 저장하지 않았습니다.",
+  details: { existingId: 31, similarity: 0.98712, excerpt: "가상 섬 도서관의 목요 낭독회는 저녁 일곱 시에 열린다. …", existingCreatedAt: "2026-12-08 10:00:00" } };
+
+test("readDuplicateDetails reads the similar memory from details and refuses any other shape", () => {
+  expect(readDuplicateDetails(JSON.stringify(DUPLICATE_BODY))).toEqual({ existingId: 31, similarity: 0.98712, excerpt: DUPLICATE_BODY.details.excerpt });
+  for (const body of [
+    "not json",
+    JSON.stringify({ code: "DUPLICATE" }),
+    JSON.stringify({ code: "DUPLICATE", existingId: 31, similarity: 0.9, excerpt: "평평한 모양" }),
+    JSON.stringify({ ...DUPLICATE_BODY, details: { ...DUPLICATE_BODY.details, existingId: 0 } }),
+    JSON.stringify({ ...DUPLICATE_BODY, details: { ...DUPLICATE_BODY.details, similarity: 1.2 } }),
+    JSON.stringify({ ...DUPLICATE_BODY, details: { ...DUPLICATE_BODY.details, excerpt: 5 } }),
+  ]) expect(readDuplicateDetails(body)).toBeNull();
+});
+
+test("requestJson turns only an /ingest 409 DUPLICATE into the duplicate refusal", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const type = new URL(request.url).searchParams.get("case");
+    const retryable = { "X-Ingest-Retryable": "true" };
+    if (type === "duplicate") return Response.json(DUPLICATE_BODY, { status: 409, headers: retryable });
+    if (type === "broken") return Response.json({ code: "DUPLICATE", message: "x" }, { status: 409, headers: retryable });
+    return Response.json({ code: "CONFLICT", error: "다른 충돌" }, { status: 409 });
+  } });
+  const call = (path: string) => requestJson(`http://127.0.0.1:${server.port}`, "token", "POST", path, {}, new AbortController().signal).then(() => null, (error: unknown) => error);
+  try {
+    const duplicate = await call("/ingest?case=duplicate");
+    expect(duplicate).toBeInstanceOf(DuplicateRefusal);
+    expect(duplicate).toMatchObject({ code: "CONFLICT", serverCode: "DUPLICATE", writeNotStarted: true, publicMessage: messages.serverClient.duplicateRefused,
+      duplicate: { existingId: 31, similarity: 0.98712, excerpt: DUPLICATE_BODY.details.excerpt } });
+    const broken = await call("/ingest?case=broken");
+    expect(broken).not.toBeInstanceOf(DuplicateRefusal);
+    expect(broken).toMatchObject({ code: "CONFLICT", serverCode: "DUPLICATE", writeNotStarted: true, publicMessage: messages.serverClient.duplicateUnreadable });
+    const conflict = await call("/ingest?case=conflict");
+    expect(conflict).not.toBeInstanceOf(DuplicateRefusal);
+    expect(conflict).toMatchObject({ code: "CONFLICT", serverCode: "CONFLICT", writeNotStarted: false, publicMessage: messages.serverClient.http.conflict });
+    // The same body on another path is no memo refusal.
+    const elsewhere = await call("/memories?case=duplicate");
+    expect(elsewhere).toBeInstanceOf(ServiceError);
+    expect(elsewhere).not.toBeInstanceOf(DuplicateRefusal);
+    expect(elsewhere).toMatchObject({ publicMessage: messages.serverClient.http.conflict });
+  } finally { server.stop(true); }
+});
+
+function duplicateIngestFixture(answer: () => Response) {
+  const seen: Array<{ method: string; path: string; body: Record<string, unknown> | null }> = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const path = new URL(request.url).pathname;
+    const text = await request.text();
+    seen.push({ method: request.method, path, body: text ? JSON.parse(text) as Record<string, unknown> : null });
+    if (request.method === "POST" && path === "/ingest") return answer();
+    return new Response("", { status: 404 });
+  } });
+  return { server, seen, baseUrl: `http://127.0.0.1:${server.port}` };
+}
+
+test("409 DUPLICATE 는 duplicate 상태: nothing saved, no receipt check, the similar memory is returned", async () => {
+  const fixture = duplicateIngestFixture(() => Response.json(DUPLICATE_BODY, { status: 409, headers: { "X-Ingest-Retryable": "true" } }));
+  const { client, dir } = await realClient(fixture.baseUrl);
+  try {
+    const audience = connectionAudience({ mode: "existing", baseUrl: fixture.baseUrl });
+    const requestId = crypto.randomUUID();
+    const result = await client.save({ requestId, audience, content: "가상 섬 도서관의 목요 낭독회는 저녁 일곱 시에 열린다!", kind: null }, { signal: new AbortController().signal, progress() {} });
+    expect(result).toMatchObject({ state: "duplicate", requestId, message: messages.serverClient.duplicateRefused,
+      duplicate: { existingId: 31, similarity: 0.98712, excerpt: DUPLICATE_BODY.details.excerpt } });
+    expect(fixture.seen.map(item => `${item.method} ${item.path}`)).toEqual(["POST /ingest"]);
+    expect(fixture.seen[0]?.body?.force).toBeUndefined();
+  } finally { fixture.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a save with force sends force:true under its own request id", async () => {
+  const fixture = duplicateIngestFixture(() => Response.json({ ok: true, type: "entity_patch", originNodeId: null }, { status: 201 }));
+  const { client, dir } = await realClient(fixture.baseUrl);
+  try {
+    const audience = connectionAudience({ mode: "existing", baseUrl: fixture.baseUrl });
+    const requestId = crypto.randomUUID();
+    const result = await client.save({ requestId, audience, content: "가상 섬 도서관 메모를 따로 남긴다", kind: null, force: true }, { signal: new AbortController().signal, progress() {} });
+    expect(result).toMatchObject({ state: "saved", requestId });
+    expect(fixture.seen[0]?.body).toMatchObject({ requestId, force: true, content: { type: "text", data: "가상 섬 도서관 메모를 따로 남긴다" } });
   } finally { fixture.server.stop(true); rmSync(dir, { recursive: true, force: true }); }
 });

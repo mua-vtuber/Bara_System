@@ -26,10 +26,14 @@ import { contentHash } from "../../memory/content-hash.ts";
 import { SOURCE_MESSAGE_ID_KEY } from "../../memory/source-message.ts";
 import { SharedMemoryMutationError } from "../../memory/shared-memory-mutation-error.ts";
 import { parseHashtagEntities } from "../../memory/parsers/hashtag-entity-parser.ts";
+import { readInputKind } from "../../memory/input-kind.ts";
 import { EVENT_TYPES } from "../event-bus.ts";
 import type { MemoryApiDeps } from "../types.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
 import { err } from "../http-helpers.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING, requireLiveSettings, SettingsWiringMissingError } from "../settings-wiring.ts";
 import { deriveTitle, exceedsChunkTokenCap, saveOriginThenChunks } from "../save-input-plain.ts";
+import { checkSavedOriginConflicts } from "../save-input-conflicts.ts";
 import type { SaveTextChunkingSettings, SaveTextInputArgs } from "../save-input-types.ts";
 import {
   UNEDITABLE_SOURCE_TYPES,
@@ -73,9 +77,15 @@ export interface BySourceEditOutcome {
   splits: EditBySourceSplit[];
 }
 
-function chunkingOf(deps: MemoryApiDeps): SaveTextChunkingSettings | undefined {
-  const chunking = deps.getSettings?.().chunking;
-  return chunking ? { tokenCap: chunking.tokenCap, minChunkTokens: chunking.minChunkTokens } : undefined;
+function chunkingOf(settings: MemorySettings): SaveTextChunkingSettings {
+  return { tokenCap: settings.chunking.tokenCap, minChunkTokens: settings.chunking.minChunkTokens };
+}
+
+/** applyBySourceEdit 이 이 노드에서 분리 갈래(splitFromSharedNode)로 들어가는가 — 반복문의 갈래 조건과 같다. */
+function entersSplitBranch(existing: MemoryNode, sources: MessageSourceRows | undefined, nextStoredContent: string): boolean {
+  if (UNEDITABLE_SOURCE_TYPES.has(existing.sourceType)) return false;
+  if (normalizeEditableBody(existing.content) === nextStoredContent) return false;
+  return sources !== undefined && sources.otherRows.length > 0;
 }
 
 /** 새 원문 metadata — 옛 노드의 통로·작성자 id 칸과 이 메시지 출처의 표시. */
@@ -93,24 +103,27 @@ function splitOriginMetadata(existing: MemoryNode, message: NodeSourceRef): Reco
 
 /**
  * 분리 한 건(설계 5.6 2단계 셋째 갈래). 새 본문이 옛 본문과 정확-중복 키(NFC·앞뒤 공백)로 같으면 옮길 내용이
- * 없어 null 을 돌려준다 — 그대로 저장하면 같은 본문 흡수가 옛 노드 자신을 고른다.
+ * 없어 null 을 돌려준다 — 그대로 저장하면 같은 본문 흡수가 옛 노드 자신을 고른다. 새 원본은 충돌 검사 대기열에 넣고
+ * 넣지 못한 까닭은 warnings 로 돌려준다.
  */
 async function splitFromSharedNode(
   store: MemoryApiDeps["store"],
   deps: MemoryApiDeps,
+  settings: MemorySettings,
   existing: MemoryNode,
   messageRows: MessageSourceRows["messageRows"],
   input: BySourceEditInput,
-): Promise<EditBySourceSplit | null> {
+): Promise<{ split: EditBySourceSplit; warnings: string[] } | null> {
   if (contentHash(input.nextStoredContent) === contentHash(existing.content)) return null;
   const [primary] = messageRows;
   if (primary === undefined) {
     throw new Error(`기억 ${existing.id} 에 메시지 ${input.messageId} 의 출처 행이 없어 분리할 수 없습니다`);
   }
   const messageSource = messageSourceRefOfRow(primary);
-  const settings = deps.getSettings?.();
-  const chunking = chunkingOf(deps);
+  const chunking = chunkingOf(settings);
   const userId = existing.metadata.user_id;
+  // 저장 종류는 원래 노드의 것을 잇는다(옛 데이터라 없으면 쓰지 않는다 — 2026-12-08 단계 B 설계 2.5).
+  const inputKind = readInputKind(existing.metadata);
   const args: SaveTextInputArgs = {
     content: input.nextStoredContent,
     source: existing.platform,
@@ -121,7 +134,9 @@ async function splitFromSharedNode(
     extraMetadata: splitOriginMetadata(existing, messageSource),
     chunking,
     regexL0: deps.regexL0,
-    regexEnabled: settings?.extractor?.regex?.enabled === true,
+    regexEnabled: settings.extractor.regex.enabled === true,
+    aiRecordsDecompose: settings.extractor.aiRecords.decompose === true,
+    ...(inputKind !== null ? { inputKind } : {}),
     trigger: deps.autoCleanupTrigger,
   };
   const saved = await saveOriginThenChunks(
@@ -149,7 +164,12 @@ async function splitFromSharedNode(
     nodeId: newNodeId,
     fromNodeId: existing.id,
   });
-  return { fromNodeId: existing.id, newNodeId, reused: saved.cacheHit };
+  // 2026-12-08 단계 C 16.9.4 (C-3b, 판정 R83) — 나누기가 만든 새 원본도 다른 저장 길처럼 충돌 검사 대기열에 넣는다.
+  // 같은 본문 노드를 다시 쓴 경우(cacheHit)는 넣지 않는다(16.10.8). 넣지 못한 까닭(꺼짐·대기열 없음)은 경고로 싣는다.
+  const conflictWarnings = saved.cacheHit
+    ? []
+    : (await checkSavedOriginConflicts(store, deps.conflictScan, newNodeId)).warnings;
+  return { split: { fromNodeId: existing.id, newNodeId, reused: saved.cacheHit }, warnings: conflictWarnings };
 }
 
 /**
@@ -165,6 +185,19 @@ export async function applyBySourceEdit(
     parseHashtagEntities(input.nextStoredContent).directFields.map((f) => f.column),
   );
   const outcome: BySourceEditOutcome = { editedIds: [], revisions: [], warnings: [], skippedIds: [], splits: [] };
+
+  // 분리는 설정 extractor.aiRecords.decompose 로 새 원문을 저장한다. 설정은 분리가 실제로 필요할 때만 읽고,
+  // 배선이 없으면 어느 노드도 고치기 전에 503 으로 멈춘다(Bx1) — 앞 노드의 같은 id 편집만 남는 일이 없게
+  // 반복문에 들어가기 전에 판정한다. 분리가 없는 편집은 설정 없이 지금처럼 돈다.
+  let splitSettings: MemorySettings | null = null;
+  if (input.editable.some((existing) => entersSplitBranch(existing, input.sources.get(existing.id), input.nextStoredContent))) {
+    try {
+      splitSettings = requireLiveSettings(deps.getSettings, AI_RECORDS_DECOMPOSE_SETTING);
+    } catch (e) {
+      if (e instanceof SettingsWiringMissingError) return err(c, 503, e.message);
+      throw e;
+    }
+  }
 
   for (const existing of input.editable) {
     if (UNEDITABLE_SOURCE_TYPES.has(existing.sourceType)) {
@@ -182,12 +215,19 @@ export async function applyBySourceEdit(
     if (sources.otherRows.length > 0) {
       let split;
       try {
-        split = await splitFromSharedNode(store, deps, existing, sources.messageRows, input);
+        if (splitSettings === null) {
+          // entersSplitBranch 와 이 갈래가 어긋났다 — 설정 없이 저장하지 않고 멈춘다.
+          throw new Error(`기억 ${existing.id} 분리: 분리 전 판정에서 설정을 읽지 않았습니다`);
+        }
+        split = await splitFromSharedNode(store, deps, splitSettings, existing, sources.messageRows, input);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         return err(c, 500, `메모리 source 분리 실패: ${msg}`);
       }
-      if (split !== null) outcome.splits.push(split);
+      if (split !== null) {
+        outcome.splits.push(split.split);
+        outcome.warnings.push(...split.warnings);
+      }
       continue;
     }
 

@@ -17,8 +17,18 @@
  */
 
 import type { Database } from "bun:sqlite";
+import type { ConflictJudgeOffNotice } from "../conflict-judge-off.ts";
 import type { CycleStage } from "./cycle-budget.ts";
 import { nowKst, pastCutoffInZone } from "../../db/store-internal/helpers.ts";
+
+/**
+ * "전체 실행" 의 옵션 조건 SQL 조각 — 단계(stages)·대상 기억(nodeIds) 지정이 없고 dryRun 이 아닌 실제 실행.
+ * lastFullRunStartedAt 과 doctor 의 연속 실패 건수(server-internal/doctor-stages-health.ts)가 같은 조각을 써서
+ * 두 곳의 "전체 실행" 기준이 어긋나지 않게 한다. status 조건은 쓰는 쪽이 따로 건다.
+ */
+export const FULL_RUN_OPTIONS_SQL = `json_extract(options_json, '$.stages') IS NULL
+           AND json_extract(options_json, '$.nodeIds') IS NULL
+           AND COALESCE(json_extract(options_json, '$.dryRun'), 0) = 0`;
 
 /** 죽은 run 회수(reclaimStaleRuns)가 failed 로 닫는 run 에 남기는 원인. */
 export const STALE_RUN_STOP_REASON = "서버 재시작 등으로 멈춰 있던 run 을 실패로 정리함";
@@ -77,6 +87,8 @@ export interface CleanupRunStageAggregate {
   memosResentAlone?: number;
   /** 처리 불가·실패 사유(entityRegister 만 채운다). */
   failureReasons?: string[];
+  /** conflictResolve·duplicateMerge 만 — 판정 AI 가 꺼져 후보를 만들지 못한다는 알림(R110, StageCycleRecord 그대로). */
+  conflictJudgeOff?: ConflictJudgeOffNotice;
 }
 
 /**
@@ -301,9 +313,7 @@ export class CleanupRunsLedger {
       .query(
         `SELECT MAX(started_at) AS started_at FROM cleanup_runs
          WHERE status IN ('completed', 'cancelled')
-           AND json_extract(options_json, '$.stages') IS NULL
-           AND json_extract(options_json, '$.nodeIds') IS NULL
-           AND COALESCE(json_extract(options_json, '$.dryRun'), 0) = 0`,
+           AND ${FULL_RUN_OPTIONS_SQL}`,
       )
       .get() as { started_at: string | null } | null;
     return row?.started_at ?? null;

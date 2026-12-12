@@ -16,7 +16,9 @@
  *
  * 저장 순서(WP-B1-20T 설계 5.10): LLM 준비를 먼저(잠금 밖, DB 쓰기 없음) 하고, 쓰기는 한 번의 쓰기
  * 잠금 구간에서 한다. preserveRaw 면 원문을 먼저 저장하고 자식을 그 원문의 계보로 저장한다(원문과 같은
- * 주장은 자기 주장 규칙 — 자식 없이 원문에서 충돌 검사). preserveRaw 가 없으면 부모가 없으므로 자식마다
+ * 주장은 자기 주장 규칙으로 자식을 만들지 않는다). 이 라우트는 원문을 충돌 검사 대기열에 넣지 않는다 —
+ * 대기열에 넣는 것은 자식뿐이고(응답의 conflictScanQueued), 원문은 주기 검사가 나중에 집어 간다.
+ * preserveRaw 가 없으면 부모가 없으므로 자식마다
  * 이 입력의 출처 행을 남긴다 — 메시지를 지우면 자식이 직접 지워진다.
  */
 
@@ -85,7 +87,7 @@ function noExtraction(): ExtractionStoreResult {
     bumpedNodeIds: [],
     selfClaimNodeIds: [],
     filteredOutCount: 0,
-    conflictsDetected: 0,
+    conflictScanQueued: 0,
     llmRawResponse: "",
     items: [],
   };
@@ -263,7 +265,8 @@ export function registerMemoriesFromTextRoutes(app: Hono, deps: MemoryApiDeps): 
           stored: result.storedNodeIds,
           bumped: result.bumpedNodeIds,
           filteredOut: result.filteredOutCount,
-          conflicts: result.conflictsDetected,
+          // 저장 뒤 충돌 검사 대기열에 넣은 수 — 충돌 판정 결과가 아니다(작업 C-3c).
+          conflictScanQueued: result.conflictScanQueued,
           items: result.items,
           raw: rawNodeId !== null ? { id: rawNodeId } : null,
           // 디버깅: debug=true 시 LLM 원본 응답(처음 4KB) 노출 — 모델이

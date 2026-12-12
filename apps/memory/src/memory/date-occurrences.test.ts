@@ -5,6 +5,7 @@
  * 관심사가 아니라 AddNodeArgs.embedding fixture 로 고정한다(mock class 0).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../embedding/bge-m3.ts";
@@ -77,6 +78,7 @@ function makeHarness(): Harness {
   applyClassifyVocabOverrides(yamlBaseline, classifyRepo.listEntries());
 
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

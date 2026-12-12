@@ -8,6 +8,17 @@ const report: DoctorReport = {
   stages: [{ name: "db", healthy: true }, { name: "embedder", healthy: false, detail: "모델 로드 실패" }],
   firstBlockingCause: { stage: "embedder", problem: "모델 로드 실패", fix: "모델 설정을 확인하세요" },
   counters: { knowledgeNodes: 12, vecNodes: 8, ftsRows: 12 },
+  rerankerFloor: null,
+  unreadableProtectUntil: 0,
+  warnings: ["상태 건수(openConflicts) 조회 실패 — 시험 원인"],
+  notices: [
+    { code: "CLEANUP_OFF", message: "정기 정리가 돌지 않습니다 — 시험 이유" },
+    { code: "REPAIR_NEEDED", message: "수리가 필요한 기억이 있습니다 — 시험" },
+  ],
+  stateCounts: {
+    oldRuleDerivatives: 3, openConflicts: null, pendingProposals: 2, hiddenPendingProposals: 1,
+    consecutiveFailedCleanupRuns: 0, originsWithoutInputKind: 4, derivedProjectMismatch: 5,
+  },
 };
 const originalFetch = globalThis.fetch;
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -30,6 +41,28 @@ test("diagnostics presents the first blocking cause, action and human stage labe
   expect(view.textContent).toContain("데이터베이스");
   expect(view.textContent).toContain("텍스트 임베딩 모델");
   expect(view.textContent).not.toContain("undefined");
+});
+
+test("diagnostics shows notices, the seven state counts (null as a failed lookup) and warnings", () => {
+  const view = renderDoctorReport(report);
+  expect(view.querySelector(".diagnostics-notices")?.textContent).toContain("정기 정리가 돌지 않습니다");
+  const counts = view.querySelector(".diagnostics-state-counts")!;
+  expect(counts.querySelectorAll("li").length).toBe(7);
+  expect(counts.textContent).toContain("저장 종류 기록이 없는 원본: 4건");
+  expect(counts.textContent).toContain("원본과 프로젝트가 다른 파생물: 5건");
+  expect(counts.textContent).toContain("열린 충돌: 조회 실패");
+  expect(view.querySelector(".diagnostics-warnings")?.textContent).toContain("조회 실패");
+  expect(view.textContent).not.toContain("null");
+});
+
+test("a doctor response without stateCounts is rejected instead of shown as healthy", async () => {
+  const { stateCounts: _omitted, ...withoutCounts } = report;
+  globalThis.fetch = (async (input: string | URL | Request) => Response.json(
+    String(input) === "/dashboard/sse-token" ? { token: "fixture-private-token" } : withoutCounts,
+  )) as typeof fetch;
+  const panel = renderConnectionDiagnostics("http://localhost:3001");
+  document.body.append(panel); await settle();
+  expect(panel.textContent).toContain("진단 결과 형식을 확인할 수 없습니다");
 });
 
 test("connection panel retries failed diagnostics and uses secret-free CLI commands for each client", async () => {

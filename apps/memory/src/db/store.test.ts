@@ -44,7 +44,7 @@ afterAll(() => {});
 describe("sanitizeFtsQuery", () => {
   test("strips FTS5 metacharacters and applies prefix match", () => {
     expect(sanitizeFtsQuery('hello "world" -test')).toBe(
-      "hello* OR world* OR test*",
+      '"hello"* OR "world"* OR "test"*',
     );
   });
 
@@ -57,20 +57,20 @@ describe("sanitizeFtsQuery", () => {
 
   test("preserves CJK tokens with prefix suffix", () => {
     expect(sanitizeFtsQuery("바라 시스템 메모리")).toBe(
-      "바라* OR 시스템* OR 메모리*",
+      '"바라"* OR "시스템"* OR "메모리"*',
     );
   });
 
   test("OR-joins multiple tokens", () => {
-    expect(sanitizeFtsQuery("alpha beta")).toBe("alpha* OR beta*");
+    expect(sanitizeFtsQuery("alpha beta")).toBe('"alpha"* OR "beta"*');
   });
 
   test("collapses repeated whitespace", () => {
-    expect(sanitizeFtsQuery("a    b\tc")).toBe("a* OR b* OR c*");
+    expect(sanitizeFtsQuery("a    b\tc")).toBe('"a"* OR "b"* OR "c"*');
   });
 
   test("preserves digits as part of tokens", () => {
-    expect(sanitizeFtsQuery("test123 4567")).toBe("test123* OR 4567*");
+    expect(sanitizeFtsQuery("test123 4567")).toBe('"test123"* OR "4567"*');
   });
 });
 
@@ -499,6 +499,24 @@ describe("edges + graph traversal", () => {
     // Two direct neighbors at hop=1; both should show, sorted by weight
     expect(results[0]).toEqual([c, 0.9]);
     expect(results[1]).toEqual([b, 0.3]);
+  });
+
+  test("getConnectedNodes — 가중치가 같으면 간선을 넣은 순서와 무관하게 노드 번호 오름차순", async () => {
+    const a = await store.addNode({ content: "A" });
+    const n1 = await store.addNode({ content: "N1" });
+    const n2 = await store.addNode({ content: "N2" });
+    const n3 = await store.addNode({ content: "N3" });
+
+    // 노드 번호의 반대 순서로 간선을 넣는다 — 발견 순서는 n3, n2, n1.
+    for (const target of [n3, n2, n1]) {
+      await store.addEdge({
+        sourceId: a, targetId: target, relation: "related_to", weight: 0.5,
+        provenance: "user_input", sourceNodeId: null,
+      });
+    }
+
+    const results = await store.getConnectedNodes([a], { maxHops: 1 });
+    expect(results.map((p) => p[0])).toEqual([n1, n2, n3]);
   });
 
   test("getConnectedNodes — empty seeds returns empty", async () => {
@@ -1441,7 +1459,7 @@ describe("archive 관련 메서드", () => {
     expect(vec).not.toBeNull();
   });
 
-  test("보관→복원 원래대로 — embedding_text / polarity / project_id / event_at 4칸 보존 (1.2 T13 A-5)", async () => {
+  test("보관→복원 — polarity / project_id / event_at 보존, embedding_text 는 보관 때 보존하고 되살릴 때 다시 만든 벡터의 표시로 적는다 (1.2 T13 A-5, 단계 H3)", async () => {
     const id = await store.addNode({
       content: "보존 검증 메모",
       importance: 0.3,
@@ -1472,7 +1490,8 @@ describe("archive 관련 메서드", () => {
     expect(archRow.project_id).toBe("prj_archive_roundtrip");
     expect(archRow.event_at).toBe("2026-03-05 09:00:00");
 
-    // restore 가 4칸을 그대로 회복하는지 확인.
+    // restore 가 polarity·project_id·event_at 을 그대로 회복하는지 확인. 벡터는 되살릴 때 지금 규칙(태그를 뗀 본문,
+    // node-embedding-text.ts)으로 다시 만드므로 embedding_text 는 보관 값이 아니라 그 규칙의 표시다 — 태그 없는 이 본문은 NULL.
     const restored = await store.restoreArchived(id, "store-test");
     expect(restored).not.toBeNull();
     expect(restored!.polarity).toBe("negative");
@@ -1482,7 +1501,7 @@ describe("archive 관련 메서드", () => {
         "SELECT embedding_text, project_id FROM knowledge_nodes WHERE id = ?",
       )
       .get(id) as { embedding_text: string | null; project_id: string | null };
-    expect(back.embedding_text).toBe("임베딩 입력 본문");
+    expect(back.embedding_text).toBeNull();
     expect(back.project_id).toBe("prj_archive_roundtrip");
   });
 

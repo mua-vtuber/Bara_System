@@ -17,7 +17,9 @@ import type { MemoryApiDeps, IngestBody } from "../types.ts";
 import { isPositiveString, parseLimit, parseIntParam, err } from "../http-helpers.ts";
 import { saveTextInput } from "../save-input.ts";
 import { notifyMemoSaved } from "../memo-saved-cleanup.ts";
-import { saveSharedMemoryInput, MemoryEvidenceError, type MemoryEvidenceInput } from "../shared-memory-write.ts";
+import {
+  saveSharedMemoryInput, MemoryEvidenceError, SourceEventBodyMismatchError, type MemoryEvidenceInput,
+} from "../shared-memory-write.ts";
 import {
   duplicateRejectionResponse,
   secretRejectionResponse,
@@ -25,6 +27,7 @@ import {
 import type { MemoryType, MemoryNode } from "../../memory/types.ts";
 import { EVENT_TYPES } from "../event-bus.ts";
 import { normalizeProjectId } from "../../memory/project-scope.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING, requireLiveSettings, SettingsWiringMissingError } from "../settings-wiring.ts";
 import { stripTagsForDisplay } from "../../memory/tag-extractor.ts";
 import {
   parseClientMetadata,
@@ -256,8 +259,15 @@ export function registerMemoriesCrudRoutes(app: Hono, deps: MemoryApiDeps): void
 
     // settings snapshot 한 번 — extractor 슬롯(immediate 판정) + regex 토글 + 청크
     // 한도를 같은 호출 시점 값으로 읽는다(구조분해 금지 — deps.getSettings 동적 lookup).
-    const settings = deps.getSettings?.();
-    const extractorSlot = settings?.llm.extractor;
+    // 배선이 없으면 extractor.aiRecords.decompose 를 모르므로 아무것도 쓰기 전에 503(Bx1).
+    let settings;
+    try {
+      settings = requireLiveSettings(deps.getSettings, AI_RECORDS_DECOMPOSE_SETTING);
+    } catch (e) {
+      if (e instanceof SettingsWiringMissingError) return err(c, 503, e.message);
+      throw e;
+    }
+    const extractorSlot = settings.llm.extractor;
 
     let saveResult;
     try {
@@ -279,27 +289,29 @@ export function registerMemoriesCrudRoutes(app: Hono, deps: MemoryApiDeps): void
         // (title/tags/protectUntil)은 saveTextInput 이 뒤에 둬 우선한다.
         extraMetadata: metadata,
         projectId,
-        chunking: settings?.chunking
-          ? {
-              tokenCap: settings.chunking.tokenCap,
-              minChunkTokens: settings.chunking.minChunkTokens,
-            }
-          : undefined,
+        chunking: {
+          tokenCap: settings.chunking.tokenCap,
+          minChunkTokens: settings.chunking.minChunkTokens,
+        },
         // immediate 추출 — extractor·settings 동적 lookup. saveTextInput 안에서
         // wantsImmediate(짧은 글 + enabled + mode='immediate') 판정 후에만 가동.
         extractor: deps.extractor,
         extractorSettings: extractorSlot,
         // regex Level 0 atomic — 토글 + regexL0 동적 lookup. 둘 다 만족 시에만 가동.
         regexL0: deps.regexL0,
-        regexEnabled: settings?.extractor?.regex?.enabled === true,
+        regexEnabled: settings.extractor.regex.enabled === true,
+        // 2026-12-08 단계 B 설계 2.4·2.5 — AI 기록 분해 설정과 저장 종류(POST /memories = memo).
+        aiRecordsDecompose: settings.extractor.aiRecords.decompose === true,
+        inputKind: "memo",
+        // 2026-12-08 단계 C 16.7.5 (C-3b) — 저장 뒤 문장 단위 충돌 검사 대기열. deps.conflictScan 동적 lookup.
+        conflictScan: deps.conflictScan,
         // 태그 wiring 입력 시점 이동(T2) — 태그 개념 노드 신규 작성 신호 통로.
         // deps.autoCleanupTrigger 동적 lookup(구조분해 금지). 미주입이면 no-op.
         trigger: deps.autoCleanupTrigger,
-        // T15(결정 D-C) — 저장 관문 토글. 미주입(getSettings 없음)이면 관문이
-        // 비밀값 검사를 가동한다(fail-safe).
-        writeGuard: settings?.writeGuard,
-        // T16(결정 D-A) — 유사-중복 검사 설정. 미주입이면 검사가 가동(fail-safe).
-        duplicateCheck: settings?.writeGuard?.duplicateCheck,
+        // T15(결정 D-C) — 저장 관문 토글.
+        writeGuard: settings.writeGuard,
+        // T16(결정 D-A) — 유사-중복 검사 설정.
+        duplicateCheck: settings.writeGuard.duplicateCheck,
         // force=true 면 "비슷한 기억이 있는 걸 알고도 따로 남긴다"는 명시 선택 —
         // 중복 검사만 건너뛴다(비밀값 관문·sanitize 는 못 넘는다).
         force: body.force === true,
@@ -312,6 +324,11 @@ export function registerMemoriesCrudRoutes(app: Hono, deps: MemoryApiDeps): void
         return e.details === undefined
           ? err(c, 400, e.message)
           : c.json({ error: e.message, code: e.code, details: e.details }, 400);
+      }
+      // 2026-12-08 단계 B 설계 5.2 — 같은 sourceEventId 로 다른 본문을 보낸 재전송. 두 번째 글은 저장하지 않고
+      // 옛 결과도 돌려주지 않는다. 그 사건이 든 기억 번호와 sourceEventId 를 싣는다(본문은 싣지 않는다).
+      if (e instanceof SourceEventBodyMismatchError) {
+        return c.json({ code: e.code, error: e.message, ...e.details() }, 409);
       }
       const rejected = secretRejectionResponse(c, e);
       if (rejected) return rejected;

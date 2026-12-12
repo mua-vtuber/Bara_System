@@ -75,6 +75,7 @@ describe("entity-stage3-e2e — 생물>동물>고양이 끝에서 끝 실증 (§
   /** 글 입력 통로 그대로 — extractor·regex 미주입 plain 경로(LLM 단 null). */
   async function ingest(content: string): Promise<number> {
     const args: SaveTextInputArgs = {
+      aiRecordsDecompose: false,
       content,
       source: "dashboard:manual",
       author: "owner",

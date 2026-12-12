@@ -19,6 +19,7 @@ import { MemoryExtractor } from "../extractor.ts";
 import { EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT } from "../extractor-output-limit.ts";
 import { extractionFingerprint } from "./fingerprint.ts";
 import { BackfillAttemptsLedger, type BackfillRetryPolicy } from "./ledger.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const POLICY: BackfillRetryPolicy = { maxAttempts: 2, retryDelayMin: 30, retryMaxDelayMin: 1440 };
 const TIMEOUT_MS = 80;
@@ -64,11 +65,12 @@ function insertMemo(content: string, createdAt = "2026-10-14 09:00:00"): number 
 }
 
 function extractorAt(baseUrl: string, model = MODEL, maxOutputTokens?: number): MemoryExtractor {
-  return new MemoryExtractor(new OllamaClient({ baseUrl, model, timeoutMs: TIMEOUT_MS }), store, embedder, maxOutputTokens === undefined ? {} : { maxOutputTokens });
+  return new MemoryExtractor(new OllamaClient({ baseUrl, model, timeoutMs: TIMEOUT_MS }), store, embedder, { conflictScan: createTestConflictScan(store, embedder), ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }) });
 }
 
 async function tick(extractor: MemoryExtractor, batchSize = 5): Promise<BackfillCycleSummary> {
   const handle = startBackfillScheduler(extractor, store, {
+    aiRecordsDecompose: () => false,
     intervalMs: 60_000, batchSize, logPrefix: LOG_PREFIX, retry: { policy: POLICY }, now: () => clockMs,
   });
   try {

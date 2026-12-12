@@ -2,7 +2,7 @@
  * cleanup-external/stage-map.ts — 정리 외부 표면 stage↔kind 대응 표 단일 출처 (spec 6.2).
  *
  * REST 3표면(후보 조회·제안 등록·무산출 신고)과 MCP 도구가 쓰는 외부 stage 이름
- * (regexStrengthen·personLink·lensDraft·entityRegister)을 내부 원장 stage(regex_strengthen 등)·제안 kind
+ * (regexStrengthen·personLink·lensDraft·entityRegister·conflictResolve·duplicateMerge)을 내부 원장 stage(regex_strengthen 등)·제안 kind
  * (regex_pattern_add 등)·계약 버전으로 잇는다. 세 값이 이 표 하나에서만 나온다 — 라우트가
  * 문자열을 여러 곳에 직접 기재하지 않는다.
  *
@@ -21,6 +21,11 @@ import {
   ENTITY_REGISTER_KIND,
   ENTITY_REGISTER_LEDGER_STAGE,
 } from "../../memory/cleanup-deep-pass/entity-register/constants.ts";
+import {
+  CONFLICT_RESOLVE_LEDGER_STAGE,
+  MEMORY_MERGE_LEDGER_STAGE,
+} from "../../memory/cleanup-deep-pass/conflict-merge-candidate-query.ts";
+import { CONFLICT_RESOLVE_KIND, MEMORY_MERGE_KIND } from "./conflict-merge-payload.ts";
 
 /** 외부 표면이 노출하는 정리 후보 단계 이름(REST·MCP 공통). */
 export const EXTERNAL_CANDIDATE_STAGES = [
@@ -28,6 +33,9 @@ export const EXTERNAL_CANDIDATE_STAGES = [
   "personLink",
   "lensDraft",
   ENTITY_REGISTER_EXTERNAL_STAGE,
+  // 충돌 정리·중복 합치기(2026-12-08 단계 F 설계 5.1).
+  "conflictResolve",
+  "duplicateMerge",
 ] as const;
 
 export type ExternalCandidateStage = (typeof EXTERNAL_CANDIDATE_STAGES)[number];
@@ -63,6 +71,16 @@ const CONTRACTS: Record<ExternalCandidateStage, ExternalStageContract> = {
     ledgerStage: ENTITY_REGISTER_LEDGER_STAGE,
     kind: ENTITY_REGISTER_KIND,
     stageVersion: CLEANUP_STAGE_LLM_LIMITS.entity_register.stageVersion,
+  },
+  conflictResolve: {
+    ledgerStage: CONFLICT_RESOLVE_LEDGER_STAGE,
+    kind: CONFLICT_RESOLVE_KIND,
+    stageVersion: CLEANUP_STAGE_LLM_LIMITS.conflict_resolve.stageVersion,
+  },
+  duplicateMerge: {
+    ledgerStage: MEMORY_MERGE_LEDGER_STAGE,
+    kind: MEMORY_MERGE_KIND,
+    stageVersion: CLEANUP_STAGE_LLM_LIMITS.memory_merge.stageVersion,
   },
 };
 

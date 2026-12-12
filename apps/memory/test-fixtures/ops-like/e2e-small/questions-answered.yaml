@@ -1,0 +1,27 @@
+# 무거운 종단 검사용 작은 문항. 정답이 하나씩 뚜렷하게 갈리도록 서로 먼 주제로 골랐다.
+questions:
+  - id: e1
+    query: 요청 기록 파일을 JSON Lines 형식으로 남기기로 한 결정
+    categories: [kind]
+    paraphrased: false
+    answers: [[s-01]]
+    why: JSON Lines 기록 형식 결정은 s-01 뿐이다.
+  - id: e2
+    query: 커밋 메시지는 어떤 언어로 쓰길 원해?
+    categories: [plain]
+    paraphrased: false
+    answers: [[s-02]]
+    why: 커밋 메시지 선호는 s-02 뿐이다.
+  - id: e3
+    query: 반납 기한이 하루 앞당겨 보이던 시간대 문제
+    categories: [project_scope]
+    scope: 작은상자
+    paraphrased: false
+    answers: [[s-03]]
+    why: 작은상자 범위의 시간대 버그 교훈은 s-03 뿐이다.
+  - id: e4
+    query: 요가 수업 몇 시였지?
+    categories: [plain]
+    paraphrased: false
+    answers: [[sm-01]]
+    why: 요가 수업 메모는 sm-01 뿐이다.

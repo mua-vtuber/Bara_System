@@ -19,6 +19,7 @@
  * "에러는 냈지만 어딘가엔 남았다"가 이 통로들의 실제 위험이기 때문이다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -64,6 +65,7 @@ function buildApp(secretRejection: boolean): Hono {
   const settings = getMemorySettings("/nonexistent-default-wg-bypass-test", "/nonexistent-default-wg-bypass-test.secrets.json");
   settings.writeGuard.secretRejection = secretRejection;
   return buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),

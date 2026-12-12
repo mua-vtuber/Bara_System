@@ -184,6 +184,22 @@ test("replacing a schedule trashes the old node and marks its record reverted", 
   expect(records.activeScheduleForMemo(ctx.memo.nodeId)!.nodeId).toBe(second.scheduleNodeId!);
 }, 120_000);
 
+test("the schedule node follows the memo's project (stage B spec 3.2, ruling R76)", async () => {
+  const projectId = (await store.findOrCreateProject({ name: "가상행성탐사" })).projectId;
+  const content = "탐사선 점검을 3월 9일에 하기로 함";
+  const nodeId = await store.addNode({ content, sourceType: "auto_capture", project_id: projectId });
+  const node = (await store.getNode(nodeId))!;
+  expect(node.projectId).toBe(projectId);
+  const ctx: ApplyContext = { store, records, memo: { nodeId, content, createdAt: node.createdAt }, runId: "run_1", proposalId: null, decidedBy: "auto" };
+  const out = await applyMemoChanges(ctx, { entities: [], schedule: { title: "탐사선 점검", date: "2027-03-09", dateText: "3월 9일", replaceNodeId: null } });
+  expect((await store.getNode(out.scheduleNodeId!))!.projectId).toBe(projectId);
+
+  // 프로젝트 없는 메모의 일정은 프로젝트 없음 그대로.
+  const plain = await memoCtx("점심 약속을 3월 10일로 잡음");
+  const plainOut = await applyMemoChanges(plain, { entities: [], schedule: { title: "점심 약속", date: "2027-03-10", dateText: "3월 10일", replaceNodeId: null } });
+  expect((await store.getNode(plainOut.scheduleNodeId!))!.projectId ?? null).toBeNull();
+}, 120_000);
+
 test("replacing a schedule that is not this memo's active schedule throws and writes nothing", async () => {
   const ctx = await memoCtx("민수가 11월 3일 결혼한다더라");
   const first = await applyMemoChanges(ctx, { entities: [], schedule: { title: "민수 결혼", date: "2026-11-03", dateText: "11월 3일", replaceNodeId: null } });

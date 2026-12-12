@@ -10,6 +10,7 @@
  * api-client.loopback.test.ts 로 옮겼다(WP-B1-20U 설계 17.19 설계 6 M4).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "./test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -27,6 +28,11 @@ import { HybridRetriever } from "./memory/retriever.ts";
 import { ContextAssembler } from "./memory/context-assembler.ts";
 import { buildMemoryApi } from "./server.ts";
 import { MemoryApiClient, MemoryApiError } from "./api-client.ts";
+import { MEMORY_DEFAULTS } from "./settings/memory-schema.ts";
+import type { MemorySettings } from "./settings/memory-settings.ts";
+
+/** 저장 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 let embedder: Bgem3Embedder;
 
@@ -47,7 +53,7 @@ function makeHarness(): Harness {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, getSettings: () => settings });
 
   const server = Bun.serve({ port: 0, fetch: app.fetch });
   const baseUrl = `http://127.0.0.1:${server.port}`;
@@ -66,7 +72,7 @@ function makeHarnessWithStore(): HarnessWithStore {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, getSettings: () => settings });
 
   const server = Bun.serve({ port: 0, fetch: app.fetch });
   const baseUrl = `http://127.0.0.1:${server.port}`;

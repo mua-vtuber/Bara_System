@@ -6,7 +6,8 @@
  * 검증 항목(브리핑 Tests 절):
  *   1. 무관 질의 — AI 경로 0건 회신 + totalFound > 0 (있었지만 관련 없음이 보인다).
  *   2. 정답 있는 질의 — 정답이 하한선을 살아남는다(회수 회귀 0).
- *   3. undefined cosine 통과 — 순수 함수 직접 단언(강도 미관측 ≠ 무관).
+ *   3. 관련도 판정 표(단계 D 설계 6.5) — 순수 함수 직접 단언. 옛 "cosine 을 모르면 통과"는
+ *      기대가 바뀌었다: 이제 `unmeasured` 로 탈락한다(D1b).
  *   4. OFF 토글 — 두 경로 모두 byte 동일.
  *   5. 대시보드 REST 경로 — 토글 ON 이어도 미적용(전체 표시).
  *   6. afterFiltering 숫자 정확성(하한선 탈락분 반영).
@@ -26,6 +27,7 @@
  * 그래서 관측 대상이 raw cosine 이어야 한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -48,7 +50,16 @@ import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import type { RetrievalResult } from "../../memory/retriever.ts";
 import { runSearchPipeline } from "./search-service.ts";
-import { passesResultFloor, applyResultFloor } from "./search-result-floor.ts";
+import {
+  applyRelevanceGate,
+  applyRerankerFloor,
+  describeRerankerFloor,
+  passesRelevanceFloor,
+  resolveRerankerResultFloor,
+} from "./search-result-floor.ts";
+import type { RerankedResult } from "../../memory/reranker.ts";
+import { IMAGE_VEC_COSINE_BASELINE } from "../../memory/search-tuning.ts";
+import { RERANKER_RESULT_FLOORS } from "../../embedding/factory.ts";
 import type { MemoryApiDeps } from "../types.ts";
 
 let embedder: Bgem3Embedder;
@@ -124,6 +135,7 @@ function makeHarness(options?: HarnessOptions): Harness {
     };
   }
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,
@@ -353,46 +365,192 @@ describe("리랭커 절단 + 하한선 — afterFiltering 이 음수가 되지 �
   });
 });
 
-// ── 3. undefined cosine 통과 — 순수 함수 직접 단언 ─────────────────────────
+// ── 3. 관련도 판정 표 — 순수 함수 직접 단언(단계 D 설계 6.5) ─────────────
 
-describe("passesResultFloor — vectorRawCosine 미관측은 통과(강도 미관측 ≠ 무관)", () => {
-  /** 판정에 필요한 최소 형태만 갖춘 데이터 fixture(인터페이스 구현체 아님). */
-  function resultWith(components: Record<string, number>): RetrievalResult {
-    return {
-      node: { id: 1, content: "x" },
-      score: 0.1,
-      sources: ["fts"],
-      components,
-    } as unknown as RetrievalResult;
-  }
+/** 판정에 필요한 최소 형태만 갖춘 데이터 fixture(인터페이스 구현체 아님). */
+function resultWith(
+  components: Record<string, number>,
+  node: { id?: number; content?: string; sourceType?: string } = {},
+): RetrievalResult {
+  return {
+    node: { id: node.id ?? 1, content: node.content ?? "x", sourceType: node.sourceType ?? "conversation" },
+    score: 0.1,
+    sources: ["fts"],
+    components,
+  } as unknown as RetrievalResult;
+}
 
+describe("passesRelevanceFloor — 판정 표 한 줄씩", () => {
   const ABSOLUTE = { mode: "absolute", floor: 0.44 } as const;
 
-  test("vectorRawCosine 칸 자체가 없으면 통과한다", () => {
-    // fts·graph 채널로만 올라온 노드 — vector 채널에 안 떠서 칸이 없다. 이걸
-    // cosine 0 으로 읽으면 정상 결과를 버린다(T19 인계 항목2).
-    expect(passesResultFloor(resultWith({ rrf: 0.3 }), ABSOLUTE)).toBe(true);
+  test("글 노드 cosine >= 하한 → pass (경계값 포함)", () => {
+    expect(passesRelevanceFloor(resultWith({ relevanceCosine: 0.44 }), ABSOLUTE, false)).toBe("pass");
+    expect(passesRelevanceFloor(resultWith({ relevanceCosine: 0.7 }), ABSOLUTE, false)).toBe("pass");
   });
 
-  test("cosine 0 은 실제 관측값이므로 탈락한다(미관측과 구분)", () => {
-    // 0 은 "vector 채널에 떴는데 전혀 안 닮음"이라는 진짜 측정값이다.
-    expect(passesResultFloor(resultWith({ vectorRawCosine: 0 }), ABSOLUTE)).toBe(false);
+  test("글 노드 cosine < 하한 → below", () => {
+    expect(passesRelevanceFloor(resultWith({ relevanceCosine: 0.4399 }), ABSOLUTE, false)).toBe("below");
+    expect(passesRelevanceFloor(resultWith({ relevanceCosine: 0 }), ABSOLUTE, false)).toBe("below");
   });
 
-  test("임계 경계 — floor 정확값은 통과(>=), 바로 아래는 탈락", () => {
-    expect(passesResultFloor(resultWith({ vectorRawCosine: 0.44 }), ABSOLUTE)).toBe(true);
-    expect(passesResultFloor(resultWith({ vectorRawCosine: 0.4399 }), ABSOLUTE)).toBe(false);
+  test("기대가 바뀜: 글 노드인데 cosine 칸이 없으면 통과가 아니라 unmeasured", () => {
+    // 옛 판정은 vectorRawCosine 이 없으면 통과시켰다. 이제 모든 후보가 relevanceCosine 을 받으므로
+    // 칸이 없다는 것은 저장 글 벡터가 없다는 뜻이고, 판정 없이 흘려보내지 않는다.
+    expect(passesRelevanceFloor(resultWith({ rrf: 0.3 }), ABSOLUTE, false)).toBe("unmeasured");
+    // 벡터 통로 값만 있고 relevanceCosine 이 없어도 판정 칸은 relevanceCosine 하나다.
+    expect(passesRelevanceFloor(resultWith({ vectorRawCosine: 0.9 }), ABSOLUTE, false)).toBe("unmeasured");
+  });
+
+  test("식별자 예외면 cosine 과 무관하게 pass", () => {
+    expect(passesRelevanceFloor(resultWith({ relevanceCosine: 0.1 }), ABSOLUTE, true)).toBe("pass");
+    expect(passesRelevanceFloor(resultWith({}), ABSOLUTE, true)).toBe("pass");
+  });
+
+  test("image_asset 은 이미지 cosine 을 이미지 기준선과 견준다", () => {
+    const image = { sourceType: "image_asset" };
+    expect(passesRelevanceFloor(resultWith({ imageVecRawCosine: IMAGE_VEC_COSINE_BASELINE }, image), ABSOLUTE, false)).toBe("pass");
+    expect(passesRelevanceFloor(resultWith({ imageVecRawCosine: IMAGE_VEC_COSINE_BASELINE / 2 }, image), ABSOLUTE, false)).toBe("below");
+    // 이미지는 글 벡터가 없어 relevanceCosine 이 있어도 보지 않는다.
+    expect(passesRelevanceFloor(resultWith({ relevanceCosine: 0.9 }, image), ABSOLUTE, false)).toBe("unmeasured");
   });
 
   test("미구현 방식(baselineMargin)은 조용히 통과시키지 않고 명시적으로 멈춘다", () => {
-    // 게이트가 꺼진 걸 아무도 모르는 상태를 만들지 않는다.
     expect(() =>
-      passesResultFloor(resultWith({ vectorRawCosine: 0.9 }), {
+      passesRelevanceFloor(resultWith({ relevanceCosine: 0.9 }), {
         mode: "baselineMargin",
         baselinePercentile: 50,
         margin: 0.02,
-      }),
+      }, false),
     ).toThrow(/not implemented/);
+  });
+});
+
+describe("applyRelevanceGate — 개수와 식별자 예외", () => {
+  const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+
+  test("below·unmeasured·예외를 따로 센다", () => {
+    const outcome = applyRelevanceGate(
+      [
+        resultWith({ relevanceCosine: 0.6 }, { id: 1 }),
+        resultWith({ relevanceCosine: 0.2 }, { id: 2 }),
+        resultWith({}, { id: 3 }),
+        resultWith({ relevanceCosine: 0.2 }, { id: 4, content: "커밋 5e7b2c19 기록" }),
+        resultWith({}, { id: 5, sourceType: "image_asset" }),
+      ],
+      "5e7b2c19 무슨 커밋이었지",
+      settings,
+      true,
+    );
+    expect(outcome.applied).toBe(true);
+    expect(outcome.kept.map((r) => r.node.id)).toEqual([1, 4]);
+    expect(outcome.droppedBelowFloor).toBe(1);
+    // 글 노드(3)와 이미지 노드(5)는 따로 센다.
+    expect(outcome.droppedUnmeasured).toBe(1);
+    expect(outcome.droppedUnmeasuredImages).toBe(1);
+    expect(outcome.lexicalExemptions).toBe(1);
+  });
+
+  test("이미 하한을 넘는 후보는 식별자가 있어도 예외로 세지 않는다", () => {
+    const outcome = applyRelevanceGate(
+      [resultWith({ relevanceCosine: 0.6 }, { content: "커밋 5e7b2c19 기록" })],
+      "5e7b2c19 무슨 커밋이었지",
+      settings,
+      true,
+    );
+    expect(outcome.kept.length).toBe(1);
+    expect(outcome.lexicalExemptions).toBe(0);
+  });
+
+  test("고유명사 질의는 식별자가 없어 예외 0", () => {
+    const outcome = applyRelevanceGate(
+      [resultWith({ relevanceCosine: 0.2 }, { content: "PostgreSQL 복제본 이야기" })],
+      "PostgreSQL 복제본 몇 대",
+      settings,
+      true,
+    );
+    expect(outcome.kept.length).toBe(0);
+    expect(outcome.lexicalExemptions).toBe(0);
+    expect(outcome.droppedBelowFloor).toBe(1);
+  });
+});
+
+describe("applyRerankerFloor — 리랭커 점수 하한", () => {
+  const FLOOR = { value: 0.01, source: "user-setting" } as const;
+  function reranked(components: Record<string, number>, node: { id: number; content?: string; sourceType?: string }): RerankedResult {
+    return resultWith(components, node) as unknown as RerankedResult;
+  }
+
+  test("하한 아래 글은 빠지고, 이미지·식별자 예외는 면제", () => {
+    const outcome = applyRerankerFloor(
+      [
+        reranked({ rerankerScore: 0.5 }, { id: 1 }),
+        reranked({ rerankerScore: 0.001 }, { id: 2 }),
+        reranked({}, { id: 3, sourceType: "image_asset" }),
+        reranked({ rerankerScore: 0.001 }, { id: 4, content: "mergeQuietHours 를 고쳤다" }),
+        reranked({ rerankerScore: 0.01 }, { id: 5 }),
+      ],
+      "mergeQuietHours 는 어디서 불러?",
+      FLOOR,
+      true,
+    );
+    expect(outcome.kept.map((r) => r.node.id)).toEqual([1, 3, 4, 5]);
+    expect(outcome.dropped).toBe(1);
+    expect(outcome.applied).toBe(true);
+  });
+
+  test("applyFloor 거짓이면 입력 그대로(리랭커 꺼짐·불러오기 실패·대시보드)", () => {
+    const input = [reranked({ rerankerScore: 0.0001 }, { id: 1 })];
+    const outcome = applyRerankerFloor(input, "q", FLOOR, false);
+    expect(outcome.kept).toBe(input);
+    expect(outcome.applied).toBe(false);
+    expect(outcome.dropped).toBe(0);
+  });
+
+  test("채점된 응답에 점수 없는 글 줄이 있으면 노드 번호를 적은 오류", () => {
+    expect(() => applyRerankerFloor([reranked({}, { id: 77 })], "q", FLOOR, true)).toThrow(/node 77/);
+  });
+});
+
+describe("resolveRerankerResultFloor — 리랭커 하한 확정(설계 6.5)", () => {
+  function settingsWith(model: string, rerankerAbsolute: number): MemorySettings {
+    const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+    settings.reranker.model = model;
+    settings.search.resultFloor.rerankerAbsolute = rerankerAbsolute;
+    return settings;
+  }
+
+  test("사용자 값(0~1)이 맵보다 앞선다", () => {
+    expect(resolveRerankerResultFloor(settingsWith(MEMORY_DEFAULTS.reranker.model, 0.003))).toEqual({
+      value: 0.003,
+      source: "user-setting",
+    });
+    expect(resolveRerankerResultFloor(settingsWith("example-org/unregistered-reranker", 0))).toEqual({
+      value: 0,
+      source: "user-setting",
+    });
+  });
+
+  test("-1 이면 등록 모델의 맵 값", () => {
+    expect(resolveRerankerResultFloor(settingsWith(MEMORY_DEFAULTS.reranker.model, -1))).toEqual({
+      value: RERANKER_RESULT_FLOORS[MEMORY_DEFAULTS.reranker.model]!,
+      source: "model-map",
+    });
+  });
+
+  test("미등록 모델 + 사용자 값 없음 → 두 키 이름을 적은 오류", () => {
+    const run = () => resolveRerankerResultFloor(settingsWith("example-org/unregistered-reranker", -1));
+    expect(run).toThrow(/reranker\.model="example-org\/unregistered-reranker"/);
+    expect(run).toThrow(/search\.resultFloor\.rerankerAbsolute/);
+  });
+
+  test("-1 도 0~1 도 아닌 값은 칸 이름을 적은 오류", () => {
+    expect(() => resolveRerankerResultFloor(settingsWith(MEMORY_DEFAULTS.reranker.model, -0.5))).toThrow(
+      /search\.resultFloor\.rerankerAbsolute/,
+    );
+  });
+
+  test("값과 출처를 한 줄로 적는다", () => {
+    expect(describeRerankerFloor({ value: 0.003, source: "user-setting" })).toBe("리랭커 하한 0.003 (사용자 지정)");
   });
 });
 
@@ -526,13 +684,13 @@ describe("적용 위치 — 하한선은 enrich 후처리 *앞*에서 돈다(D-D
   });
 });
 
-// ── 7. applyResultFloor 단위 — 미적용 시 입력 배열 그대로 ──────────────────
+// ── 7. applyRelevanceGate 단위 — 미적용 시 입력 배열 그대로 ─────────────
 
-describe("applyResultFloor — 미적용 갈래는 입력을 그대로 돌려준다", () => {
+describe("applyRelevanceGate — 미적용 갈래는 입력을 그대로 돌려준다", () => {
   const results = [] as RetrievalResult[];
 
   test("플래그 false 면 settings 를 보지도 않고 그대로 통과(참조 동일 + applied=false)", () => {
-    const outcome = applyResultFloor(results, undefined, false);
+    const outcome = applyRelevanceGate(results, "q", undefined, false);
     expect(outcome.kept).toBe(results);
     // applied=false 라야 호출자가 stats.afterFiltering 을 그대로 쓴다(byte 동일).
     expect(outcome.applied).toBe(false);
@@ -544,21 +702,16 @@ describe("applyResultFloor — 미적용 갈래는 입력을 그대로 돌려준
       ...settings.search.resultFloor,
       enabled: false,
     };
-    const outcome = applyResultFloor(results, settings, true);
+    const outcome = applyRelevanceGate(results, "q", settings, true);
     expect(outcome.kept).toBe(results);
     expect(outcome.applied).toBe(false);
   });
 
   test("settings 미주입 + 플래그 true — default ON 으로 동작하고 applied=true", () => {
-    // buildMemoryApi 직호출 등 settings 없는 갈래에서도 AI 경로는 하한선이 산다
+    // buildMemoryApi 직호출 등 settings 없는 갈래에서도 AI 경로는 판정이 산다
     // (스키마 default enabled=true 와 같은 값 — 조용히 꺼지지 않는다).
-    const below = {
-      node: { id: 1 },
-      score: 0.1,
-      sources: ["vector"],
-      components: { vectorRawCosine: 0.2 },
-    } as unknown as RetrievalResult;
-    const outcome = applyResultFloor([below], undefined, true);
+    const below = resultWith({ relevanceCosine: 0.2 });
+    const outcome = applyRelevanceGate([below], "q", undefined, true);
     expect(outcome.kept.length).toBe(0);
     // applied=true 라야 호출자가 생존자 수(0)를 afterFiltering 으로 쓴다 — D-B 신호.
     expect(outcome.applied).toBe(true);

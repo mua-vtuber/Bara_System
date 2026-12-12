@@ -11,7 +11,11 @@ import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../../embedding/bge-m3.ts";
 import { openMemoryDatabase } from "../migrations.ts";
 import { ConceptRepository } from "./concept-repository.ts";
-import { EdgeRepository } from "./edge-repository.ts";
+import {
+  EdgeRepository,
+  GRAPH_HOP1_RELATIONS,
+  GRAPH_HOP2_RELATIONS,
+} from "./edge-repository.ts";
 
 const TEST_PROVENANCE = "system" as const;
 const TEST_SOURCE_NODE_ID = null;
@@ -516,5 +520,95 @@ describe("EdgeRepository — concept_edges 위계 + 공출현", () => {
     const list = await edges.listConceptEdges({ relation: "parent_of" });
     expect(list.length).toBe(1);
     expect(list[0]!.weight).toBeCloseTo(0.9);
+  });
+});
+
+describe("EdgeRepository.getConnectedNodes — 단계별 관계 규칙(작업 D1d, R-c)", () => {
+  let db: Database;
+  let edges: EdgeRepository;
+
+  beforeEach(() => {
+    db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
+    edges = new EdgeRepository(db);
+  });
+  afterEach(() => {
+    db.close();
+  });
+
+  function addNode(content: string): number {
+    db.prepare("INSERT INTO knowledge_nodes (content) VALUES (?)").run(content);
+    return (db.prepare("SELECT last_insert_rowid() AS id").get() as { id: number }).id;
+  }
+
+  async function link(
+    sourceId: number,
+    targetId: number,
+    relation: "related_to" | "links_to" | "parent_of" | "merged_into" | "supersedes" | "contradicts",
+  ): Promise<void> {
+    await edges.addEdge({
+      sourceId,
+      targetId,
+      relation,
+      provenance: "system",
+      sourceNodeId: null,
+      weight: 0.8,
+    });
+  }
+
+  test("상수 두 개가 설계 표와 같다", () => {
+    expect([...GRAPH_HOP1_RELATIONS].sort()).toEqual(
+      ["links_to", "merged_into", "parent_of", "related_to", "supersedes"],
+    );
+    expect([...GRAPH_HOP2_RELATIONS].sort()).toEqual(["links_to", "related_to"]);
+  });
+
+  test("청크 씨앗 → 원본은 들어오고, 형제 청크·contradicts 이웃·두 번째 supersedes 는 안 들어온다", async () => {
+    const original = addNode("원본: 화분 물주기 일정 정리");
+    const chunk1 = addNode("청크 1: 월요일과 목요일에 물을 준다");
+    const chunk2 = addNode("청크 2: 겨울에는 한 번으로 줄인다");
+    const contradicting = addNode("충돌 글: 화분 물은 매일 준다");
+    const related = addNode("관련 글: 베란다 화분 배치");
+    const related2 = addNode("관련 글의 관련 글: 베란다 조명");
+    const originalRelated = addNode("원본의 관련 글: 비료 주는 날");
+    const olderVersion = addNode("원본이 대체한 옛 판");
+
+    await link(original, chunk1, "parent_of");
+    await link(original, chunk2, "parent_of");
+    await link(chunk1, contradicting, "contradicts");
+    await link(chunk1, related, "related_to");
+    await link(related, related2, "links_to");
+    await link(original, originalRelated, "related_to");
+    await link(original, olderVersion, "supersedes");
+
+    const found = (await edges.getConnectedNodes([chunk1], { maxHops: 2, limit: 50 })).map(
+      ([id]) => id,
+    );
+
+    expect(found).toContain(original); // 1단계 parent_of
+    expect(found).toContain(related); // 1단계 related_to
+    expect(found).toContain(related2); // 2단계 links_to
+    expect(found).toContain(originalRelated); // 2단계 related_to
+    expect(found).not.toContain(chunk2); // 2단계 parent_of — 형제 홍수 차단
+    expect(found).not.toContain(contradicting); // contradicts 는 어느 단계에서도 안 따라감
+    expect(found).not.toContain(olderVersion); // 2단계 supersedes 안 따라감
+  });
+
+  test("1단계 supersedes·merged_into 는 따라가고, 목록 밖 관계 값은 따라가지 않는다", async () => {
+    const seed = addNode("새 판: 주간 회의는 화요일");
+    const older = addNode("옛 판: 주간 회의는 월요일");
+    const sentence = addNode("추출 문장: 회의 요일");
+    const legacy = addNode("옛 관계 값으로 이어진 글");
+
+    await link(seed, older, "supersedes");
+    await link(sentence, seed, "merged_into");
+    // 스키마는 relation 칸을 막지 않는다 — 목록 밖 값이 남아 있는 옛 DB 를 흉내 낸다.
+    db.prepare(
+      "INSERT INTO knowledge_edges (source_id, target_id, relation, provenance, weight) VALUES (?, ?, 'tagged_with', 'system', 0.9)",
+    ).run(seed, legacy);
+
+    const found = (await edges.getConnectedNodes([seed], { maxHops: 1, limit: 50 })).map(
+      ([id]) => id,
+    );
+    expect(found.sort((a, b) => a - b)).toEqual([older, sentence].sort((a, b) => a - b));
   });
 });

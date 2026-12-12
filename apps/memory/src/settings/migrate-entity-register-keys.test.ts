@@ -4,6 +4,10 @@ import { ENTITY_REGISTER_BATCH_SIZE_MAX } from "../memory/cleanup-deep-pass/stag
 import { ENTITY_REGISTER_ALLOCATION_SHARE } from "./migrate-entity-register-keys";
 import { deepMergeWithDefaults } from "./memory-settings-merge";
 import { validateStageAllocation } from "../memory/cleanup-deep-pass/cycle-budget.ts";
+import { CLEANUP_STAGE_ALLOCATION_SHARE } from "./memory-defaults";
+
+/** 이어서 도는 충돌 정리·중복 합치기 이관(2026-12-08)이 다섯 칸에 곱하는 값. */
+const CONFLICT_MERGE_KEEP = 1 - 2 * CLEANUP_STAGE_ALLOCATION_SHARE;
 
 function allocationOf(migrated: Record<string, unknown>): Record<string, number> {
   const deep = migrated.cleanupDeepPass as Record<string, unknown>;
@@ -18,7 +22,7 @@ describe("migrateLegacyKeys — entityRegister 배분 이관 (2026-10-10 사용�
     });
     const alloc = allocationOf(migrated);
     for (const key of ["regexStrengthen", "summary", "personLink", "lensDraft", "entityRegister"]) {
-      expect(alloc[key]).toBeCloseTo(0.2, 10);
+      expect(alloc[key]).toBeCloseTo(0.2 * CONFLICT_MERGE_KEEP, 10);
     }
     expect(warnings.some((w) => w.includes("entityRegister"))).toBe(true);
   });
@@ -28,11 +32,11 @@ describe("migrateLegacyKeys — entityRegister 배분 이관 (2026-10-10 사용�
       cleanupDeepPass: { budget: { stageAllocation: { regexStrengthen: 0.1, summary: 0.5, personLink: 0.3, lensDraft: 0.1 } } },
     });
     const alloc = allocationOf(migrated);
-    expect(alloc.regexStrengthen).toBeCloseTo(0.08, 10);
-    expect(alloc.summary).toBeCloseTo(0.4, 10);
-    expect(alloc.personLink).toBeCloseTo(0.24, 10);
-    expect(alloc.lensDraft).toBeCloseTo(0.08, 10);
-    expect(alloc.entityRegister).toBeCloseTo(ENTITY_REGISTER_ALLOCATION_SHARE, 10);
+    expect(alloc.regexStrengthen).toBeCloseTo(0.08 * CONFLICT_MERGE_KEEP, 10);
+    expect(alloc.summary).toBeCloseTo(0.4 * CONFLICT_MERGE_KEEP, 10);
+    expect(alloc.personLink).toBeCloseTo(0.24 * CONFLICT_MERGE_KEEP, 10);
+    expect(alloc.lensDraft).toBeCloseTo(0.08 * CONFLICT_MERGE_KEEP, 10);
+    expect(alloc.entityRegister).toBeCloseTo(ENTITY_REGISTER_ALLOCATION_SHARE * CONFLICT_MERGE_KEEP, 10);
     expect(alloc.summary! / alloc.personLink!).toBeCloseTo(0.5 / 0.3, 10);
     expect(validateStageAllocation(alloc as never)).toEqual({ ok: true });
   });
@@ -44,7 +48,8 @@ describe("migrateLegacyKeys — entityRegister 배분 이관 (2026-10-10 사용�
     const once = migrateLegacyKeys(input).migrated;
     const twice = migrateLegacyKeys(once).migrated;
     expect(allocationOf(twice)).toEqual(allocationOf(once));
-    expect(allocationOf(once).summary).toBe(0.2);
+    // 다섯 칸 파일이라 이 이관은 손대지 않고, 이어서 도는 충돌 정리·중복 합치기 이관만 5/7 을 곱한다.
+    expect(allocationOf(once).summary).toBeCloseTo(0.2 * CONFLICT_MERGE_KEEP, 10);
   });
 
   test("a file without stageAllocation gets nothing here (defaults fill it)", () => {

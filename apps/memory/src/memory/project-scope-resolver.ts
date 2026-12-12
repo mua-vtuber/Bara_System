@@ -237,6 +237,18 @@ export async function projectGroupForWrite(
   store: SqliteMemoryStore,
   target: { kind: "value"; value: string } | { kind: "new_project"; name: string },
 ): Promise<WriteProjectGroup> {
+  return projectGroupForWriteSync(store, target);
+}
+
+/**
+ * projectGroupForWrite 의 동기판(규칙 한 벌, 2026-12-08 단계 F 설계 4.4). 본체가 SQLite 동기 읽기뿐이라 동기 트랜잭션
+ * 안(validateReplacement)에서도 같은 규칙으로 부를 수 있다. 이름·별칭 찾기는 findProjectByNameOrAlias 가 쓰는
+ * entitiesRepo.findByNameOrAlias 의 동기 본체와 같다.
+ */
+export function projectGroupForWriteSync(
+  store: SqliteMemoryStore,
+  target: { kind: "value"; value: string } | { kind: "new_project"; name: string },
+): WriteProjectGroup {
   if (target.kind === "new_project") {
     const name = toNfc(target.name).trim();
     return { projectIds: usedProjectValues(store, storedForms([name])).sort(), label: name, projectName: name, projectId: null };
@@ -251,16 +263,15 @@ export async function projectGroupForWrite(
     projectId: entity.id,
   });
 
-  const byId = await store.entitiesRepo.get(value);
+  const byId = store.entitiesRepo.getSync(value);
   if (byId !== null && byId.typeName === PROJECT_TYPE_NAME) return entityGroup(byId);
-  const lookup = await store.findProjectByNameOrAlias(value);
+  const lookup = store.entitiesRepo.findByNameOrAliasSync(PROJECT_TYPE_NAME, value);
   if (lookup.ambiguous) return { projectIds: [raw], label: raw, projectName: null, projectId: null };
-  if (lookup.project !== null) {
-    const entity = await store.entitiesRepo.get(lookup.project.projectId);
-    if (entity === null || entity.typeName !== PROJECT_TYPE_NAME) {
-      throw new Error(`project-scope-resolver: 프로젝트 ${lookup.project.projectId} 를 다시 읽지 못했습니다`);
+  if (lookup.entity !== null) {
+    if (lookup.entity.typeName !== PROJECT_TYPE_NAME) {
+      throw new Error(`project-scope-resolver: 프로젝트 찾기가 다른 종류(${lookup.entity.typeName})를 돌려줬습니다`);
     }
-    return entityGroup(entity);
+    return entityGroup(lookup.entity);
   }
   return {
     projectIds: unique([raw, ...usedProjectValues(store, storedForms([value]))]),

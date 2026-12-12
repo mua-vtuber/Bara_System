@@ -37,7 +37,7 @@ export interface EntityNameIndex {
   byType: Map<string, NameIndexEntry[]>;
 }
 
-export type ProposeReason = "homonym" | "similar" | "honorific" | "auto_apply_off";
+export type ProposeReason = "homonym" | "similar" | "honorific" | "auto_apply_off" | "auto_check_failed";
 
 export type EntityRegisterOption =
   | { kind: "link_existing"; targetId: string; targetName: string; addAlias: boolean }

@@ -18,6 +18,7 @@
  *  4. 청크가 모두 계보 무효화된 짧은 원문은 한 번 직접 추출되고, 그 뒤에는 다시 후보가 되지 않는다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../db/migrations.ts";
@@ -41,6 +42,7 @@ import { MemoryExtractor } from "./extractor.ts";
 import { HybridRetriever } from "./retriever.ts";
 import { withMemoryMutationLock } from "./shared-memory-mutation-lock.ts";
 import { invalidateSharedMemoryDerivatives } from "./shared-memory-invalidation.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 const AUTHOR = "owner";
 // 문단 하나는 청크 한도(60) 아래, 글 전체는 한도 위 — 문단마다 청크 하나.
@@ -102,7 +104,7 @@ function makeHarness(): Harness {
   });
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: server.url, model: "test-model" }),
-    store, embedder, { duplicateSim: 0.999, minImportance: 0 },
+    store, embedder, { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.999, minImportance: 0 },
   );
   const h = { dir, file, db, store, server, extractor };
   harnesses.push(h);
@@ -119,6 +121,7 @@ function holdWriteLock(h: Harness): { release: () => void } {
 
 async function saveLong(h: Harness): Promise<{ origin: number; chunks: number[] }> {
   const saved = await saveTextInput(h.store, {
+    aiRecordsDecompose: false,
     content: LONG_PARAGRAPHS.join("\n\n"), source: "test", author: AUTHOR, force: true, chunking: CHUNKING,
   });
   expect(saved.chunkNodeIds).toHaveLength(LONG_PARAGRAPHS.length);
@@ -138,6 +141,7 @@ let clockMs = CLOCK_START_MS;
 
 async function runBackfill(h: Harness): Promise<BackfillCycleSummary> {
   const handle = startBackfillScheduler(h.extractor, h.store, {
+    aiRecordsDecompose: () => false,
     intervalMs: 60_000, batchSize: 10, chunking: CHUNKING, retry: TEST_EXTRACTION_BACKFILL_RETRY, now: () => clockMs,
   });
   try {
@@ -172,7 +176,7 @@ async function expectRechunked(h: Harness, origin: number): Promise<number[]> {
   expect((await h.store.getNodesByIds(chunks)).map((node) => node.content).sort())
     .toEqual([...EDITED_LONG_PARAGRAPHS].sort());
   expect((await h.store.getNode(origin))!.metadata).not.toHaveProperty("extracted");
-  expect(h.store.nodeRepo.isBackfillCandidateEligible(origin)).toBe(false);
+  expect(h.store.nodeRepo.isBackfillCandidateEligible(origin, { excludeAiAuthored: false })).toBe(false);
   expect(await candidateIds(h)).toEqual(chunks);
   return chunks;
 }
@@ -188,6 +192,7 @@ describe("재청크 실패로 청크 없이 추출 대기인 긴 원문", () => 
     settings.chunking.tokenCap = CHUNKING.tokenCap!;
     settings.chunking.minChunkTokens = CHUNKING.minChunkTokens!;
     const deps = {
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store: h.store,
       retriever: new HybridRetriever(h.store, embedder),
       assembler: new ContextAssembler(),

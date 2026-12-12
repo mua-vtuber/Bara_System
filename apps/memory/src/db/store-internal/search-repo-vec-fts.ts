@@ -18,6 +18,22 @@ import type { FtsHit, VectorHit } from "./args-types.ts";
 import { sanitizeFtsQuery, sanitizeTrigramQuery } from "./fts.ts";
 import { reciprocalRankFusion } from "../../memory/rrf.ts";
 import { ENTITY_TYPE_METAS } from "./entity-type-registry.ts";
+import { originNodeSql } from "../../memory/derived-node.ts";
+
+/**
+ * 거리가 같은 벡터 후보의 순서를 노드 번호 오름차순으로 고정한다(D1a / 판정 R35 다).
+ * sqlite-vec KNN 질의에는 둘째 정렬 칸을 넣을 수 없어, 질의가 돌려준 k 개 안에서만
+ * JS 로 다시 정렬한다 — k 번째 자리에서 거리가 같은 후보 중 누가 k 안에 드는지는
+ * 이 정렬이 못 정한다(질의가 정한다).
+ */
+function sortByDistanceThenId<T extends { nodeId: number; distance: number }>(hits: T[]): T[] {
+  return hits.sort((a, b) => a.distance - b.distance || a.nodeId - b.nodeId);
+}
+
+/** FTS rank(작을수록 좋음)가 같은 후보의 순서를 노드 번호 오름차순으로 고정한다. */
+function sortByRankThenId(rows: Array<{ rowid: number; rank: number }>): Array<{ rowid: number; rank: number }> {
+  return rows.sort((a, b) => a.rank - b.rank || a.rowid - b.rowid);
+}
 
 // ── Vec0 KNN ──────────────────────────────────────────────────────────
 
@@ -111,60 +127,58 @@ export async function searchByVector(
 export const VEC0_MAX_K = 4096;
 
 /**
- * vec0 KNN — **프로젝트 스코프 한정** 변형 (T16 수정 1회차).
+ * vec0 KNN — **같은 프로젝트 묶음의 원본만** 보는 변형 (T16 수정 1회차 → 2026-12-08 단계 B 설계 3.3).
  *
  * `searchByVectorRaw` 는 코퍼스 전체를 본다. 저장 시 유사-중복 검사(D-A)처럼
  * "같은 프로젝트 안에서만" 견줘야 하는 호출자는 그대로 쓰면 안 된다 — 다른
  * 프로젝트의 기억까지 후보로 잡아, 같은 글을 두 번째 프로젝트에 남기는 것이
  * 막히고 남의 프로젝트 노드 id·본문 발췌가 회신에 실려 나간다(기억 경계 유출).
  *
- * 스코프를 **SQL 안 서브쿼리**로 건다. `allowedIds` 통로로 같은 일을 하려면
- * 호출자가 프로젝트의 노드 id 를 전부 SELECT 해 배열로 만들어 넘겨야 하는데,
- * 그건 프로젝트 크기에 비례하는 낭비이고 4096 조각 루프까지 돈다. 여기서는
- * 바인딩 파라미터 하나로 끝난다(D-D 더 싼 쪽).
+ * 프로젝트는 **값 묶음**으로 받는다(projectIds). 한 프로젝트가 번호(prj_…)와 이름·별칭과 같은 옛
+ * 글자값으로 나뉘어 저장돼 있어서, 값 하나로 거르면 같은 프로젝트의 다른 값으로 저장된 글을 놓친다.
+ * null 은 무소속(project_id IS NULL) 범위다. 빈 묶음은 비교 대상이 없다는 뜻이라 빈 결과를 돌려준다.
  *
- * `project_id` NULL(무소속)도 하나의 스코프다 — SQLite 에서 `= NULL` 은 항상
- * UNKNOWN 이라 `IS NULL` 로 갈라야 한다(addNodeIdempotent 흡수 키와 같은 규칙).
+ * 비교 대상은 **원본만**이다(originNodeSql — 파생물 판정의 한 곳). 청크·정규식 조각·LLM 문장은 원본
+ * 본문의 일부라, 섞으면 원본이 자기 조각에 걸려 거절된다.
+ *
+ * 범위를 **SQL 안 서브쿼리**로 건다. `allowedIds` 통로로 같은 일을 하려면
+ * 호출자가 프로젝트의 노드 id 를 전부 SELECT 해 배열로 만들어 넘겨야 하는데,
+ * 그건 프로젝트 크기에 비례하는 낭비이고 4096 조각 루프까지 돈다.
  *
  * 회수 보장(2026-08-03 본 PC 실측): 외부 프로젝트 노드 80건이 전역 상위를
  * 전부 차지하고 대상 프로젝트 통과 집합이 30건(=|pass| > k)인 상황에서도
  * `k = 1` 질의가 대상 프로젝트의 진짜 유사-중복을 정확히 회수했다. sqlite-vec
- * 가 이 형태에서 IN 제약을 스캔 중에 적용하기 때문이다. 통과 0건이면 빈 결과를
+ * 가 이 형태에서 IN 제약을 스캔 중에 적용하기 때문이다. 여러 값 IN + 원본 조건 꼴도 같은 보장을
+ * search-origins-in-projects.test.ts 가 실측으로 고정한다(2026-12-08). 통과 0건이면 빈 결과를
  * 돌려준다(정직한 "비교 대상 없음" — 무필터로 넓히지 않는다).
  */
-export async function searchByVectorInProject(
+export async function searchOriginsByVectorInProjects(
   db: Database,
   embedder: Embedder,
   queryVec: Float32Array,
   k: number,
-  projectId: string | null,
+  projectIds: readonly string[] | null,
 ): Promise<VectorHit[]> {
   if (k <= 0) return [];
   if (queryVec.length !== embedder.dimension) {
     throw new Error(
-      `searchByVectorInProject dim mismatch: got ${queryVec.length}, expected ${embedder.dimension}`,
+      `searchOriginsByVectorInProjects dim mismatch: got ${queryVec.length}, expected ${embedder.dimension}`,
     );
   }
-  const rows = (
-    projectId === null
-      ? db
-          .query(
-            `SELECT node_id, distance FROM vec_nodes
-               WHERE embedding MATCH ?
-                 AND node_id IN (SELECT id FROM knowledge_nodes WHERE project_id IS NULL)
-                 AND k = ?`,
-          )
-          .all(queryVec, k)
-      : db
-          .query(
-            `SELECT node_id, distance FROM vec_nodes
-               WHERE embedding MATCH ?
-                 AND node_id IN (SELECT id FROM knowledge_nodes WHERE project_id = ?)
-                 AND k = ?`,
-          )
-          .all(queryVec, projectId, k)
-  ) as Array<{ node_id: number; distance: number }>;
-  return rows.map((r) => ({ nodeId: r.node_id, distance: r.distance }));
+  if (projectIds !== null && projectIds.length === 0) return [];
+  const projectCondition = projectIds === null
+    ? "kn.project_id IS NULL"
+    : `kn.project_id IN (${projectIds.map(() => "?").join(", ")})`;
+  const rows = db
+    // dynamic SQL: placeholder count varies, keep prepare()
+    .prepare(
+      `SELECT node_id, distance FROM vec_nodes
+         WHERE embedding MATCH ?
+           AND node_id IN (SELECT kn.id FROM knowledge_nodes kn WHERE ${projectCondition} AND ${originNodeSql("kn")})
+           AND k = ?`,
+    )
+    .all(queryVec, ...(projectIds ?? []), k) as Array<{ node_id: number; distance: number }>;
+  return sortByDistanceThenId(rows.map((r) => ({ nodeId: r.node_id, distance: r.distance })));
 }
 
 /**
@@ -242,8 +256,8 @@ export async function searchByVectorRaw(
     }
     // 조각별 순위를 하나로 합친다 — 거리 오름차순이 통과 집합 전체의 정확한 순위.
     // 조각이 하나면 이미 정렬돼 있어 이 sort 가 순서를 안 바꾼다(안정 정렬).
-    hits.sort((a, b) => a.distance - b.distance);
-    return hits;
+    // 거리가 같으면 노드 번호 오름차순.
+    return sortByDistanceThenId(hits);
   }
   const rows = db
     .query(
@@ -252,7 +266,7 @@ export async function searchByVectorRaw(
          ORDER BY distance LIMIT ?`,
     )
     .all(queryVec, k) as Array<{ node_id: number; distance: number }>;
-  return rows.map((r) => ({ nodeId: r.node_id, distance: r.distance }));
+  return sortByDistanceThenId(rows.map((r) => ({ nodeId: r.node_id, distance: r.distance })));
 }
 
 // ── image_vec KNN (Phase 11b T5) ──────────────────────────────────────
@@ -275,7 +289,7 @@ export async function searchImageVec(
          ORDER BY distance LIMIT ?`,
     )
     .all(queryVec, k) as Array<{ node_id: number; distance: number }>;
-  return rows.map((r) => ({ nodeId: r.node_id, distance: r.distance }));
+  return sortByDistanceThenId(rows.map((r) => ({ nodeId: r.node_id, distance: r.distance })));
 }
 
 export function hasImageVecRows(db: Database): boolean {
@@ -307,7 +321,7 @@ export async function searchByFts(
   // (1) unicode61 본색인 — 2글자 검색어 보호. 현행 정리 규칙 그대로.
   const uniQuery = sanitizeFtsQuery(query);
   const uniRows = uniQuery
-    ? (db
+    ? sortByRankThenId(db
         .query(
           `SELECT rowid, rank FROM knowledge_nodes_fts
              WHERE knowledge_nodes_fts MATCH ? ORDER BY rank LIMIT ?`,
@@ -318,7 +332,7 @@ export async function searchByFts(
   // (2) trigram 보조 색인 — 3글자+ 합성어 부분 매치. 전부 2글자면 빈 쿼리 → 생략.
   const trgmQuery = sanitizeTrigramQuery(query);
   const trgmRows = trgmQuery
-    ? (db
+    ? sortByRankThenId(db
         .query(
           `SELECT rowid, rank FROM knowledge_nodes_trgm
              WHERE knowledge_nodes_trgm MATCH ? ORDER BY rank LIMIT ?`,
@@ -445,11 +459,15 @@ export async function getNodesByConcepts(
     }
   }
 
-  // 정렬: (1) 최강 개념 순위 오름차순(낮을수록 강함), (2) 연결 개념 수 내림차순.
+  // 정렬: (1) 최강 개념 순위 오름차순(낮을수록 강함), (2) 연결 개념 수 내림차순,
+  // (3) 그래도 같으면 노드 번호 오름차순. (3)이 없으면 동점 순서가 위 rows 가 나온 순서,
+  // 즉 `concept_id IN (...)` 를 색인으로 읽은 concept_id 값(무작위 UUID) 순서를 따라
+  // 같은 내용을 저장해도 설치·실행마다 후보 순위가 달라졌다(2026-12-08 결정성 수정).
   return [...nodeStats.entries()]
-    .sort(([, a], [, b]) => {
+    .sort(([idA, a], [idB, b]) => {
       if (a.bestRank !== b.bestRank) return a.bestRank - b.bestRank;
-      return b.matchCount - a.matchCount;
+      if (a.matchCount !== b.matchCount) return b.matchCount - a.matchCount;
+      return idA - idB;
     })
     .slice(0, limit)
     .map(([nodeId]) => nodeId);

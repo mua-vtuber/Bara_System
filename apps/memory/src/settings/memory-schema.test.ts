@@ -98,7 +98,8 @@ describe("MEMORY_SCHEMA — Phase 5.7.3 W1 — 6 그룹 구성", () => {
     // 옛 5.7.1 cron extractor 그룹은 llm.extractor.backfill 로 흡수됨.
     // Phase 6a T10 — `extractor` 는 신규 정규식 Level 0 그룹 (regex sub-object 만).
     const schemaExtractor = MEMORY_SCHEMA.properties.extractor;
-    expect(Object.keys(schemaExtractor.properties)).toEqual(["regex"]);
+    // 2026-12-08 단계 B 설계 2.4 — AI 기록 분해 설정(aiRecords)이 regex 옆에 더해졌다.
+    expect(Object.keys(schemaExtractor.properties)).toEqual(["regex", "aiRecords"]);
     // 옛 cron 칸 (backfillBatchSize 등) 잔존 0.
     expect(
       (schemaExtractor.properties as Record<string, unknown>).backfillBatchSize,
@@ -107,7 +108,7 @@ describe("MEMORY_SCHEMA — Phase 5.7.3 W1 — 6 그룹 구성", () => {
       string,
       unknown
     >;
-    expect(Object.keys(defaultsExtractor)).toEqual(["regex"]);
+    expect(Object.keys(defaultsExtractor)).toEqual(["regex", "aiRecords"]);
   });
 
   test("옛 evolver 그룹 잔존 0 (Phase 5.7.3 W1 — autoCleanup + trashManagement 분리)", () => {
@@ -172,6 +173,22 @@ describe("MEMORY_SCHEMA — 묶음별 칸 정합", () => {
     ).toBe(90);
   });
 
+  test("search.conflictMode 는 flag/hide enum + 기본 flag + select 위젯 + 필수 아님", () => {
+    const field = MEMORY_SCHEMA.properties.search.properties.conflictMode as {
+      type: string;
+      title: string;
+      enum: readonly string[];
+      default: string;
+      "x-ui": unknown;
+    };
+    expect(field.type).toBe("string");
+    expect(field.title).toBe("충돌 후보 처리 방식");
+    expect([...field.enum]).toEqual(["flag", "hide"]);
+    expect(field.default).toBe("flag");
+    expect(field["x-ui"]).toEqual({ widget: "select" });
+    expect(MEMORY_SCHEMA.properties.search.required as readonly string[]).not.toContain("conflictMode");
+  });
+
   test("db.embeddingModel 은 enum + 디폴트 bge-m3 (2026-06-01 정식 전환)", () => {
     const field = MEMORY_SCHEMA.properties.db.properties.embeddingModel as {
       enum?: readonly string[];
@@ -183,13 +200,14 @@ describe("MEMORY_SCHEMA — 묶음별 칸 정합", () => {
     expect(field.default).toBe("bge-m3");
   });
 
-  test("search 묶음 = 10 칸 (mergeSimThreshold + conflictCheckMin + conflictSameMax + mentionBoost + precisionStrengthWeight + baselineFloorMode + baselineVectorCosine + baselineImageVecCosine + resultFloor + indexModeLimit — relatedSimThreshold 거짓 노브 제거 2026-06-07 / resultFloor 신설 T20 결정 D-B / indexModeLimit 신설 T21 spec C)", () => {
+  test("search 묶음 = 11 칸 (mergeSimThreshold + conflictCheckMin + conflictSameMax + conflictMode + mentionBoost + precisionStrengthWeight + baselineFloorMode + baselineVectorCosine + baselineImageVecCosine + resultFloor + indexModeLimit — relatedSimThreshold 거짓 노브 제거 2026-06-07 / resultFloor 신설 T20 결정 D-B / indexModeLimit 신설 T21 spec C)", () => {
     const keys = Object.keys(MEMORY_SCHEMA.properties.search.properties).sort();
     expect(keys).toEqual([
       "baselineFloorMode",
       "baselineImageVecCosine",
       "baselineVectorCosine",
       "conflictCheckMin",
+      "conflictMode",
       "conflictSameMax",
       "indexModeLimit",
       "mentionBoost",
@@ -216,7 +234,7 @@ describe("MEMORY_SCHEMA — 묶음별 칸 정합", () => {
     expect(field.minimum).toBe(1);
   });
 
-  test("resultFloor = sub-object 4 칸 / mode enum + default 'absolute' / absolute 모델 연동 sentinel -1 (T20 결정 D-B)", () => {
+  test("resultFloor = sub-object 5 칸 / mode enum + default 'absolute' / absolute 모델 연동 sentinel -1 (T20 결정 D-B)", () => {
     const floor = MEMORY_SCHEMA.properties.search.properties.resultFloor as {
       type: string;
       properties: Record<string, { default: unknown; enum?: readonly string[] }>;
@@ -227,6 +245,7 @@ describe("MEMORY_SCHEMA — 묶음별 칸 정합", () => {
       "enabled",
       "margin",
       "mode",
+      "rerankerAbsolute",
     ]);
     // default ON — T19 실측(회수 손실 0 + 무관 꼬리 62% 제거)이 가동 전제를 닫았다.
     expect(floor.properties.enabled!.default).toBe(true);
@@ -240,6 +259,8 @@ describe("MEMORY_SCHEMA — 묶음별 칸 정합", () => {
     // 스키마에 0.44 리터럴을 두면 모델 전환 때 factory 와 조용히 어긋난다.
     expect(floor.properties.absolute!.default).toBe(-1);
     expect(floor.properties.margin!.default).toBe(-1);
+    // 리랭커 점수 하한(단계 D 설계 6.5) — -1 = 모델 등록값(factory RERANKER_RESULT_FLOORS), 0~1 = 사용자 지정.
+    expect(floor.properties.rerankerAbsolute!.default).toBe(-1);
   });
 
   test("baselineFloorMode enum ['off','gate','tmm-min'] / default 'gate' — baseline floor D-N2", () => {
@@ -276,12 +297,11 @@ describe("MEMORY_SCHEMA — 묶음별 칸 정합", () => {
     expect(img.maximum).toBe(1);
   });
 
-  test("valueDecay 묶음 = 3 칸 (importanceDecay + recencyHalfLifeDays + importanceHalfLifeDays)", () => {
+  test("valueDecay 묶음 = 2 칸 (recencyHalfLifeDays + importanceHalfLifeDays)", () => {
     const keys = Object.keys(
       MEMORY_SCHEMA.properties.valueDecay.properties,
     ).sort();
     expect(keys).toEqual([
-      "importanceDecay",
       "importanceHalfLifeDays",
       "recencyHalfLifeDays",
     ]);
@@ -420,6 +440,7 @@ describe("MEMORY_SCHEMA — Phase 5.6 W5 + 11b T11: llm 세 슬롯 (extractor + 
       "anthropicApiKey",
       "anthropicModel",
       "backfill",
+      "conflictJudgeAiRecords",
       "enabled",
       "forceJsonFormat",
       "geminiApiKey",
@@ -439,6 +460,17 @@ describe("MEMORY_SCHEMA — Phase 5.6 W5 + 11b T11: llm 세 슬롯 (extractor + 
     ]);
     // required = 기본 둘 + maxOutputTokens(2026-10-15 extractor-output-limit spec 3.1 — 옛 파일은 기본값 병합이 채운다).
     expect([...slot.required]).toEqual(["enabled", "provider", "maxOutputTokens"]);
+  });
+
+  test("llm.extractor.conflictJudgeAiRecords 는 enum ['auto','on','off'] + default 'auto'(2026-12-08 단계 C 16.10.6)", () => {
+    const slot = MEMORY_SCHEMA.properties.llm.properties.extractor as unknown as {
+      properties: Record<string, { enum?: readonly string[]; default: unknown }>;
+      required: readonly string[];
+    };
+    const field = slot.properties.conflictJudgeAiRecords!;
+    expect([...(field.enum as readonly string[])]).toEqual(["auto", "on", "off"]);
+    expect(field.default).toBe("auto");
+    expect(slot.required).not.toContain("conflictJudgeAiRecords");
   });
 
   test("llm.extractor.mode 는 enum ['immediate','backfill'] + default 'backfill'", () => {
@@ -705,7 +737,6 @@ describe("MEMORY_SCHEMA — Phase 5.7.1 W1: 한글 풀어쓴 title 정합", () =
       string,
       { title: string }
     >;
-    expect(vd.importanceDecay!.title).toBe("중요도 시간 감쇠 계수");
     expect(vd.recencyHalfLifeDays!.title).toBe("최근성 반감기 (일)");
     expect(vd.importanceHalfLifeDays!.title).toBe("중요도 반감기 (일)");
   });
@@ -911,6 +942,15 @@ describe("MEMORY_SCHEMA — Phase 6a T10: extractor.regex 그룹", () => {
   });
 });
 
+describe("MEMORY_SCHEMA — 2026-12-08 단계 B 설계 2.4: extractor.aiRecords", () => {
+  test("extractor.aiRecords.decompose 기본 false", () => {
+    const aiRecords = MEMORY_SCHEMA.properties.extractor.properties.aiRecords;
+    expect(aiRecords.properties.decompose.type).toBe("boolean");
+    expect(aiRecords.properties.decompose.default).toBe(false);
+    expect(MEMORY_DEFAULTS.extractor.aiRecords.decompose).toBe(false);
+  });
+});
+
 describe("MEMORY_SCHEMA — Phase 11a T4: images 그룹", () => {
   test("images 그룹 = 9 칸 (preserveMode / passthroughMaxMb / passthroughMaxPx / animatedPassthroughMaxMb / searchCopyMaxPx / searchCopyFormat / previewMaxPx / searchSimilarityBoost / autoConceptLink — image-search-foundation Task 7)", () => {
     const keys = Object.keys(
@@ -1099,13 +1139,12 @@ describe("MEMORY_SCHEMA — required 묶음별", () => {
     const expectations: Record<string, string[]> = {
       db: ["path"],
       llm: ["extractor", "cleanup", "vision"],
-      extractor: ["regex"],
+      extractor: ["regex", "aiRecords"],
       cleanupDeepPass: ["regexStrengthen", "summary"],
       autoCleanup: ["enabled"],
       trashManagement: ["enabled"],
       search: ["mergeSimThreshold", "conflictCheckMin", "conflictSameMax"],
       valueDecay: [
-        "importanceDecay",
         "recencyHalfLifeDays",
         "importanceHalfLifeDays",
       ],

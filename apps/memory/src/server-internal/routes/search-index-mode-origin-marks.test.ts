@@ -12,6 +12,7 @@
  * 옛 "6칸만" 계약을 지키며(있을 때만 칸을 싣는다) 그대로 노출하는지 확인한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../../embedding/bge-m3.ts";
@@ -53,7 +54,7 @@ function makeHarness(): Harness {
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
-  const deps: MemoryApiDeps = { store, retriever, assembler, getSettings: () => settings };
+  const deps: MemoryApiDeps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, getSettings: () => settings };
   return { db, store, deps };
 }
 

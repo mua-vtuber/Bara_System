@@ -8,7 +8,7 @@ import { BACKUP_MARGIN_BYTES } from "./backup.ts";
 import { writeRestoreJournal, type RestoreJournal } from "./restore-journal.ts";
 import { entryId, IMAGE_INDEX_ALLOWANCE, restoreSpaceNeeded, TEXT_INDEX_ALLOWANCE, type RestoreBlocker } from "./restore.ts";
 import { ctx, expectUntouched, fixture, harness, idOf, manifest, MANUAL_NEW, MANUAL_OLD,
-  NOW, PRE_UPDATE, read, rejection, removeScratchRoots, restoreRunning, steps } from "./test-utils/restore-harness.ts";
+  NOW, PRE_UPDATE, read, rejection, removeScratchRoots, restoreRunning, steps, writeArchive } from "./test-utils/restore-harness.ts";
 
 // `backup.restore` with the test-only stand-ins of the core scripts and of the server (`test-utils/restore-harness.ts`):
 // the backup list, the checks before a restore, and one restore run from start to switch, including its failures and
@@ -31,6 +31,21 @@ test("the list holds the settings backups and the finished pre-update backups, n
   // Without the host's backup folder only the pre-update backups are listed.
   const without = harness({ ...f, paths: { ...f.paths, backupDir: undefined } });
   expect((await without.service.list()).entries.map((entry) => entry.name)).toEqual([PRE_UPDATE]);
+});
+
+test("a backup in text format 2 is listed and restored like format 1, and a format the core does not read is not listed", async () => {
+  const f = fixture();
+  const v2 = "bara-backup-20261008-100000", v3 = "bara-backup-20261009-100000";
+  writeArchive(join(f.backupDir, v2), manifest("2026-10-08T01:00:00.000Z", 6, 0, 1, { entityRegisterRecords: 2, entityRegisterIgnores: 1 }, 2));
+  writeArchive(join(f.backupDir, v3), manifest("2026-10-09T01:00:00.000Z", 7, 0, 0, {}, 3));
+  const h = harness(f);
+  const names = (await h.service.list()).entries.map((entry) => entry.name);
+  expect(names).toContain(v2);
+  expect(names).not.toContain(v3);
+  expect((await h.service.list()).entries.find((entry) => entry.name === v2)).toMatchObject({ memories: 6, attachments: 1 });
+  await h.service.restore({ id: await idOf(h, v2) }, ctx());
+  expect(steps(f)).toEqual(expect.arrayContaining(["verify", "restore"]));
+  expect(f.calls().find((call) => call.step === "restore")?.archive).toBe(join(f.backupDir, v2));
 });
 
 test("only a finished install on this PC lists or restores, and nothing runs for any other connection", async () => {

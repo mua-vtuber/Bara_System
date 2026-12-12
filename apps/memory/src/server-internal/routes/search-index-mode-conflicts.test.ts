@@ -14,6 +14,7 @@
  * 싣는다(없으면 칸 자체 생략).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../../embedding/bge-m3.ts";
@@ -55,7 +56,7 @@ function makeHarness(): Harness {
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
-  const deps: MemoryApiDeps = { store, retriever, assembler, getSettings: () => settings };
+  const deps: MemoryApiDeps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, getSettings: () => settings };
   return { db, store, deps };
 }
 
@@ -86,7 +87,7 @@ describe("index 모드 — 열린 충돌 표시는 있을 때만 칸을 싣는�
     const idx = await searchAiPath(h, { query: ANSWERABLE, limit: 20, responseMode: "index" });
     for (const item of idx.results) {
       expect(Object.keys(item).sort()).toEqual(
-        ["date", "entities", "id", "memoryType", "oneLine", "score"].sort(),
+        ["entities", "id", "inputKind", "memoryType", "oneLine", "savedDate", "score"].sort(),
       );
       expect(item).not.toHaveProperty("conflicts");
     }
@@ -107,7 +108,7 @@ describe("index 모드 — 열린 충돌 표시는 있을 때만 칸을 싣는�
     // 6칸 + conflicts 7칸만 — 다른 full 전용 칸은 여전히 없다.
     const item = idx.results.find((r) => r.id === oldId)!;
     expect(Object.keys(item).sort()).toEqual(
-      ["conflicts", "date", "entities", "id", "memoryType", "oneLine", "score"].sort(),
+      ["conflicts", "entities", "id", "inputKind", "memoryType", "oneLine", "savedDate", "score"].sort(),
     );
   });
 

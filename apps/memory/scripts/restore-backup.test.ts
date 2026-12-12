@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { readdirSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { runBackupRound } from "../src/backup/backup-runner.ts";
-import { depsOf, makeEnv } from "../src/backup/backup-test-env.ts";
+import { depsOf, makeEnv, TEST_ASSET_BYTES, TEST_ASSET_NAME } from "../src/backup/backup-test-env.ts";
 import { RestoreError, type RestorePlan } from "../src/backup/restore.ts";
 import { cleanupTempDir, makeWalTempDir } from "../src/db/wal-test-helpers.ts";
 import {
@@ -16,6 +16,7 @@ const PLAN_BARA: RestorePlan = {
   snapshotFile: "bara.sqlite",
   extraFiles: [],
   assetsToRestore: [],
+  corruptAssets: [],
 };
 
 const tempDirs: string[] = [];
@@ -60,7 +61,7 @@ describe("restore-backup preservation output", () => {
       tempDirs.push(e.dir);
       let roundDir: string;
       try {
-        ({ roundDir } = await runBackupRound(depsOf(e)));
+        ({ roundDir } = await runBackupRound(depsOf(e), new AbortController().signal));
       } finally {
         e.db.close();
       }
@@ -94,6 +95,26 @@ describe("restore-backup preservation output", () => {
       }
     });
   }
+});
+
+describe("restore-backup 빠진 첨부 알림(판정 R113 Jx5-2)", () => {
+  test("상해 사본에서 빠진 첨부가 있는 회차를 복원하면 그 파일 이름을 경고로 출력한다", async () => {
+    const e = makeEnv();
+    tempDirs.push(e.dir);
+    writeFileSync(join(e.assetDir, "content", TEST_ASSET_NAME), "z".repeat(TEST_ASSET_BYTES.length));
+    let roundDir: string;
+    try {
+      ({ roundDir } = await runBackupRound(depsOf(e), new AbortController().signal));
+    } finally {
+      e.db.close();
+    }
+    const { dir: dataDir } = makeWalTempDir("bara-restore-cli-corrupt-");
+    tempDirs.push(dataDir);
+    const result = await runRestoreCli(roundDir, dataDir);
+    if (result.code !== 0) throw new Error(`Restore CLI failed (${result.code}): ${result.stderr}`);
+    expect(result.stdout).toContain("[restore] 복원 완료 — 파일");
+    expect(result.stdout).toContain(`첨부 1개가 상해 사본에서 빠진 채 만들어져 복원하지 못했다: ${TEST_ASSET_NAME}`);
+  });
 });
 
 describe("restore-backup target resolution", () => {

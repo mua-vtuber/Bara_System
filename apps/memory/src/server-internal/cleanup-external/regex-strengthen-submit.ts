@@ -30,6 +30,7 @@ import {
   type HarnessReason,
   type ProposedPattern,
 } from "../../memory/cleanup-deep-pass/regex-strengthen-harness.ts";
+import { cleanupEligibleProposalSql } from "../../memory/cleanup-deep-pass/proposal-eligibility.ts";
 import { recordStageSuccess } from "../../memory/cleanup-deep-pass/stage-results-ledger.ts";
 import type { Database } from "bun:sqlite";
 import type { MemoryApiDeps } from "../types.ts";
@@ -68,10 +69,16 @@ export function checkRegexSubmitPayload(payload: Record<string, unknown>): { ok:
   return { ok: true };
 }
 
-/** 아직 pending 인 regex_pattern_add 제안들의 정규화 패턴 집합(서로 다른 메모 사이 중복 차단). */
+/**
+ * 아직 pending 이고 지금 정리 대상인 regex_pattern_add 제안들의 정규화 패턴 집합(서로 다른 메모 사이 중복 차단).
+ * 정리 제외 메모의 숨은 대기 제안은 목록에서 보이지 않으므로 중복 근거로도 읽지 않는다(2026-11-13 숨김 규칙).
+ */
 function pendingRegexPatternKeys(db: Database): Set<string> {
   const rows = db
-    .prepare("SELECT payload_json FROM cleanup_proposals WHERE kind = ? AND status = 'pending'")
+    .prepare(
+      `SELECT cp.payload_json FROM cleanup_proposals cp
+       WHERE cp.kind = ? AND cp.status = 'pending' AND ${cleanupEligibleProposalSql("cp")}`,
+    )
     .all(REGEX_PATTERN_ADD_KIND) as { payload_json: string }[];
   const keys = new Set<string>();
   for (const row of rows) {

@@ -14,10 +14,11 @@ import type { MemoryApiDeps } from "../types.ts";
 import { err } from "../http-helpers.ts";
 import { EVENT_TYPES } from "../event-bus.ts";
 import { saveTextInput } from "../save-input.ts";
+import { saveResponseConflictReport } from "../save-input-conflicts.ts";
 import { notifyMemoSaved } from "../memo-saved-cleanup.ts";
 import { readSharedMemory } from "../../memory/shared-memory-contract.ts";
 import { sourceMessageMarkers } from "../../memory/node-sources/source-ref.ts";
-import { secretRejectionResponse } from "../write-guard/write-guard-http.ts";
+import { duplicateRejectionResponse, secretRejectionResponse } from "../write-guard/write-guard-http.ts";
 import {
   collectGlobFields,
   applyGlobFields,
@@ -31,6 +32,7 @@ import {
   kindColumnKeys,
   type IngestParsedInput,
 } from "./ingest-helpers.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING, requireLiveSettings, SettingsWiringMissingError } from "../settings-wiring.ts";
 
 export async function handleTextIngest(
   c: Context,
@@ -38,14 +40,21 @@ export async function handleTextIngest(
   store: MemoryApiDeps["store"],
   input: IngestParsedInput,
 ) {
-  const { body, data, source, author, userId, hashtags, projectId, capture, sourceMessage } = input;
+  const { body, data, source, author, userId, hashtags, projectId, capture, sourceMessage, force } = input;
   // WP-B1-20U 설계 17.8 — 글 갈래(파일 이름 없는 글)는 메시지의 글 자체라 출처는 첨부 id 없는 글 행이다. 첨부 id 를
   // 받으면 조용히 버리게 되므로 저장 전에 400 으로 알린다.
   if (sourceMessage?.attachmentId !== undefined) {
     return err(c, 400, "sourceMessage.attachmentId is only valid for file or image inputs (content.originalName or an image mimeType)");
   }
 
-  const settingsForText = deps.getSettings?.();
+  // 배선이 없으면 extractor.aiRecords.decompose 를 모르므로 아무것도 쓰기 전에 503(Bx1).
+  let settingsForText;
+  try {
+    settingsForText = requireLiveSettings(deps.getSettings, AI_RECORDS_DECOMPOSE_SETTING);
+  } catch (e) {
+    if (e instanceof SettingsWiringMissingError) return err(c, 503, e.message);
+    throw e;
+  }
   try {
     const saveResult = await saveTextInput(store, {
       content: data,
@@ -62,29 +71,34 @@ export async function handleTextIngest(
       },
       hashtags,
       projectId,
-      // chunking 슬롯 방어적 확인 — Task 2 관측(슬롯 부분 복원 누락)에 대비해
-      // 슬롯이 없으면 undefined 를 넘겨 chunkDocument default(tokenCap 2000)로 둔다.
-      chunking: settingsForText?.chunking
-        ? {
-            tokenCap: settingsForText.chunking.tokenCap,
-            minChunkTokens: settingsForText.chunking.minChunkTokens,
-          }
-        : undefined,
+      chunking: {
+        tokenCap: settingsForText.chunking.tokenCap,
+        minChunkTokens: settingsForText.chunking.minChunkTokens,
+      },
       // Task 5 — 짧은 글 immediate 추출. extractor·settings 둘 다 동적 lookup
       // (구조분해 금지 — deps.extractor 는 createMemoryApi 가 나중에 채울 수 있다).
       // saveTextInput 안에서 wantsImmediate 판정(짧은 글 + enabled + mode='immediate')
       // 후에만 가동 — extractor 미가용·긴 글·backfill mode 면 원본 보존(graceful).
       extractor: deps.extractor,
-      extractorSettings: settingsForText?.llm?.extractor,
+      extractorSettings: settingsForText.llm.extractor,
       // Task 6 — regex Level 0 atomic. /memories 글과 같은 규칙으로 대시보드 글도
       // regex atomic 을 받는다(D1 통로 통합). 토글·regexL0 둘 다 동적 lookup.
       regexL0: deps.regexL0,
-      regexEnabled: settingsForText?.extractor?.regex?.enabled === true,
+      regexEnabled: settingsForText.extractor.regex.enabled === true,
+      // 2026-12-08 단계 B 설계 2.4·2.5 — AI 기록 분해 설정(호출 시점 최신)과 저장 종류(글 = memo).
+      aiRecordsDecompose: settingsForText.extractor.aiRecords.decompose === true,
+      inputKind: "memo",
       // 태그 wiring 입력 시점 이동(T2) — 태그 개념 노드 신규 작성 신호 통로.
       // deps.autoCleanupTrigger 동적 lookup(구조분해 금지). 미주입이면 no-op.
       trigger: deps.autoCleanupTrigger,
-      // T15(결정 D-C) — 저장 관문 토글. 미주입이면 관문이 가동(fail-safe).
-      writeGuard: settingsForText?.writeGuard,
+      // T15(결정 D-C) — 저장 관문 토글.
+      writeGuard: settingsForText.writeGuard,
+      // 2026-12-08 단계 B 설계 5.3 — 유사 중복 검사(POST /memories 와 같은 설정·같은 force 뜻). 설정은 위에서 읽은
+      // 같은 사본에서 읽는다. force 는 이 검사만 건너뛴다(비밀값 관문은 못 넘는다).
+      duplicateCheck: settingsForText.writeGuard.duplicateCheck,
+      force,
+      // 2026-12-08 단계 C 16.7.5·16.9.5 (C-3b) — 저장 뒤 충돌 검사 대기열. deps.conflictScan 동적 lookup(구조분해 금지).
+      conflictScan: deps.conflictScan,
     });
     if (saveResult.kind === "entity_patch") {
       deps.autoCleanupTrigger?.emit("external-sdk-write");
@@ -238,6 +252,10 @@ export async function handleTextIngest(
         // P0-A 입력 멱등성 — 정확-중복 재사용 여부(같은 글 재입력 시 true, originNodeId
         // 는 기존 노드 id). 이미지 자산 갈래가 노출하는 cacheHit 선례 정합(spec §5.1).
         cacheHit: saveResult.cacheHit,
+        // 2026-12-08 단계 C 4.5 — 저장 경고(충돌 검사 실패 conflict check failed 등)가 있을 때만 싣는다.
+        ...(saveResult.warnings.length > 0 ? { warnings: saveResult.warnings } : {}),
+        // 저장 직후 원본 충돌 검사 결과 세 칸(conflictCheck·conflictCandidates·conflictCandidateTotal).
+        ...saveResponseConflictReport(store, saveResult, originNodeId),
       },
       201,
     );
@@ -249,6 +267,13 @@ export async function handleTextIngest(
       // error after dispatch (where auto-rePOST would risk a duplicate).
       rejected.headers.set("X-Ingest-Retryable", "true");
       return rejected;
+    }
+    // 2026-12-08 단계 B 설계 5.3 — 유사 중복 거절은 쓰기 전에 난다(saveTextInput 의 중복 관문이 저장 앞). POST /memories
+    // 와 같은 409 본문({code:"DUPLICATE", message, details})을 내고, 쓰기 전 거절이라 재전송 가능 표시를 단다.
+    const duplicate = duplicateRejectionResponse(c, e);
+    if (duplicate) {
+      duplicate.headers.set("X-Ingest-Retryable", "true");
+      return duplicate;
     }
     const msg = e instanceof Error ? e.message : String(e);
     return err(c, 500, `글 저장 실패: ${msg}`);

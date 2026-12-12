@@ -1,16 +1,16 @@
 /**
  * retrieve-assemble — retrieve() 노드별 점수 조립 순수 함수(L7 분해).
  *
- * retrieve() step 9 루프가 노드마다 돌던 점수 조립(출처 boost·BM25 blend·정밀 강도·
- * 장소 가산·recency/importance/mention/supersede 결합)을 순수 함수로 떼어냈다. 입력은
- * 노드별 raw 신호 + 가중치 const 한 묶음, 출력은 finalScore 와 component 점수다. 부작용
- * 없음(store·DB 접근 0). retrieve() 가 노드마다 이 함수를 부르고 그 결과로 RetrievalResult
- * 를 조립한다.
+ * retrieve() step 9 가 노드마다 하는 점수 조립(출처 boost·BM25 blend·정밀 강도·
+ * 장소 가산·recency/importance/mention/supersede 결합)을 순수 함수로 떼어냈다. 부작용
+ * 없음(store·DB 접근 0).
  *
- * 동작 보존(behavior-preserving): 식·결합 순서·분기(placeScore 두 갈래)는 옛 루프와 byte
- * 동일하다. IEEE754 결합 순서를 바꾸지 않으려 placeBonus 유무 두 갈래를 그대로 유지한다.
- * RRF 점수식 코어(rrf.ts·scoring.ts·search-tuning.ts·calibration.ts·reranker.ts·
- * retrieve-channels.ts)는 한 글자도 안 건드린다 — 이 함수는 이미 계산된 값을 결합만 한다.
+ * D2(순위 눈금, 설계 10.2) 부터 세 단계다:
+ *   1. assembleRelevance  — 노드별 관련도 항(RRF 항 + 벡터 정밀 항).
+ *   2. scaleRelevance     — 그 질의 후보 중 관련도 최댓값으로 나눠 0~1 로.
+ *   3. assembleFinalScore — 나눈 관련도 + 최근성·중요도·재언급(·장소) 가산, 옛판 벌점.
+ * 관련도 항의 폭이 질의마다 달라 최근성·중요도 항(0~0.1)과 같은 크기가 되면 오래 안 본
+ * 관련 글이 방금 본 덜 관련된 글에 밀렸다. 가중치 값은 하나도 바꾸지 않았다.
  */
 
 import {
@@ -21,6 +21,23 @@ import {
   PLACE_SOFT_BOOST_WEIGHT,
   PLACE_SOFT_BOOST_CAP,
 } from "./retrieve-constants.ts";
+
+/** scaleRelevance 가 돌려주는 관련도의 최댓값(질의 최댓값으로 나눈 값이라 1). */
+const SCALED_RELEVANCE_MAX = 1;
+
+/**
+ * 검색기 최종 점수(assembleFinalScore 의 finalScore)가 가질 수 있는 이론상 최댓값(D2 / 판정 R90).
+ * 나눈 관련도 1 + 최근성·유효 중요도 각 1 에 가중치를 곱한 값 + 재언급 가산 상한 + 장소 가산 상한
+ * (장소 점수 최대 1). 옛판 벌점은 1 이하로 곱해지므로 최댓값을 늘리지 않는다. 검색기 점수를
+ * 0~1 로 맞춰 다른 점수와 섞는 곳(대시보드 그래프 검색 등)이 이 값으로 나눈다 — 가중치 상수에서
+ * 계산하므로 가중치가 바뀌면 함께 바뀐다.
+ */
+export const RETRIEVAL_SCORE_MAX =
+  SCALED_RELEVANCE_MAX +
+  W_RECENCY +
+  W_IMPORTANCE +
+  MENTION_BOOST_CAP +
+  Math.min(PLACE_SOFT_BOOST_CAP, PLACE_SOFT_BOOST_WEIGHT);
 
 /** 정밀 강도 결합 방식(설계 §4.2 D-N1). retrieve-config 의 effectivePrecisionMode 값. */
 export type PrecisionMode = "max" | "sum" | "weighted-rrf";
@@ -73,6 +90,14 @@ export interface NodeScoreInputs {
   placeScore: number | undefined;
 }
 
+/** 한 노드의 관련도 항(설계 10.2). relevance = blendedRrf + precisionStrengthScore. */
+export interface RelevanceParts {
+  boostedRrf: number;
+  blendedRrf: number;
+  precisionStrengthScore: number;
+  relevance: number;
+}
+
 /** 한 노드 점수 조립 결과 — retrieve() 가 RetrievalResult.components 로 옮겨 담는다. */
 export interface NodeScoreResult {
   finalScore: number;
@@ -80,26 +105,21 @@ export interface NodeScoreResult {
   mentionBoost: number;
   supersedePenalty: number;
   precisionStrengthScore: number;
+  /** 나누기 전 관련도 합(RRF 항 + 벡터 정밀 항). */
+  relevance: number;
+  /** 그 질의 후보 중 최댓값으로 나눈 관련도(0~1). */
+  relevanceScaled: number;
 }
 
 /**
- * 한 노드의 finalScore 와 component 점수를 조립한다(retrieve() step 9 루프 본체 byte 동일).
+ * 1단계 — 한 노드의 관련도 항을 만든다(질의 안 다른 후보와 무관).
  *
- * 절차(옛 루프와 식·순서 동일):
  *   boostedRrf = rrfScore + Σ(채널 기여 × (boost - 1))
  *   blendedRrf = rrfBlendWeight × boostedRrf + bm25CrossWeight × bm25Cross
  *   precisionStrength = max/sum/weighted-rrf(calVec, calImg) × λ
- *   blended = blendedRrf + precisionStrength + W_RECENCY·recency + W_IMPORTANCE·importance
- *             + mentionBoost (+ placeBonus, placeScore 지정 시에만)
- *   finalScore = blended × supersedePenalty
+ *   relevance = blendedRrf + precisionStrength
  */
-export function assembleNodeScore(inputs: NodeScoreInputs): NodeScoreResult {
-  const mentionBoost = Math.min(
-    MENTION_BOOST_CAP,
-    inputs.mentionBoostPerCount * inputs.mentionCount,
-  );
-  const supersedePenalty = inputs.isSuperseded ? SUPERSEDE_PENALTY : 1.0;
-
+export function assembleRelevance(inputs: NodeScoreInputs): RelevanceParts {
   const boostedRrf =
     inputs.rrfScore +
     inputs.bm25Contrib * (inputs.effectiveBm25Boost - 1) +
@@ -126,6 +146,42 @@ export function assembleNodeScore(inputs: NodeScoreInputs): NodeScoreResult {
   const precisionStrengthScore =
     inputs.effectivePrecisionWeight * precisionStrength;
 
+  return {
+    boostedRrf,
+    blendedRrf,
+    precisionStrengthScore,
+    relevance: blendedRrf + precisionStrengthScore,
+  };
+}
+
+/**
+ * 2단계 — 관련도를 그 질의 후보 중 최댓값으로 나눠 0~1 로 맞춘다(RELEVANCE_SCALE_MODE
+ * "query-max"). 최댓값이 0 이하면 나누지 않고 0(모든 관련도가 0 인 질의 — 순서는 나머지
+ * 항과 노드 번호가 정한다).
+ */
+export function scaleRelevance(relevance: number, maxRelevance: number): number {
+  if (maxRelevance <= 0) return 0;
+  return relevance / maxRelevance;
+}
+
+/**
+ * 3단계 — 최종 점수. 가중치는 D2 전과 같고, 관련도 자리에 나눈 값이 들어갈 뿐이다.
+ *
+ *   blended = scaledRelevance + W_RECENCY·recency + W_IMPORTANCE·importance + mentionBoost
+ *             (+ placeBonus, placeScore 지정 시에만)
+ *   finalScore = blended × supersedePenalty   (옛판 벌점은 나눈 뒤 마지막에 곱한다)
+ */
+export function assembleFinalScore(
+  scaledRelevance: number,
+  inputs: NodeScoreInputs,
+  parts: RelevanceParts,
+): NodeScoreResult {
+  const mentionBoost = Math.min(
+    MENTION_BOOST_CAP,
+    inputs.mentionBoostPerCount * inputs.mentionCount,
+  );
+  const supersedePenalty = inputs.isSuperseded ? SUPERSEDE_PENALTY : 1.0;
+
   // placeScore 지정 유무 두 갈래 — 0 더하기로 IEEE754 결합 순서를 바꾸지 않으려 분기.
   let blended: number;
   if (inputs.placeScore !== undefined) {
@@ -134,16 +190,14 @@ export function assembleNodeScore(inputs: NodeScoreInputs): NodeScoreResult {
       PLACE_SOFT_BOOST_WEIGHT * inputs.placeScore,
     );
     blended =
-      blendedRrf +
-      precisionStrengthScore +
+      scaledRelevance +
       W_RECENCY * inputs.recency +
       W_IMPORTANCE * inputs.effectiveImportance +
       mentionBoost +
       placeBonus;
   } else {
     blended =
-      blendedRrf +
-      precisionStrengthScore +
+      scaledRelevance +
       W_RECENCY * inputs.recency +
       W_IMPORTANCE * inputs.effectiveImportance +
       mentionBoost;
@@ -152,9 +206,11 @@ export function assembleNodeScore(inputs: NodeScoreInputs): NodeScoreResult {
 
   return {
     finalScore,
-    boostedRrf,
+    boostedRrf: parts.boostedRrf,
     mentionBoost,
     supersedePenalty,
-    precisionStrengthScore,
+    precisionStrengthScore: parts.precisionStrengthScore,
+    relevance: parts.relevance,
+    relevanceScaled: scaledRelevance,
   };
 }

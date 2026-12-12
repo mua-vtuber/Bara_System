@@ -42,7 +42,7 @@ test("실제 다운로드 ZIP의 DB 행·설정을 새 위치에 복원하고 �
   const sourceSettings = source.entries["memory-settings.json"]!.slice();
   const target = join(source.dir, "restored");
   expect(planRestore(source.path).snapshotFile).toBe("bara.sqlite");
-  expect(executeRestore(source.path, "unused-mirror", target)).toEqual({ files: 2, assets: 0 });
+  expect(executeRestore(source.path, "unused-mirror", target)).toEqual({ files: 2, assets: 0, corruptAssets: [] });
   const restored = new Database(join(target, "bara.sqlite"), { readonly: true });
   try {
     expect(restored.query("SELECT content FROM knowledge_nodes").get()).toEqual({ content: "백업 검증 글" });
@@ -182,7 +182,7 @@ test("실제 CLI는 서버 정지와 명시 확인 후 ZIP을 새 폴더에 복�
 test("회차의 자산 누락·경로 탈출은 기존 DB를 바꾸기 전에 거부한다", async () => {
   const e = makeEnv();
   dirs.push(e.dir);
-  const { roundDir, manifest } = await runBackupRound(depsOf(e));
+  const { roundDir, manifest } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
   const { dir: target } = makeWalTempDir("bara-round-preflight-");
   dirs.push(target);
@@ -197,7 +197,7 @@ test("회차의 자산 누락·경로 탈출은 기존 DB를 바꾸기 전에 �
 test("자산 대상이 폴더가 아니면 서버 회차도 DB 복사 전에 거부한다", async () => {
   const e = makeEnv();
   dirs.push(e.dir);
-  const { roundDir } = await runBackupRound(depsOf(e));
+  const { roundDir } = await runBackupRound(depsOf(e), new AbortController().signal);
   e.db.close();
   const { dir: target } = makeWalTempDir("bara-round-bad-target-");
   dirs.push(target);

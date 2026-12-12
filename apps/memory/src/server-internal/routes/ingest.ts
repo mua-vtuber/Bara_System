@@ -47,6 +47,10 @@ import { IngestReceipts, INGEST_REQUEST_ID } from "./ingest-receipts.ts";
 import { MCP_ADAPTER_ID_VAR } from "../auth-gate.ts";
 import { parseCapture } from "./capture.ts";
 import { withMemoryWriteActivity } from "../../memory/shared-memory-mutation-lock.ts";
+import { resolveRestAttribution } from "./memories-shared.ts";
+
+/** /ingest 본문에서 작성자 정보가 드는 칸 이름 — 제한 토큰 403 문구가 이 이름을 쓴다. */
+const INGEST_ATTRIBUTION_FIELDS = { author: "attribution.author", userId: "attribution.userId" } as const;
 
 // 외부 import 표면 보존 — originalExt 는 옛 ingest.ts export 였다(ingest.test.ts 참조).
 export { originalExt } from "./ingest-helpers.ts";
@@ -140,10 +144,19 @@ export function registerIngestRoutes(app: Hono, deps: MemoryApiDeps): void {
       contentType === "text" && rawMimeType === "" ? "text/markdown" : rawMimeType;
     const originalName =
       typeof content.originalName === "string" ? content.originalName : "";
-    const author =
-      typeof body.attribution?.author === "string" ? body.attribution.author : "";
-    const userId =
-      typeof body.attribution?.userId === "string" ? body.attribution.userId : "";
+    if (body.force !== undefined && typeof body.force !== "boolean") {
+      return err(c, 400, "force must be a boolean");
+    }
+    // 2026-12-08 단계 B 설계 5.3 — 작성자는 POST /memories 와 같은 규칙(resolveRestAttribution): 게이트 없는 조립과
+    // 전체 권한 토큰(디스코드 봇이 첨부를 올리며 디스코드 사용자 이름을 신고)은 신고 값 그대로, 제한 토큰(펫 등)은
+    // 토큰의 어댑터 id 이고 다른 작성자·사용자 id 를 신고하면 403. 세 갈래(글·이미지·문서)가 모두 이 값을 쓴다.
+    const attribution = resolveRestAttribution(
+      c,
+      { author: body.attribution?.author, metadata: { user_id: body.attribution?.userId } },
+      { pinToToken: false, fields: INGEST_ATTRIBUTION_FIELDS },
+    );
+    if (attribution instanceof Response) return attribution;
+    const { author, userId } = attribution;
     const projectId = normalizeProjectId(body.projectId ?? body.project);
     const classification =
       body.classification &&
@@ -192,6 +205,7 @@ export function registerIngestRoutes(app: Hono, deps: MemoryApiDeps): void {
       assetStore: deps.assetStore,
       attachToNodeId,
       sourceMessage: sourceMessage.value,
+      force: body.force === true,
     };
 
     const claim = typeof body.requestId === "string"

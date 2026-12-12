@@ -16,6 +16,7 @@ import {
   parsePlace,
   parseImageSearch,
   resolveDateRange,
+  parseEnumList,
 } from "./search-params.ts";
 
 describe("parsePolarity", () => {
@@ -114,16 +115,45 @@ describe("parseImageSearch", () => {
 
 describe("resolveDateRange", () => {
   const now = new Date("2026-06-15T00:00:00Z");
-  test("명시 since/until 둘 다 유효 ISO 면 그대로(자동 추출보다 우선)", () => {
-    expect(resolveDateRange("2026-05-01", "2026-05-31", "지난주 일정", now)).toEqual({
-      since: "2026-05-01",
-      until: "2026-05-31",
+  const auto = { autoDateRange: true };
+  test("명시 since/until 둘 다 유효 ISO 면 그대로(자동 추출보다 우선), 출처는 arguments", () => {
+    expect(resolveDateRange("2026-05-01", "2026-05-31", "지난주 일정", now, auto)).toEqual({
+      range: { since: "2026-05-01", until: "2026-05-31" },
+      source: "arguments",
     });
   });
   test("절반 입력(한쪽만)이면 명시 통로 건너뛰고 자동 추출로 — 시간 표현 없으면 undefined", () => {
-    expect(resolveDateRange("2026-05-01", "bad", "그냥 검색어", now)).toBeUndefined();
+    expect(resolveDateRange("2026-05-01", "bad", "그냥 검색어", now, auto)).toBeUndefined();
   });
   test("명시 없고 query 에 시간 표현 없으면 undefined(필터 미적용)", () => {
-    expect(resolveDateRange(undefined, undefined, "커피", now)).toBeUndefined();
+    expect(resolveDateRange(undefined, undefined, "커피", now, auto)).toBeUndefined();
+  });
+  test("명시 없고 query 에 날짜 말이 있으면 query 에서 읽고 출처는 query", () => {
+    const resolved = resolveDateRange(undefined, undefined, "5월 회의", now, auto);
+    expect(resolved?.source).toBe("query");
+    expect(resolved?.range).toEqual({ since: "2026-05-01", until: "2026-05-31" });
+  });
+  test("autoDateRange false 면 query 의 날짜 말을 읽지 않는다", () => {
+    expect(resolveDateRange(undefined, undefined, "5월 회의", now, { autoDateRange: false })).toBeUndefined();
+  });
+  test("autoDateRange false 여도 명시 since/until 은 그대로 적용된다", () => {
+    expect(resolveDateRange("2026-05-01", "2026-05-31", "5월 회의", now, { autoDateRange: false })).toEqual({
+      range: { since: "2026-05-01", until: "2026-05-31" },
+      source: "arguments",
+    });
+  });
+});
+
+describe("parseEnumList", () => {
+  const allowed = ["a", "b", "c"] as const;
+  test("부재는 undefined, 유효 목록은 중복을 뺀 목록", () => {
+    expect(parseEnumList(undefined, allowed)).toBeUndefined();
+    expect(parseEnumList(["a", "b", "a"], allowed)).toEqual(["a", "b"]);
+  });
+  test("비배열·빈 배열·모르는 값은 null(입력 오류)", () => {
+    expect(parseEnumList("a", allowed)).toBeNull();
+    expect(parseEnumList([], allowed)).toBeNull();
+    expect(parseEnumList(["a", "z"], allowed)).toBeNull();
+    expect(parseEnumList([1], allowed)).toBeNull();
   });
 });

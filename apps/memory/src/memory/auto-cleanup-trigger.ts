@@ -49,7 +49,7 @@ export interface AutoCleanupTriggerOptions {
   /** runAutoCleanup 호출 옵션 (valueThreshold 등). 미지정 시 default. */
   cleanupOptions?: AutoCleanupOptions;
   /**
-   * 반복단어 emerge 가 쓰는 store 표면(`getAllNodes` + `findOrCreateConcept`).
+   * 반복단어 emerge 가 쓰는 store 표면(`getAllNodes` + `findOrCreateConceptReportingCreated`).
    * 종료 1회 사이클 안에서 `runAutoCleanup` 뒤에 `emergeRepeatedWords` 를 같이
    * 부른다 — 입력마다 전체 재집계하는 과부하를 피해, 윈도우가 종료될 때 한 번
    * 만 전체 글을 집계해 docCount ≥ 임계 단어를 개념으로 승격한다(spec §4.3·§4.5).
@@ -59,7 +59,7 @@ export interface AutoCleanupTriggerOptions {
   /** emergeRepeatedWords 호출 옵션(threshold·scanLimit 등). 미지정 시 default. */
   emergeOptions?: EmergeRepeatedWordsOptions;
   /**
-   * 그래프 라이브 연출 2d — emerge 가 진짜 개념을 만든/합류시킨 자리에서 부르는
+   * 그래프 라이브 연출 2d — emerge 가 이번 회차에 새로 개념을 만든 자리에서 부르는
    * 콜백. `runOnce` 가 `emergeRepeatedWords` 결과의 `summary.emerged` 를 순회하며
    * 항목마다 한 번 호출한다(승격 0 이면 0 회 — 추론으로 만들지 않는다). 콜백 안에서
    * `eventBus.emit(GRAPH_EMERGE, signal)` 로 흘리도록 `index.ts` 가 배선한다.

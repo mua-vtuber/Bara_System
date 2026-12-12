@@ -2,8 +2,8 @@ import { extOfAssetPath } from '../assets/asset-store.ts';
 import { readFile, readdir, lstat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { COLLECTIONS, ALLOCATORS, INDEX_TABLES, SUPPORTED_SOURCE_SCHEMA_VERSIONS, excludedTablesFor } from './collections.ts';
-import type { PortableManifestV1, PortableRecord, ValidatedArchive } from './format.ts';
+import { INDEX_TABLES, SUPPORTED_SOURCE_SCHEMA_VERSIONS, excludedTablesFor, portableFormatOf, type PortableFormatSpec } from './collections.ts';
+import type { PortableManifest, PortableRecord, ValidatedArchive } from './format.ts';
 import { validateRelationalConstraints } from './validate-sql.ts';
 import { assertPortableScalar } from './format.ts';
 import { archiveFile, assertNoLinks } from './paths.ts';
@@ -53,12 +53,14 @@ function text(value: unknown): asserts value is string {
     throw new Error('Expected string');
   }
 }
-export function validateManifest(value: unknown): PortableManifestV1 {
+/** 1판·2판 manifest 를 그 판의 모음·할당기·제외 목록(collections.ts PORTABLE_FORMATS)으로 검사한다. 모르는 판은 거절. */
+export function validateManifest(value: unknown): PortableManifest {
   const m = object(value, 'manifest');
   exactKeys(m, ['format', 'version', 'archiveId', 'createdAt', 'source', 'collections', 'allocators', 'attachments', 'indexes', 'exclusions'], 'manifest');
-  if (m.format !== 'bara-memory' || m.version !== 1) {
+  if (m.format !== 'bara-memory') {
     throw new Error('Unsupported archive format/version');
   }
+  const format = portableFormatOf(m.version);
   text(m.archiveId);
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(m.archiveId)) {
     throw new Error('Invalid archive ID');
@@ -74,8 +76,8 @@ export function validateManifest(value: unknown): PortableManifestV1 {
     throw new Error('Unsupported source schema version');
   }
   const collections = object(m.collections, 'collections');
-  exactKeys(collections, COLLECTIONS.map(d => d.name), 'collections');
-  for (const d of COLLECTIONS) {
+  exactKeys(collections, format.collections.map(d => d.name), 'collections');
+  for (const d of format.collections) {
     const entry = object(collections[d.name], d.name);
     exactKeys(entry, ['file', 'count', 'sha256'], d.name);
     if (entry.file !== `collections/${d.name}.json`) {
@@ -85,7 +87,7 @@ export function validateManifest(value: unknown): PortableManifestV1 {
     hash(entry.sha256);
   }
   const allocators = object(m.allocators, 'allocators');
-  exactKeys(allocators, Object.keys(ALLOCATORS), 'allocators');
+  exactKeys(allocators, Object.keys(format.allocators), 'allocators');
   for (const v of Object.values(allocators)) {
     text(v);
     if (!decimalPattern.test(v) || BigInt(v) > 9223372036854775807n) {
@@ -122,7 +124,7 @@ export function validateManifest(value: unknown): PortableManifestV1 {
   if (!Array.isArray(m.exclusions)) {
     throw new Error('Invalid exclusions');
   }
-  const expected = [...Object.keys(excludedTablesFor(source.schemaVersion as number)), 'sqlite-internals', 'fts-indexes', 'vector-indexes'];
+  const expected = [...Object.keys(excludedTablesFor(format, source.schemaVersion as number)), 'sqlite-internals', 'fts-indexes', 'vector-indexes'];
   const excluded = new Set<string>();
   for (const v of m.exclusions) {
     const e = object(v, 'exclusion');
@@ -137,11 +139,11 @@ export function validateManifest(value: unknown): PortableManifestV1 {
   if (excluded.size !== expected.length) {
     throw new Error('Missing exclusions');
   }
-  return m as unknown as PortableManifestV1;
+  return m as unknown as PortableManifest;
 }
-export function validatePortableRecords(collections: Record<string, PortableRecord[]>): void {
+export function validatePortableRecords(collections: Record<string, PortableRecord[]>, format: PortableFormatSpec): void {
   const identities = new Map<string, Set<string>>();
-  for (const d of COLLECTIONS) {
+  for (const d of format.collections) {
     const rows = collections[d.name];
     if (!Array.isArray(rows)) {
       throw new Error('Missing collection: ' + d.name);
@@ -171,7 +173,7 @@ export function validatePortableRecords(collections: Record<string, PortableReco
       }
     }
   }
-  for (const d of COLLECTIONS)
+  for (const d of format.collections)
     for (const ref of d.references) {
       const targets = new Set(collections[ref.collection]!.map(r => r[ref.targetField]));
       for (const row of collections[d.name]!) {
@@ -201,7 +203,7 @@ export function validatePortableRecords(collections: Record<string, PortableReco
     if (image.thumbSha256 !== null && !assets.has(image.thumbSha256)) {
       throw new Error('Missing thumbnail asset');
     }
-  validateRelationalConstraints(collections);
+  validateRelationalConstraints(collections, format.collections);
 }
 /** Validate every byte before a restorer can create its target. No models or source database are opened. */
 export async function validatePortableArchive(directory: string): Promise<ValidatedArchive> {
@@ -211,9 +213,10 @@ export async function validatePortableArchive(directory: string): Promise<Valida
   }
   const manifestBytes = await readFile(await archiveFile(root, 'manifest.json'));
   const manifest = validateManifest(decodeJson(manifestBytes, 'manifest'));
+  const format = portableFormatOf(manifest.version);
   const collections: Record<string, PortableRecord[]> = {};
   const files = new Set(['manifest.json']);
-  for (const d of COLLECTIONS) {
+  for (const d of format.collections) {
     const entry = manifest.collections[d.name]!;
     const bytes = await readFile(await archiveFile(root, entry.file));
     if (sha256(bytes) !== entry.sha256) {
@@ -226,8 +229,8 @@ export async function validatePortableArchive(directory: string): Promise<Valida
     collections[d.name] = rows as PortableRecord[];
     files.add(entry.file);
   }
-  validatePortableRecords(collections);
-  for (const [name] of Object.entries(ALLOCATORS)) {
+  validatePortableRecords(collections, format);
+  for (const [name] of Object.entries(format.allocators)) {
     let maximum = 0n;
     for (const row of collections[name]!)
       maximum = maximum > BigInt(row.id as number) ? maximum : BigInt(row.id as number);

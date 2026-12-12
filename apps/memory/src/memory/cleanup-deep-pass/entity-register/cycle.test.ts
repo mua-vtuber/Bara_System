@@ -248,14 +248,15 @@ test("dry run splits like the cycle: instruction tokens per call plus memo token
   expect(out).toEqual({ candidatesFound: 4, estimatedInputTokens: 2 * overhead + memoTokens.reduce((s, t) => s + t, 0) });
 }, 300_000);
 
-test("a name the row gate refuses is counted as skipped with its reason in the stage record", async () => {
+test("a folder word is sent to a proposal before the row gate, so nothing is skipped by the gate", async () => {
   const folder = getTypeSubcategories("work")[0]!;
   const content = `${folder} 을 읽었다`;
-  const memo = await store.addNode({ content, sourceType: "auto_capture" });
+  await store.addNode({ content, sourceType: "auto_capture" });
   const summary = await runEntityRegisterCycle(deps(answering({ [content]: { entities: [{ type: "work", name: folder }], ...none } })));
-  expect(summary).toMatchObject({ skippedByGate: 1, autoApplied: 0, completedNoop: 1 });
-  expect(summary.failureReasons).toEqual([expect.stringContaining(`메모 ${memo}: '${folder}'(work) 등록 안 함`)]);
-  expect(entityRegisterStageRecord(summary).failureReasons).toEqual(summary.failureReasons);
+  // 판정(judge)의 바로 반영 검사가 같은 게이트를 먼저 불러 제안(auto_check_failed)으로 내린다 — 반영 단계 게이트는 뒷받침으로만 남는다.
+  expect(summary).toMatchObject({ skippedByGate: 0, autoApplied: 0, proposalsInserted: 1, failures: 0 });
+  const payload = JSON.parse((db.query("SELECT payload_json AS p FROM cleanup_proposals").get() as { p: string }).p);
+  expect(payload.items[0]).toMatchObject({ name: folder, reason: "auto_check_failed" });
 }, 300_000);
 
 test("a transient executor outcome leaves the memos retryable, not completed", async () => {
@@ -301,7 +302,7 @@ test("a memo with auto and proposed parts: the proposal carries the auto-applied
   expect((db.query("SELECT COUNT(*) AS n FROM cleanup_stage_results").get() as { n: number }).n).toBe(1);
 }, 300_000);
 
-test("gate-refused names do not crowd a real failure reason out of the capped list", async () => {
+test("many folder-word names become one proposal and do not crowd a real failure reason out of the list", async () => {
   const picks: Array<{ type: string; name: string }> = [];
   for (const type of entityRegisterTypeNames()) {
     for (const name of getTypeSubcategories(type as Parameters<typeof getTypeSubcategories>[0])) {
@@ -318,11 +319,55 @@ test("gate-refused names do not crowd a real failure reason out of the capped li
     [crowded]: { entities: many, ...none },
     [WEDDING]: { entities: [{ type: "person", name: "민수" }], ...none },
   })));
-  expect(summary.skippedByGate).toBeGreaterThanOrEqual(ENTITY_REGISTER_LIMITS.failureReasonsKept);
-  expect(summary.failureReasons).toHaveLength(ENTITY_REGISTER_LIMITS.failureReasonsKept);
+  expect(summary.skippedByGate).toBe(0);
+  expect(summary.failureReasons).toHaveLength(1);
   expect(summary.failureReasons[0]).toContain(`메모 ${failing}:`);
   expect(summary.failureReasons[0]).toContain("persons 쓰기 실패 시험");
-  expect(summary.failureReasons.slice(1).every((r) => r.includes("등록 안 함"))).toBe(true);
+}, 300_000);
+
+test("memo-date skip reasons fill only what is left and do not crowd a real failure reason out of the capped list", async () => {
+  const kept = ENTITY_REGISTER_LIMITS.failureReasonsKept;
+  const names = ["가람", "나래", "다온", "라온", "마루", "바다", "사랑", "아람", "하늘", "여름", "겨울", "보람", "소담", "새봄"];
+  const skipNames = names.slice(0, kept + 2);
+  for (const name of skipNames) await store.addNode({ content: `${name}가 1월 5일까지 제출하래`, sourceType: "auto_capture" });
+  const failing = await store.addNode({ content: WEDDING, sourceType: "auto_capture" });
+  // 이름 '민수' 의 사람 쓰기만 실패시키고, 나머지 사람 쓰기 직후에는 메모 날짜가 system 으로 채워져 메모 날짜 건너뜀이 난다.
+  db.run("CREATE TEMP TRIGGER fail_minsu BEFORE INSERT ON persons WHEN NEW.display_name = '민수' BEGIN SELECT RAISE(ABORT, 'persons 쓰기 실패 시험'); END");
+  db.run(
+    `CREATE TEMP TRIGGER slip_memo_dates AFTER INSERT ON persons WHEN NEW.display_name != '민수' BEGIN
+       UPDATE knowledge_nodes SET event_at = '2026-01-05',
+         metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.fieldSources.event_at', 'system')
+       WHERE source_type = 'auto_capture' AND event_at IS NULL AND content LIKE NEW.display_name || '%';
+     END`,
+  );
+  const byContent: Record<string, Omit<EntityRegisterAiResult, "nodeId">> = {
+    [WEDDING]: { entities: [{ type: "person", name: "민수" }], ...none },
+  };
+  for (const name of skipNames) {
+    byContent[`${name}가 1월 5일까지 제출하래`] = { entities: [{ type: "person", name }], eventDateText: "1월 5일", eventDate: "2027-01-05", scheduleTitle: null };
+  }
+  const summary = await runEntityRegisterCycle(deps(answering(byContent)));
+  expect(summary.memoDateSkipped).toBeGreaterThanOrEqual(kept);
+  expect(summary.failureReasons).toHaveLength(kept);
+  expect(summary.failureReasons[0]).toContain(`메모 ${failing}:`);
+  expect(summary.failureReasons[0]).toContain("persons 쓰기 실패 시험");
+  expect(summary.failureReasons.slice(1).every((r) => r.includes("메모 날짜") && r.includes("채우지 않음"))).toBe(true);
+}, 300_000);
+
+test("a memo that vanishes before judging is a named failure (memo missing), never treated as AI-authored, and makes no proposal", async () => {
+  const nodeId = await store.addNode({ content: WEDDING, sourceType: "auto_capture" });
+  const [memo] = collectEntityRegisterCandidates({ db, stageVersion: 1, limit: 10 });
+  db.run("PRAGMA foreign_keys = OFF");
+  db.run("DELETE FROM knowledge_nodes WHERE id = ?", [nodeId]);
+  const out = await processEntityRegisterMemo(procDeps(), memo!, { nodeId, entities: [{ type: "person", name: "민수" }], ...none });
+  expect(out.ledger).toBe("deterministic_failure");
+  expect(out.error).toContain("메모 없음");
+  expect(out.error).toContain(String(nodeId));
+  expect(out.proposalId).toBeNull();
+  expect(out.autoApplied).toBe(0);
+  expect((db.query("SELECT COUNT(*) AS n FROM cleanup_proposals").get() as { n: number }).n).toBe(0);
+  expect((db.query("SELECT COUNT(*) AS n FROM persons").get() as { n: number }).n).toBe(0);
+  expect(getStageResult(db, "entity_register", String(nodeId))!.lastError).toContain("메모 없음");
 }, 300_000);
 
 test("a provider error carrying a key is masked before it reaches the stage record's failure reasons", async () => {
@@ -415,4 +460,14 @@ test("a deterministic failure or a missing answer for a memo the pet already fin
   }));
   expect(missing).toMatchObject({ failures: 0, alreadyProcessed: 1, coverageMisses: 1 });
   expect(getStageResult(db, "entity_register", String(nodeId))!.status).toBe("completed_noop");
+}, 300_000);
+
+test("an AI-authored memo is never applied directly: its names become an auto_check_failed proposal", async () => {
+  const content = "금목서를 키우고 있다";
+  const id = await store.addNode({ content, sourceType: "auto_capture" });
+  db.run("UPDATE knowledge_nodes SET platform = 'mcp' WHERE id = ?", [id]);
+  const summary = await runEntityRegisterCycle(deps(answering({ [content]: { entities: [{ type: "creature", name: "금목서" }], ...none } })));
+  expect(summary).toMatchObject({ autoApplied: 0, proposalsInserted: 1, failures: 0 });
+  const payload = JSON.parse((db.query("SELECT payload_json AS p FROM cleanup_proposals").get() as { p: string }).p);
+  expect(payload.items[0]).toMatchObject({ name: "금목서", reason: "auto_check_failed" });
 }, 300_000);

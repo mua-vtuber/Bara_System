@@ -5,6 +5,7 @@
  * 실 bun:sqlite(:memory:) + 실 Bgem3Embedder. mock 0(MockStore 금지). 운영 DB 비접근.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -22,6 +23,9 @@ import { SqliteMemoryStore } from "../../db/store.ts";
 import { HybridRetriever } from "../../memory/retriever.ts";
 import { ContextAssembler } from "../../memory/context-assembler.ts";
 import { buildMemoryApi } from "../../server.ts";
+import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+import { AI_RECORDS_DECOMPOSE_SETTING } from "../settings-wiring.ts";
 
 let embedder: Bgem3Embedder;
 
@@ -31,19 +35,23 @@ beforeAll(async () => {
 });
 afterAll(() => {});
 
+/** POST /memories 가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+
 interface Harness {
   app: Hono;
   db: Database;
   store: SqliteMemoryStore;
 }
 
-function makeHarness(): Harness {
+/** wired=false 는 설정 배선(getSettings) 없는 조립 — Bx1 의 503 시험만 쓴다. */
+function makeHarness(wired = true): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
   // extractor 미주입 — plain 경로(saveOriginThenChunks)로 origin 1노드 저장 + author 연결.
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, ...(wired ? { getSettings: () => settings } : {}) });
   return { app, db, store };
 }
 
@@ -58,6 +66,27 @@ describe("POST /memories — Discord 작성자 메타데이터와 해시태그 �
   });
   afterEach(() => {
     h.db.close();
+  });
+
+  test("설정 배선(getSettings)이 없으면 503 — 설정 이름을 밝히고 아무것도 쓰지 않는다 (Bx1)", async () => {
+    h.db.close();
+    h = makeHarness(false);
+    const conceptsBefore = (h.db.query("SELECT COUNT(*) AS n FROM concept_nodes").get() as { n: number }).n;
+    const res = await h.app.request("/memories", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: "배선 없는 조립으로 보낸 메모 #독서",
+        author: "테스터",
+        platform: "discord",
+        metadata: { user_id: "u-test-wiring", source: "discord-channel", messageId: "m-test-wiring" },
+      }),
+    });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain(AI_RECORDS_DECOMPOSE_SETTING);
+    expect((h.db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n).toBe(0);
+    expect((h.db.query("SELECT COUNT(*) AS n FROM memory_node_sources").get() as { n: number }).n).toBe(0);
+    expect((h.db.query("SELECT COUNT(*) AS n FROM concept_nodes").get() as { n: number }).n).toBe(conceptsBefore);
   });
 
   test("Discord 작성자 정보는 보존하고 본문 #태그에 글을 연결한다", async () => {

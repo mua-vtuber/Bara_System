@@ -23,6 +23,7 @@ function input(content: string, entities: Array<{ type: string; name: string }>,
     memoEventAt: { found: true, eventAt: null, source: null },
     memoDateIgnored: false,
     autoApply: true,
+    memoAiAuthored: false,
     profile: PROFILE,
     ...over,
   };

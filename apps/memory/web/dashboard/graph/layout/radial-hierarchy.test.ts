@@ -5,7 +5,7 @@ import type { GraphNode, GraphEdge } from "../graph-view-model.ts";
 import {
   MENTION_ENTITY_EDGE_TYPE,
   MENTION_ENTITY_SIDE_EDGE_TYPE,
-} from "../../../../src/server-internal/routes/graph-nodes-shared.ts";
+} from "../../../../src/memory/graph-edge-types.ts";
 
 const N = (id: string, type: string): GraphNode => ({ id, type: type as GraphNode["type"], label: id });
 const E = (from: string, to: string, type: string, weight = 1): GraphEdge =>

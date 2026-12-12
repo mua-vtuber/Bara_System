@@ -1,18 +1,17 @@
 import { openMemoryDatabase } from '../db/migrations.ts';
-import { COLLECTIONS } from './collections.ts';
-import type { PortableRecord } from './format.ts';
+import type { CollectionDescriptor, PortableRecord } from './format.ts';
 
 /** Validate the complete relational contract with the actual current schema, entirely in memory.
  * Deferred foreign keys permit the archive's domain ordering; SQLite enforces all CHECK/UNIQUE
  * constraints and its partial/expression indexes without a second, drifting constraint list.
  * No target, source database, model or ingest workflow is involved.
  */
-export function validateRelationalConstraints(collections: Record<string, PortableRecord[]>): void {
+export function validateRelationalConstraints(collections: Record<string, PortableRecord[]>, descriptors: readonly CollectionDescriptor[]): void {
   const db = openMemoryDatabase(':memory:');
   try {
     db.run('BEGIN');
     db.run('PRAGMA defer_foreign_keys = ON');
-    for (const descriptor of COLLECTIONS) {
+    for (const descriptor of descriptors) {
       const columns = Object.keys(descriptor.fields);
       const fields = Object.values(descriptor.fields);
       const statement = db.prepare(

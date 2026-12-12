@@ -70,20 +70,6 @@ describe("T7' — project 검색 범용 색인 통일 검증", () => {
     expect(ids.every((id) => id.startsWith("prj_"))).toBe(true);
   });
 
-  test("(b-vec) 타입 혼입 0 — searchProjectsByVector 도 project entity_id 만 회신", async () => {
-    const project = await store.findOrCreateProject({ name: "벡터통일프로젝트" });
-    await store.applyProjectEmbedding(project.projectId);
-    const work = await store.entitiesRepo.findOrCreateEntity("work", "벡터통일작품");
-    await store.entitiesRepo.applyEmbedding(work.id);
-
-    const queryVec = await embedder.embed("벡터통일프로젝트");
-    const hits = await store.searchProjectsByVector(queryVec, 20);
-    const ids = hits.map((h) => h.projectId);
-    expect(ids).toContain(project.projectId);
-    expect(ids).not.toContain(work.id);
-    expect(ids.every((id) => id.startsWith("prj_"))).toBe(true);
-  });
-
   test("(a) 10종 검색 누락 0 — 8타입·새 종류·project·person 각 통로로 잡힌다", async () => {
     // 8 타입 엔티티 — 범용 entities_fts(searchEntitiesByFts)로 잡힌다.
     const work = await store.entitiesRepo.findOrCreateEntity("work", "누락검증작품");

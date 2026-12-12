@@ -11,6 +11,7 @@
  * + 대역 공급자 서버(서버 OCR 사이클). mock 0. 각 시험 끝에 첨부 파일 불변식을 본다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -84,6 +85,7 @@ function makeHarness(): Harness {
   const store = new SqliteMemoryStore(db, embedder);
   const settings = getMemorySettings("/nonexistent-placeholder-identity-test", "/nonexistent-placeholder-identity-test.secrets.json");
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), assetStore: new AssetStore(dir),
     getSettings: () => settings,
   };

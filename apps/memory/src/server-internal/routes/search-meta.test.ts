@@ -13,6 +13,7 @@
  *      results/count/searchMode 등 기존 칸을 건드리지 않는다(additive only).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -20,6 +21,7 @@ import {
   beforeEach,
   describe,
   expect,
+  setSystemTime,
   test,
 } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -32,6 +34,17 @@ import { applyHashtagWiring } from "../../memory/extractor.ts";
 import { ContextAssembler } from "../../memory/context-assembler.ts";
 import { SearchCache } from "../../memory/search-cache.ts";
 import { buildMemoryApi } from "../../server.ts";
+
+/**
+ * 검색 점수 비교 시험의 시계(D2). D2 부터 최근성은 실제 시각으로 계산되고 검색은 돌려준 글의 접근 시각을
+ * 다시 쓰므로, 행의 접근 시각만 고정해서는 두 번째 검색에서 값이 바뀐다. 그래서 두 검색이 같은 점수여야
+ * 하는 시험은 시계를 모든 저장 시각보다 앞선 이 시각에 멈춘다 — 최근성 1, 유효 중요도 감쇠 0 으로
+ * 시각 항이 고정되고, 검색이 다시 쓰는 접근 시각도 이 값이다. 시계는 파일 단위 afterEach 가 되돌린다.
+ */
+const CLOCK_BEFORE_WRITES = new Date("2000-01-01T00:00:00Z");
+afterEach(() => {
+  setSystemTime();
+});
 
 let embedder: Bgem3Embedder;
 
@@ -55,6 +68,7 @@ function makeHarness(opts?: { withCache?: boolean }): Harness {
   const assembler = new ContextAssembler();
   const searchCache = opts?.withCache ? new SearchCache() : undefined;
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,
@@ -376,6 +390,7 @@ describe("POST /search — processing_info·appliedFilters 추가가 기존 응�
   afterEach(() => h.db.close());
 
   test("같은 query 두 번 검색 — 기존 칸(results·count·searchMode 등) byte 동일 + 새 칸도 존재", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     const a = await postSearch(h, { query: "예산 회의", limit: 10 });
     const b = await postSearch(h, { query: "예산 회의", limit: 10 });
 

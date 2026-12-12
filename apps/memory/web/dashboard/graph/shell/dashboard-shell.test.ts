@@ -15,6 +15,7 @@ test("renderNavRail — 대시보드와 그래프 아이콘 링크를 포함한�
     "그래프",
     "휴지통",
     "정리 제안",
+    "충돌 확인",
     "설정",
   ]);
   expect(links[0]?.getAttribute("href")).toBe("/web/dashboard.html");

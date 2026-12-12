@@ -6,6 +6,7 @@
  * 로 증명한다. mock 없음. immediate LLM 추출은 default OFF 라 plain 경로로 흐른다
  * (Ollama 무관). 이미지 노드는 addImageAssetNode 직접 호출로 텍스트 흡수 비오염만 확인.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -50,6 +51,7 @@ beforeEach(() => {
   const settings = getMemorySettings("/nonexistent-default-idempotency-e2e", "/nonexistent-default-idempotency-e2e.secrets.json");
   const assetStore = new AssetStore(dir);
   app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

@@ -23,8 +23,10 @@ import { openMemoryDatabase } from "../db/migrations.ts";
 import { SqliteMemoryStore } from "../db/store.ts";
 import { Bgem3Embedder } from "../embedding/bge-m3.ts";
 import { MemoryExtractor } from "./extractor.ts";
+import { findDedupTarget as findDedupTargetIn } from "./extractor-internal/store-steps.ts";
 import type { ObservableLlmClient } from "../llm/types.ts";
 import { inputChildSource } from "../test-utils/extraction-placement.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 /**
  * 저장된 원문 없이 추출 dedup 만 본다 — 자식은 이 입력(owner, test)의 직접 출처를 받는다(WP-B1-20T 설계 6.2).
@@ -65,7 +67,7 @@ describe("M6 — dedup author/project 스코프", () => {
     embedder = new Bgem3Embedder();
     db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     store = new SqliteMemoryStore(db, embedder);
-    extractor = new MemoryExtractor(tripwireLlm, store, embedder, {
+    extractor = new MemoryExtractor(tripwireLlm, store, embedder, { conflictScan: createTestConflictScan(store, embedder),
       duplicateSim: 0.99,
     });
   });
@@ -73,21 +75,16 @@ describe("M6 — dedup author/project 스코프", () => {
     db.close();
   });
 
-  /** private findDedupTarget 를 테스트에서 부른다(스코프 규칙 단일 검증 지점). */
-  function findDedupTarget(
+  /**
+   * 추출 저장 준비 단계의 findDedupTarget(extractor-internal/store-steps.ts — 스코프 규칙 단일 검증 지점)을 이 추출기의
+   * 부품으로 부른다. 저장 함수를 준비·넣기로 나누며(2026-12-08 단계 F 설계 3.4) 클래스 안 private 메서드에서 옮겼다.
+   */
+  async function findDedupTarget(
     vector: Float32Array,
     author: string,
     projectId: string | null,
   ): Promise<number | null> {
-    return (
-      extractor as unknown as {
-        findDedupTarget: (
-          v: Float32Array,
-          a: string,
-          p: string | null,
-        ) => Promise<number | null>;
-      }
-    ).findDedupTarget(vector, author, projectId);
+    return (await findDedupTargetIn(extractor.storeContext, vector, author, projectId, undefined))?.nodeId ?? null;
   }
 
   test("같은 벡터·다른 author — 새 author 의 글은 남의 노드로 흡수되지 않는다", async () => {
@@ -235,7 +232,7 @@ describe("extractAndStore — projectId 전파 dedup 회귀", () => {
         usage: null,
       }),
     };
-    extractor = new MemoryExtractor(fixtureLlm, store, loadedEmbedder, {
+    extractor = new MemoryExtractor(fixtureLlm, store, loadedEmbedder, { conflictScan: createTestConflictScan(store, loadedEmbedder),
       duplicateSim: 0.99,
     });
   });

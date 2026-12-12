@@ -40,11 +40,9 @@ describe("HybridRetriever — 단계별 timings", () => {
       timings.vectorFtsMs,
       timings.conceptMs,
       timings.imageVecMs,
-      timings.projectMs,
       timings.personMs,
       timings.graphMs,
       timings.scoreMs,
-      timings.touchMs,
     ];
     for (const s of stages) expect(typeof s).toBe("number");
     const sum = stages.reduce<number>((a, s) => a + (s as number), 0);
@@ -59,11 +57,10 @@ describe("HybridRetriever — 단계별 timings", () => {
     expect(second.timings.embedCacheHit).toBe(true);
   });
 
-  test("결과 0건으로 일찍 끝난 길은 scoreMs·touchMs 가 null", async () => {
+  test("결과 0건으로 일찍 끝난 길은 scoreMs 가 null", async () => {
     const { results, timings } = await retriever.retrieveWithStats("커피");
     expect(results).toEqual([]);
     expect(timings.scoreMs).toBeNull();
-    expect(timings.touchMs).toBeNull();
     expect(typeof timings.prepMs).toBe("number");
     expect(typeof timings.planMs).toBe("number");
     expect(typeof timings.embedMs).toBe("number");

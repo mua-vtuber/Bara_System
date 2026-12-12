@@ -39,6 +39,8 @@ import {
 import { getSettingsAt, putSettingsAt } from "../test-utils/settings-files";
 import { MEMORY_DEFAULTS, MEMORY_SCHEMA } from "./memory-schema";
 import { ENTITY_REGISTER_BATCH_SIZE_MAX } from "../memory/cleanup-deep-pass/stage-constants";
+import { CLEANUP_STAGE_ALLOCATION_SHARE } from "./memory-defaults";
+import { validateStageAllocation } from "../memory/cleanup-deep-pass/cycle-budget";
 import { SecretStore } from "./secrets";
 
 const TMP_ROOT = join(import.meta.dir, "_tmp");
@@ -113,7 +115,8 @@ describe("getMemorySettings — 파일 부재 / merge", () => {
     expect(settings.search.conflictSameMax).toBe(-1);
     expect(settings.search.mentionBoost).toBe(0.05);
     // valueDecay 묶음 — 신규.
-    expect(settings.valueDecay.importanceDecay).toBe(0.7);
+    expect(settings.search.conflictMode).toBe("flag");
+    expect("importanceDecay" in settings.valueDecay).toBe(false);
     expect(settings.valueDecay.recencyHalfLifeDays).toBe(30);
     expect(settings.valueDecay.importanceHalfLifeDays).toBe(90);
   });
@@ -284,7 +287,6 @@ describe("putMemorySettings — 검증 + round-trip", () => {
     putSettingsAt(
       {
         valueDecay: {
-          importanceDecay: 0.5,
           recencyHalfLifeDays: 60,
           importanceHalfLifeDays: 180,
         },
@@ -293,7 +295,6 @@ describe("putMemorySettings — 검증 + round-trip", () => {
     );
     const settings = getSettingsAt(path);
     expect(settings.db.path).toBe("/tmp/a.sqlite");
-    expect(settings.valueDecay.importanceDecay).toBe(0.5);
     expect(settings.valueDecay.recencyHalfLifeDays).toBe(60);
     expect(settings.valueDecay.importanceHalfLifeDays).toBe(180);
   });
@@ -908,7 +909,7 @@ describe("validateMemorySettings — 단위 검증", () => {
       result.errors.some((e) => e.includes("search.mergeSimThreshold")),
     ).toBe(true);
     expect(
-      result.errors.some((e) => e.includes("valueDecay.importanceDecay")),
+      result.errors.some((e) => e.includes("valueDecay.recencyHalfLifeDays")),
     ).toBe(true);
   });
 
@@ -921,6 +922,33 @@ describe("validateMemorySettings — 단위 검증", () => {
     const result = validateMemorySettings(broken);
     expect(result.ok).toBe(false);
     expect(result.errors.some((e) => e.includes("enum 미일치"))).toBe(true);
+  });
+
+  test("conflictMode 가 없는 저장 설정은 flag 로 채워진다", () => {
+    const path = join(tmpDir, "conflict-mode-absent.json");
+    writeFileSync(path, JSON.stringify({ search: { mentionBoost: 0.1 } }), "utf-8");
+    expect(getSettingsAt(path).search.conflictMode).toBe("flag");
+  });
+
+  test("hide 를 저장하면 hide 로 읽힌다", () => {
+    const path = join(tmpDir, "conflict-mode-hide.json");
+    putSettingsAt({ search: { conflictMode: "hide" } }, path);
+    expect(getSettingsAt(path).search.conflictMode).toBe("hide");
+  });
+
+  test("conflictMode 가 모르는 값이면 거부된다 (저장·검증·읽기 모두 칸 이름과 받은 값을 적는다)", () => {
+    const path = join(tmpDir, "conflict-mode-invalid.json");
+    const broken = { search: { conflictMode: "x" } } as unknown as Partial<MemorySettings>;
+    // 저장 경로
+    expect(() => putSettingsAt(broken, path)).toThrow(/search\.conflictMode.*enum 미일치.*받은 값 "x"/);
+    // 검증 함수
+    const base = getSettingsAt(join(tmpDir, "void.json"));
+    const result = validateMemorySettings({ ...base, search: { ...base.search, conflictMode: "x" } });
+    expect(result.ok).toBe(false);
+    expect(result.errors.some((e) => e.includes('search.conflictMode') && e.includes('받은 값 "x"'))).toBe(true);
+    // 읽기 경로 — 손으로 고친 파일. 조용히 flag 로 바뀌면 안 된다.
+    writeFileSync(path, JSON.stringify({ search: { conflictMode: "x" } }), "utf-8");
+    expect(() => getSettingsAt(path)).toThrow(/search\.conflictMode.*받은 값 "x"/);
   });
 
   test("uri 형식 불일치 사유 포함 (extractor 슬롯)", () => {
@@ -1118,7 +1146,8 @@ describe("MEMORY_GROUP_KEYS — settings top-level groups", () => {
     expect(
       (settings.extractor as unknown as Record<string, unknown>).backfillBatchSize,
     ).toBeUndefined();
-    expect(Object.keys(settings.extractor)).toEqual(["regex"]);
+    // 2026-12-08 단계 B 설계 2.4 — AI 기록 분해 설정(aiRecords)이 regex 옆에 더해졌다.
+    expect(Object.keys(settings.extractor)).toEqual(["regex", "aiRecords"]);
   });
 });
 
@@ -2007,20 +2036,17 @@ describe("cleanupDeepPass.reliability + budget 그룹 — 효율 가동 spec 4.A
     expect(b.maxEstimatedInputTokensPerCall).toBe(30000);
   });
 
-  test("파일 부재 시 stageAllocation default 합이 1.0 (0.2 × 5)", () => {
+  test("파일 부재 시 stageAllocation default 는 일곱 단계 각 1/7, 합 1.0 (단계 F 설계 6.3)", () => {
     const settings = getSettingsAt(join(tmpDir, "void-alloc.json"));
     const a = settings.cleanupDeepPass.budget.stageAllocation;
-    expect(a.regexStrengthen).toBe(0.2);
-    expect(a.summary).toBe(0.2);
-    expect(a.personLink).toBe(0.2);
-    expect(a.lensDraft).toBe(0.2);
-    expect(a.entityRegister).toBe(0.2);
-    expect(
-      Math.abs(a.regexStrengthen + a.summary + a.personLink + a.lensDraft + a.entityRegister - 1),
-    ).toBeLessThan(1e-6);
+    for (const ratio of Object.values(a)) expect(ratio).toBe(CLEANUP_STAGE_ALLOCATION_SHARE);
+    expect(Object.keys(a).sort()).toEqual(
+      ["conflictResolve", "duplicateMerge", "entityRegister", "lensDraft", "personLink", "regexStrengthen", "summary"],
+    );
+    expect(validateStageAllocation(a)).toEqual({ ok: true });
   });
 
-  test("네 칸만 있는 옛 stageAllocation 파일은 0.8 배 + entityRegister 0.2 로 로드된다 (사용자 비율 보존)", () => {
+  test("네 칸만 있는 옛 stageAllocation 파일은 0.8 배 + entityRegister 0.2 뒤 다시 5/7 배 + 두 새 칸 1/7 로 로드된다 (사용자 비율 보존)", () => {
     const path = join(tmpDir, "alloc-four-old.json");
     writeFileSync(
       path,
@@ -2031,11 +2057,15 @@ describe("cleanupDeepPass.reliability + budget 그룹 — 효율 가동 spec 4.A
       }),
     );
     const a = getSettingsAt(path).cleanupDeepPass.budget.stageAllocation;
-    expect(a.regexStrengthen).toBeCloseTo(0.08, 10);
-    expect(a.summary).toBeCloseTo(0.4, 10);
-    expect(a.personLink).toBeCloseTo(0.24, 10);
-    expect(a.lensDraft).toBeCloseTo(0.08, 10);
-    expect(a.entityRegister).toBeCloseTo(0.2, 10);
+    const keep = 5 / 7;
+    expect(a.regexStrengthen).toBeCloseTo(0.08 * keep, 10);
+    expect(a.summary).toBeCloseTo(0.4 * keep, 10);
+    expect(a.personLink).toBeCloseTo(0.24 * keep, 10);
+    expect(a.lensDraft).toBeCloseTo(0.08 * keep, 10);
+    expect(a.entityRegister).toBeCloseTo(0.2 * keep, 10);
+    expect(a.conflictResolve).toBe(CLEANUP_STAGE_ALLOCATION_SHARE);
+    expect(a.duplicateMerge).toBe(CLEANUP_STAGE_ALLOCATION_SHARE);
+    expect(validateStageAllocation(a)).toEqual({ ok: true });
   });
 
   test("옛 settings.json 에 reliability·budget 이 없어도 로드 OK + default 자동 채움 (additive — loud error X)", () => {
@@ -2055,7 +2085,7 @@ describe("cleanupDeepPass.reliability + budget 그룹 — 효율 가동 spec 4.A
     // 부재 그룹 default 자동 채움.
     expect(settings.cleanupDeepPass.reliability.maxAttemptsPerTarget).toBe(3);
     expect(settings.cleanupDeepPass.budget.maxCallsPerCycle).toBe(50);
-    expect(settings.cleanupDeepPass.budget.stageAllocation.summary).toBe(0.2);
+    expect(settings.cleanupDeepPass.budget.stageAllocation.summary).toBe(CLEANUP_STAGE_ALLOCATION_SHARE);
   });
 
   test("budget 부분 갱신 — maxCallsPerCycle 만 바꿔도 stageAllocation 보존 (깊은 merge)", () => {
@@ -2067,21 +2097,21 @@ describe("cleanupDeepPass.reliability + budget 그룹 — 효율 가동 spec 4.A
     const settings = getSettingsAt(path);
     expect(settings.cleanupDeepPass.budget.maxCallsPerCycle).toBe(80);
     // stageAllocation 은 안 건드렸으니 default 보존.
-    expect(settings.cleanupDeepPass.budget.stageAllocation.regexStrengthen).toBe(0.2);
+    expect(settings.cleanupDeepPass.budget.stageAllocation.regexStrengthen).toBe(CLEANUP_STAGE_ALLOCATION_SHARE);
     expect(settings.cleanupDeepPass.budget.maxOutputTokensPerCycle).toBe(100000);
   });
 
   test("stageAllocation 부분 갱신 — 합 1.0 유지하는 배분 변경은 OK + 나머지 칸 보존", () => {
     const path = join(tmpDir, "alloc-partial.json");
-    // regex 0.4 / summary 0.2(default) / person 0.2 / lensDraft 0 / entityRegister 0.2(default) = 1.0.
-    // summary·entityRegister 는 안 건드려 default(0.2) 보존을 확인한다(깊은 merge — 나머지 칸 보존).
+    // regex 2/7 / person 1/7 / lensDraft 0 + 나머지 네 칸 default(각 1/7) = 1.0.
+    // summary·entityRegister 는 안 건드려 default(1/7) 보존을 확인한다(깊은 merge — 나머지 칸 보존).
     putSettingsAt(
       {
         cleanupDeepPass: {
           budget: {
             stageAllocation: {
-              regexStrengthen: 0.4,
-              personLink: 0.2,
+              regexStrengthen: 2 * CLEANUP_STAGE_ALLOCATION_SHARE,
+              personLink: CLEANUP_STAGE_ALLOCATION_SHARE,
               lensDraft: 0,
             },
           },
@@ -2091,11 +2121,11 @@ describe("cleanupDeepPass.reliability + budget 그룹 — 효율 가동 spec 4.A
     );
     const settings = getSettingsAt(path);
     const a = settings.cleanupDeepPass.budget.stageAllocation;
-    expect(a.regexStrengthen).toBe(0.4);
+    expect(a.regexStrengthen).toBe(2 * CLEANUP_STAGE_ALLOCATION_SHARE);
     expect(a.lensDraft).toBe(0);
-    // summary·entityRegister 는 안 건드렸으니 default(0.2) 보존.
-    expect(a.summary).toBe(0.2);
-    expect(a.entityRegister).toBe(0.2);
+    // summary·entityRegister 는 안 건드렸으니 default(1/7) 보존.
+    expect(a.summary).toBe(CLEANUP_STAGE_ALLOCATION_SHARE);
+    expect(a.entityRegister).toBe(CLEANUP_STAGE_ALLOCATION_SHARE);
     // budget 평면 칸은 보존.
     expect(settings.cleanupDeepPass.budget.maxCallsPerCycle).toBe(50);
   });
@@ -2387,5 +2417,49 @@ describe("Task 9 — write strip-and-route + read overlay", () => {
     expect(reloaded.llm.extractor.anthropicApiKey).toBe(`${FAKE_CLEANUP_KEY}-e`);
     expect(reloaded.llm.cleanup.anthropicApiKey).toBe(`${FAKE_CLEANUP_KEY}-c`);
     expect(reloaded.llm.vision.anthropicApiKey).toBe(`${FAKE_VISION_KEY}-v`);
+  });
+});
+
+describe("search.resultFloor.rerankerAbsolute — 리랭커 점수 하한 칸(단계 D 설계 6.5)", () => {
+  function withRerankerAbsolute(value: unknown): Record<string, unknown> {
+    const base = getSettingsAt(join(tmpDir, "void.json")) as unknown as Record<string, Record<string, Record<string, unknown>>>;
+    base.search!.resultFloor!.rerankerAbsolute = value;
+    return base as unknown as Record<string, unknown>;
+  }
+
+  test("기본값은 -1(모델 연동)", () => {
+    expect(MEMORY_DEFAULTS.search.resultFloor.rerankerAbsolute).toBe(-1);
+    expect(getSettingsAt(join(tmpDir, "void.json")).search.resultFloor.rerankerAbsolute).toBe(-1);
+  });
+
+  for (const value of [-1, 0, 0.5, 1]) {
+    test(`${value} 은 허용`, () => {
+      expect(validateMemorySettings(withRerankerAbsolute(value)).ok).toBe(true);
+    });
+  }
+
+  for (const value of [-0.5, 1.5]) {
+    test(`${value} 은 거부 — 칸 이름이 사유에 나온다`, () => {
+      const result = validateMemorySettings(withRerankerAbsolute(value));
+      expect(result.ok).toBe(false);
+      expect(result.errors.join("\n")).toContain("search.resultFloor.rerankerAbsolute");
+    });
+  }
+
+  test("저장된 파일에 칸이 없으면 deep merge 가 기본값 -1 을 채우고 다른 칸은 보존", () => {
+    const path = join(tmpDir, "result-floor-without-reranker.json");
+    writeFileSync(
+      path,
+      JSON.stringify({ search: { resultFloor: { enabled: true, mode: "absolute", absolute: 0.5, margin: -1 } } }),
+      "utf-8",
+    );
+    const loaded = getSettingsAt(path);
+    expect(loaded.search.resultFloor.rerankerAbsolute).toBe(-1);
+    expect(loaded.search.resultFloor.absolute).toBe(0.5);
+  });
+
+  test("required 에는 넣지 않는다(옛 파일에 없어도 통과)", () => {
+    const required = MEMORY_SCHEMA.properties.search.properties.resultFloor.required as readonly string[];
+    expect(required).not.toContain("rerankerAbsolute");
   });
 });

@@ -12,6 +12,7 @@
  * (ingest.test.ts 가 800줄 상한을 넘어 이 파일로 나눴다.)
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -57,6 +58,7 @@ function makeHarness(): Harness {
   const assetStore = new AssetStore(dir);
   const settings = getMemorySettings("/nonexistent-default-ingest-ledger-test", "/nonexistent-default-ingest-ledger-test.secrets.json");
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), assetStore,
     getSettings: () => settings,
   });

@@ -41,6 +41,14 @@ import { extractionFingerprint } from "./memory/backfill-attempts/fingerprint.ts
 import { msUntilNextDeepPass } from "./memory/cleanup-deep-pass/deep-pass-schedule.ts";
 import { pastCutoffInZone } from "./db/store-internal/helpers.ts";
 import { inspectExtractionAttempt } from "./memory/backfill-attempts/targets.ts";
+import {
+  CONFLICT_SCAN_BATCH_SIZE,
+  CONFLICT_SCAN_INTERVAL_MIN,
+  CONFLICT_SCAN_OFFSET_MIN,
+  emptyConflictScanCycleSummary,
+  type ConflictScanCycleSummary,
+  type ConflictScanQueue,
+} from "./memory/conflict-scan-queue.ts";
 
 /**
  * 백필 사이클 기본 간격 (분).
@@ -90,6 +98,12 @@ export interface BackfillSchedulerOptions {
    * maxAttempts·retryDelayMin·retryMaxDelayMin. 필수다: 빠진 채 기록 없이 돌면 실패 대상이 매 주기 CPU 를 잡는다.
    */
   retry: { policy: BackfillRetryPolicy };
+  /**
+   * 설정 extractor.aiRecords.decompose 의 지금 값(계획서 P1, 2026-12-08 단계 B 설계 2.4). 주기마다 읽어
+   * 거짓이면 AI 가 쓴 기록(MCP 저장·#AI기록 태그)을 후보에서 뺀다. 필수다(판정 R46): 선택 항목에 기본값을
+   * 두면 연결을 빠뜨려도 조용히 "분해 안 함"으로 돈다. 기본값의 출처는 설정 모듈 한 곳뿐이다.
+   */
+  aiRecordsDecompose: () => boolean;
   /** 사이클마다 호출되는 콜백 (관측·테스트용). */
   onCycleComplete?: (summary: BackfillCycleSummary) => void;
   /** 로그 출력 prefix. 기본 "[memory-api scheduler]". */
@@ -233,7 +247,11 @@ export function startBackfillScheduler(
       logPrefix,
       clock,
     });
-    const { pruned, fingerprintCleared } = await guard.reconcile((row) => inspectExtractionAttempt(store, extractor.attemptIdentity, row));
+    // 이 주기의 후보 조건 — 설정을 한 번 읽어 기록 정리·후보 조회·잠금 안 재확인이 같은 값을 쓴다(판정 R50).
+    const eligibility = { excludeAiAuthored: options.aiRecordsDecompose() !== true };
+    const { pruned, fingerprintCleared } = await guard.reconcile(
+      (row) => inspectExtractionAttempt(store, extractor.attemptIdentity, row, eligibility),
+    );
     if (pruned > 0 || fingerprintCleared > 0) {
       console.log(`${logPrefix} extraction ledger reconcile: pruned=${pruned} fingerprintCleared=${fingerprintCleared}`);
     }
@@ -242,6 +260,7 @@ export function startBackfillScheduler(
       limit: batchSize,
       minImportance,
       excludeBlockedAt: guard.now,
+      excludeAiAuthored: eligibility.excludeAiAuthored,
     });
 
     for (const listedCandidate of candidates) {
@@ -255,7 +274,7 @@ export function startBackfillScheduler(
         );
         if (prepared === null) continue;
         const outcome = await commitBackfillCandidate(
-          extractor, store, prepared, () => guard.recordSuccess(targetKey, `node ${listedCandidate.id}`),
+          extractor, store, prepared, eligibility, () => guard.recordSuccess(targetKey, `node ${listedCandidate.id}`),
         );
         if (outcome.kind === "discarded") {
           discarded += 1;
@@ -518,5 +537,50 @@ export function startVisionBackfillScheduler(
     `${logPrefix} started (interval=${Math.round(options.intervalMs / 1000)}s, batch=${batchSize})`,
   );
 
+  return scheduler;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-12-08 단계 C 16.7.5 (C-3b) — 저장 뒤 문장 단위 충돌 검사의 주기 검사
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ConflictScanSchedulerOptions {
+  /** 로그 출력 prefix. 기본 "[conflict-scan scheduler]". */
+  logPrefix?: string;
+  /** 현재 시각 주입 (테스트용). 미주입 시 Date.now. */
+  now?: () => number;
+  /** setTimeout 주입 (테스트용). */
+  setTimeoutFn?: (fn: () => void, ms: number) => unknown;
+  /** clearTimeout 주입 (테스트용). */
+  clearTimeoutFn?: (handle: unknown) => void;
+}
+
+export type ConflictScanSchedulerHandle = ClockAlignedSchedulerHandle<ConflictScanCycleSummary, undefined>;
+
+/**
+ * 저장 뒤 충돌 검사의 주기 검사를 시작한다. CONFLICT_SCAN_INTERVAL_MIN 마다(오프셋 CONFLICT_SCAN_OFFSET_MIN) 대기열의
+ * runCycle 을 부른다 — 회차는 대기열과 같은 직렬 실행기에서 돌아 같은 원본을 동시에 보지 않는다. 판정 LLM(추출 슬롯)이
+ * 없어도 시작한다 — 그때 회차는 임베딩·DB 쓰기 없이 꺼진 사유 한 줄만 남긴다(설계 16.9.5). 시작 로그에 판정 모델 또는
+ * 꺼진 사유를 함께 남긴다. 정지는 핸들 stop() — 진행 중 회차를 기다린다.
+ */
+export function startConflictScanScheduler(
+  queue: ConflictScanQueue,
+  options: ConflictScanSchedulerOptions = {},
+): ConflictScanSchedulerHandle {
+  const logPrefix = options.logPrefix ?? "[conflict-scan scheduler]";
+  const scheduler = startClockAlignedScheduler<ConflictScanCycleSummary, undefined>({
+    intervalMs: CONFLICT_SCAN_INTERVAL_MIN * 60_000,
+    intervalMin: CONFLICT_SCAN_INTERVAL_MIN,
+    offsetMin: CONFLICT_SCAN_OFFSET_MIN,
+    logPrefix,
+    runCycle: () => queue.runCycle(),
+    emptySummary: emptyConflictScanCycleSummary,
+    now: options.now,
+    setTimeoutFn: options.setTimeoutFn,
+    clearTimeoutFn: options.clearTimeoutFn,
+  });
+  console.log(
+    `${logPrefix} started (interval=${CONFLICT_SCAN_INTERVAL_MIN}min, offset=${CONFLICT_SCAN_OFFSET_MIN}min, batch=${CONFLICT_SCAN_BATCH_SIZE}, ${queue.describeJudge()})`,
+  );
   return scheduler;
 }

@@ -1,7 +1,9 @@
 /**
  * routes/backfill-attempts.ts — 자동 추출·캡션 백필 실패 기록 관리 API (2026-10-14 backfill-retry-ledger spec 5장).
  *
- *   GET  /api/backfill-attempts/status?kind=extraction|caption → BackfillAttemptsStatusResponse
+ *   GET  /api/backfill-attempts/status?kind=extraction|caption|conflict_scan → BackfillAttemptsStatusResponse
+ *        kind=conflict_scan 이면 저장 뒤 충돌 검사의 판정 상태(scanStatus)를 더한다(2026-12-08 단계 C 설계 16.10.5).
+ *        대기열이 배선되지 않은 조립이면 503(조용히 빈 상태를 보이지 않는다).
  *   POST /api/backfill-attempts/retry  { kind, targetKeys } | { kind, all: true } → { cleared }
  *        해당 줄(멈춤·대기 모두)을 지울 뿐 즉시 실행하지 않는다 — 다음 주기에 다시 후보가 된다.
  *
@@ -14,6 +16,7 @@ import {
   BACKFILL_ATTEMPTS_RETRY_PATH,
   BACKFILL_ATTEMPTS_STATUS_PATH,
   isBackfillAttemptKind,
+  type BackfillAttemptsStatusResponse,
   type BackfillRetryRequest,
   type BackfillRetryResponse,
 } from "../../memory/backfill-attempts/contract.ts";
@@ -54,7 +57,11 @@ export function registerBackfillAttemptsRoutes(app: Hono, deps: MemoryApiDeps): 
   app.get(BACKFILL_ATTEMPTS_STATUS_PATH, (c) => {
     const kind = c.req.query("kind");
     if (!isBackfillAttemptKind(kind)) return err(c, 400, kindError(kind));
-    return c.json(new BackfillAttemptsLedger(deps.store.getRawDb()).status(kind));
+    const status: BackfillAttemptsStatusResponse = new BackfillAttemptsLedger(deps.store.getRawDb()).status(kind);
+    if (kind !== "conflict_scan") return c.json(status);
+    const queue = deps.conflictScan;
+    if (queue === undefined) return err(c, 503, `conflict scan queue not wired — kind=conflict_scan 의 판정 상태를 알 수 없음`);
+    return c.json({ ...status, scanStatus: queue.scanStatus() });
   });
 
   app.post(BACKFILL_ATTEMPTS_RETRY_PATH, async (c) => {

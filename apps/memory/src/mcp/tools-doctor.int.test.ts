@@ -6,6 +6,7 @@
  * server-internal/doctor.test.ts 권위 — 여기서는 도구 표면(등록·인자 0개·isError 0·
  * 결과 JSON 형태)과 REST GET /doctor 와의 parity 에 초점을 둔다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -44,6 +45,7 @@ beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
   store = new SqliteMemoryStore(db, embedder);
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],

@@ -28,7 +28,7 @@ function makeExtractionResult(
     stored: [],
     bumped: [],
     filteredOut: 0,
-    conflicts: 0,
+    conflictScanQueued: 0,
     items: [],
     raw: null,
     ...overrides,
@@ -92,6 +92,27 @@ describe("formatSearchResults", () => {
     ]);
     expect(out).toContain("(vector+fts)");
   });
+
+  test("리랭커 응답의 이미지 자리 줄(score 없음)은 멈추지 않고 '자리 유지'로 그린다", () => {
+    // 리랭커가 채점한 full 응답 모양: 글 줄은 리랭커 점수, 채점 구역 안 이미지는 score 칸 없이 positionPreserved.
+    const textHit = makeHit({ id: 7, content: "등대 사진 설명 메모", score: 0.91 });
+    const { score: _omitted, ...imageBase } = makeHit({
+      id: 8,
+      content: "바닷가 등대 사진",
+      sourceType: "image_asset",
+      sources: ["image_vec"],
+    });
+    const imageHit: SearchResult = { ...imageBase, positionPreserved: true };
+    const out = formatSearchResults("등대", [textHit, imageHit]);
+    expect(out).toContain("[1] #7 점수 0.91");
+    expect(out).toContain("[2] #8 점수 없음(이미지 자리 유지) (image_vec)");
+    expect(out).toContain("바닷가 등대 사진");
+  });
+
+  test("score 도 자리 표시도 없는 줄은 노드 번호를 적은 오류로 멈춘다", () => {
+    const { score: _omitted, ...broken } = makeHit({ id: 9 });
+    expect(() => formatSearchResults("x", [broken])).toThrow("#9");
+  });
 });
 
 describe("formatRecent", () => {
@@ -152,13 +173,13 @@ describe("formatExtractionResult — 수동 /extract 모드", () => {
     expect(out).toContain("못 찾았음");
   });
 
-  test("저장 + 재언급 + 필터아웃 + 충돌 한 번에 표시", () => {
+  test("저장 + 재언급 + 필터아웃 + 충돌 검사 대기 한 번에 표시", () => {
     const out = formatExtractionResult(
       makeExtractionResult({
         stored: [101, 102],
         bumped: [50],
         filteredOut: 1,
-        conflicts: 2,
+        conflictScanQueued: 2,
         items: [
           {
             content: "사용자는 Bun을 선호한다",
@@ -188,7 +209,8 @@ describe("formatExtractionResult — 수동 /extract 모드", () => {
     expect(out).toContain("preference");
     expect(out).toContain("fact");
     expect(out).toContain("importance 하한 미달로 버린 항목: 1개");
-    expect(out).toContain("충돌(supersedes) 감지: 2건");
+    expect(out).toContain("충돌 검사 대기: 2건");
+    expect(out).not.toContain("충돌(supersedes) 감지");
   });
 
   test("auto 모드 헤더는 다르게", () => {

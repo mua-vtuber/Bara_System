@@ -1,4 +1,4 @@
-import { audienceMatches, CAPTURE_KINDS, connectionAudience, MEMORY_EDIT_ERROR_CODES, QUESTION_MAX_CHARS, REQUIRED_CAPABILITIES, type Capture, type CaptureKind, type ConnectionSettings, type ConnectionStatus, type Enrollment, type Memory, type RequestContext, type SaveInput, type SaveResult, type SearchResult, type StoredCapture } from "../shared/contracts.ts";
+import { audienceMatches, CAPTURE_KINDS, connectionAudience, MEMORY_EDIT_ERROR_CODES, QUESTION_MAX_CHARS, REQUIRED_CAPABILITIES, type Capture, type CaptureKind, type ConnectionSettings, type ConnectionStatus, type Enrollment, type DuplicateInfo, type Memory, type RequestContext, type SaveInput, type SaveResult, type SearchResult, type StoredCapture } from "../shared/contracts.ts";
 import { ConfigStore, type CredentialSnapshot } from "./config.ts";
 import type { CredentialRoutes } from "./install/credential-routes.ts";
 import { clientInfoFailure, interpretClientInfo, type ClientInfo } from "./client-info.ts";
@@ -173,13 +173,45 @@ function httpStatusFailure(status: number): { code: HttpStatusFailureCode; messa
   return { code: codes.failed, message: text.failed(status) };
 }
 
+/** The server's code for a memo refused as a near duplicate of an existing memory (`/ingest` 409). */
+const DUPLICATE_SERVER_CODE = "DUPLICATE";
+
+/** `/ingest` refused a memo as a near duplicate (409 `DUPLICATE`) before writing anything; `duplicate` is the similar
+ * memory its `details` name. Every other 409 stays the plain CONFLICT error. */
+export class DuplicateRefusal extends ServiceError {
+  constructor(message: string, readonly duplicate: DuplicateInfo) {
+    super(HTTP_STATUS_FAILURE_CODES.conflict, message, true, { serverCode: DUPLICATE_SERVER_CODE });
+    this.name = "DuplicateRefusal";
+  }
+}
+
+/** Reads the similar memory from a 409 `DUPLICATE` body (`{code, message, details: {existingId, similarity, excerpt,
+ * existingCreatedAt}}`), or null when `details` does not have that shape. */
+export function readDuplicateDetails(bodyText: string): DuplicateInfo | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch { return null; }
+  const details = asRecord(asRecord(parsed)?.details);
+  if (!details) return null;
+  const { existingId, similarity, excerpt } = details;
+  if (!Number.isSafeInteger(existingId) || (existingId as number) <= 0) return null;
+  if (typeof similarity !== "number" || !Number.isFinite(similarity) || similarity < 0 || similarity > 1) return null;
+  if (typeof excerpt !== "string") return null;
+  return { existingId: existingId as number, similarity, excerpt };
+}
+
 export async function requestJson(baseUrl: string, token: string | null, method: string, path: string, body: unknown, signal: AbortSignal, timeoutMs = 15_000): Promise<unknown> {
   const { response, bodyText } = await fetchGuarded(baseUrl, token, method, path, body, signal, timeoutMs);
   if (!response.ok) {
     const { code, message } = httpStatusFailure(response.status);
     const ingest = method === "POST" && new URL(path, `${baseUrl}/`).pathname === "/ingest";
     const writeNotStarted = ingest && (response.status === 401 || response.status === 403 || response.headers.get("X-Ingest-Retryable") === "true");
-    throw serviceError(code, message, writeNotStarted, response.status === 409 || response.status === 429 ? conflictDetail(bodyText) : {});
+    const detail = response.status === 409 || response.status === 429 ? conflictDetail(bodyText) : {};
+    if (ingest && response.status === 409 && detail.serverCode === DUPLICATE_SERVER_CODE) {
+      const duplicate = readDuplicateDetails(bodyText);
+      if (duplicate) throw new DuplicateRefusal(messages.serverClient.duplicateRefused, duplicate);
+      throw serviceError(code, messages.serverClient.duplicateUnreadable, writeNotStarted, detail);
+    }
+    throw serviceError(code, message, writeNotStarted, detail);
   }
   try { return JSON.parse(bodyText); } catch { throw serviceError("SERVER_RESPONSE", messages.serverClient.responseUnreadable); }
 }
@@ -361,7 +393,7 @@ export class MemoryClient {
     const { snapshot, audience } = pinned;
     try { await this.requireCaptureSupport(snapshot, capture, ctx.signal); }
     catch (error) { return { state: "rejected", requestId, audience, capture, message: failureText(error, messages.serverClient.saveConnectionCheckFailed) }; }
-    const body = { requestId: input.requestId, source: "pet", content: { type: "text", data: input.content }, ...(capture ? { capture } : {}) };
+    const body = { requestId: input.requestId, source: "pet", content: { type: "text", data: input.content }, ...(capture ? { capture } : {}), ...(input.force === true ? { force: true } : {}) };
     try {
       const response = asRecord(await this.requestAt(snapshot, "POST", "/ingest", body, ctx, 60_000));
       if (!response || response.ok !== true) throw serviceError("SERVER_RESPONSE", messages.serverClient.saveResultUnconfirmed);
@@ -375,6 +407,8 @@ export class MemoryClient {
       try { memory = await this.getAt(snapshot, audience, response.originNodeId as number, ctx); } catch { /* confirmed receipt still means saved */ }
       return { state: "saved", requestId: input.requestId, audience, ...(memory ? { memory } : {}), capture, resultType: "memory" };
     } catch (error) {
+      // Refused before anything was written, so there is no receipt to look up.
+      if (error instanceof DuplicateRefusal) return { state: "duplicate", requestId: input.requestId, audience, capture, message: error.publicMessage, duplicate: error.duplicate };
       if (error instanceof ServiceError && error.writeNotStarted) return { state: "rejected", requestId: input.requestId, audience, capture, message: error.publicMessage };
       try {
         return { ...(await this.statusAt(snapshot, audience, input.requestId, ctx)), capture };

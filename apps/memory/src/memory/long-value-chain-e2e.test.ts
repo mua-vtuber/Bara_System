@@ -84,6 +84,7 @@ describe("긴 값 사슬 중간 노드 실 DB E2E (파서 통일 방식 ②·S3�
   /** 입력 통로 그대로(saveTextInput → wireEntityPlacement) — 검색 회상 케이스용. */
   async function ingest(content: string): Promise<number> {
     const args: SaveTextInputArgs = {
+      aiRecordsDecompose: false,
       content,
       source: "dashboard:manual",
       author: "owner",

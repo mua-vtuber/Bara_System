@@ -10,6 +10,7 @@ import { serviceReleaseMessages } from "./messages-service-release.ts";
 import { selfUpdateMessages } from "./messages-self-update.ts";
 import { installLockMessages } from "./messages-install-lock.ts";
 import { guideMessages } from "./messages-guide.ts";
+import { offsiteMessages } from "./messages-offsite.ts";
 import type { SquirrelErrorCode } from "./squirrel/squirrel-errors.ts";
 
 export const labels: Record<CaptureKind, string> = {
@@ -191,6 +192,33 @@ export const messages = {
       redundant: "이미 있거나 검토를 기다리는 규칙이 같은 글을 잡습니다",
       validity: "규칙의 점수·분류·극성 값이 정해진 범위를 벗어났습니다",
     } as Readonly<Record<string, string>>,
+    /** Why the conflict-cleanup and duplicate-merge stages made nothing: the server's conflict judge (판정 AI) is off
+     * (`CleanupResult.judgeOff`). The run's notice is a warning (`notice`, 확인 필요), and the result paragraph
+     * (`cleanupResultText`) gives the counts, the cause and the fix once. `cause` and `fix` hold the Pet's own
+     * sentence for each cause kind the server names (bara apps/memory/src/memory/conflict-judge-off.ts); the
+     * server's reason text is never shown. Only a setting that is off is told to be turned on, and a cause kind
+     * without an entry is named as unknown, without a guessed fix. */
+    judgeOff: {
+      notice: (submitted: number, causes: string) =>
+        `확인이 필요해요. 서버의 판정 AI가 꺼져 있어 충돌 정리와 중복 합치기 후보를 만들지 못했어요. 원인: ${causes}.`
+        + (submitted > 0 ? ` 다른 정리 단계에서는 제안 ${submitted}건을 만들었어요.` : "")
+        + " 자세한 내용과 고칠 방법은 아래에 적어 두었어요.",
+      summary: (pendingMemories: number, pendingPairs?: number) =>
+        `서버의 판정 AI가 꺼져 있어 충돌 정리와 중복 합치기 후보를 만들 수 없었어요. 충돌 판정을 기다리는 기억이 ${pendingMemories}건 있어요.`
+        + (pendingPairs !== undefined ? ` 판정을 기다리느라 중복 합치기 후보에서 뺀 쌍은 ${pendingPairs}건이에요.` : ""),
+      causeLine: (cause: string) => `원인: ${cause}.`,
+      cause: {
+        setting_off: (settingKey: string) => `서버 설정 ${settingKey}가 꺼져 있어요`,
+        client_unavailable: "서버가 추출 AI 설정으로 판정 AI를 만들지 못했어요",
+        provider_none: "서버가 LLM 공급자 없이 시작됐어요",
+        unknown: (cause: string) => `펫이 아직 모르는 원인이에요. 서버가 보낸 원인 이름은 ${cause}예요`,
+      },
+      fix: {
+        setting_off: (settingKey: string) => `서버 설정 ${settingKey}를 켜고(추출 AI 공급자와 모델 지정) 서버를 다시 시작하면 판정이 시작돼요.`,
+        client_unavailable: "서버의 추출 AI 설정(공급자, 모델, API 키)이 비었거나 맞지 않은지 확인해 고친 뒤 서버를 다시 시작하면 판정이 시작돼요.",
+        provider_none: "공급자를 정해 서버를 다시 시작하면 판정이 시작돼요.",
+      },
+    },
     notConfigured: "정리에 사용할 AI가 아직 선택되지 않았습니다. 연결과 설정에서 선택해 주세요.",
     cancelFailed: (reason: string) => `정리 중단 요청이 전달되지 않았습니다: ${reason}`,
     /** Korean cause for the failure codes a cleanup run reports: the server's cleanup tool codes
@@ -662,6 +690,24 @@ export const messages = {
     /** Shown in the same bubble when the saved settings could not be read at startup, so the connection
      * was never checked: a different fault from `startupConnectionFailed`, with a different fix. */
     startupSettingsFailed: (reason: string) => `시작할 때 저장된 설정을 읽지 못해 바라 서버 연결을 확인하지 못했습니다. 바라 펫을 다시 실행해 주세요. 계속되면 펫을 오른쪽 클릭해 연결과 설정을 확인해 주세요. 원인: ${reason}`,
+    /** A memo the server refused because a very similar memory already exists (`/ingest` 409 `DUPLICATE`). */
+    duplicateSummary: "비슷한 메모가 이미 있어요",
+    duplicateHeading: "저장하지 않은 메모",
+    /** The similar memory: its number, the similarity cut to two decimals, and the server's excerpt as sent. */
+    duplicateDetail: (existingId: number, similarity: number, excerpt: string) => `#${existingId} (유사도 ${similarity.toFixed(2)}) ${excerpt}`,
+    duplicateHint: "이미 비슷한 메모가 있어 저장하지 않았어요. 쓰던 글은 빠른 메모 창에 그대로 있어요. 따로 남기려면 그래도 저장을 눌러 주세요.",
+    forceSave: "그래도 저장",
+    forceSaveSending: "빠른 메모 창이 같은 글을 다시 보내고 있어요.",
+    /** The quick strip did not take the "그래도 저장" request in time (`bubble.ts` `requestForceSave`). */
+    forceSaveUnanswered: "빠른 메모 창이 응답하지 않아 다시 보내지 못했어요. 바라 펫을 다시 실행한 뒤 빠른 메모 창에서 같은 글을 다시 보내 주세요.",
+    forceSaveRequestFailed: (reason: string) => `그래도 저장 요청을 남기지 못했어요: ${causeOrEmpty(reason)}`,
+    forceSaveRequestUnreadable: "그래도 저장 요청을 읽지 못해 다시 보내지 않았어요.",
+    forceSaveMissing: "이 안내의 메모는 이미 다시 보냈거나 기록을 찾을 수 없어 보내지 않았어요. 필요하면 빠른 메모 창에서 다시 보내 주세요.",
+    forceSaveBusy: "다른 저장이 진행 중이라 다시 보내지 않았어요. 그 저장이 끝난 뒤 빠른 메모 창에서 다시 보내 주세요.",
+    forceFailureNotRecorded: (failure: string, reason: string) => `${failure} 이 실패를 결과 화면에 남기지 못했어요: ${causeOrEmpty(reason)}`,
+    forceFailureUnreadable: "그래도 저장이 실패한 기록을 읽지 못했어요. 결과 화면에는 처음의 중복 안내만 보여요.",
+    duplicateRecordUnreadable: "그래도 저장에 쓸 메모 기록을 읽지 못해 다시 보내지 않았어요.",
+    duplicateRecordFailed: (existingId: number, reason: string) => `비슷한 메모(#${existingId})가 이미 있어 저장하지 않았어요. 그래도 저장에 필요한 기록을 남기지 못했어요: ${causeOrEmpty(reason)}`,
     answerFailed: (code?: string) => code === "AI_NOT_CONFIGURED" ? "AI 모델을 선택해 주세요. 연결과 설정에서 AI를 구성할 수 있어요."
       : code === "AUTH_REQUIRED" ? "AI 인증에 실패했습니다. API 키를 확인해 주세요."
       : "AI 답변을 만들지 못했습니다. 찾은 기억을 직접 확인해 주세요.",
@@ -689,4 +735,5 @@ export const messages = {
   ...selfUpdateMessages,
   ...recentMessages,
   ...installLockMessages,
+  ...offsiteMessages,
 };

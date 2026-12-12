@@ -6,6 +6,7 @@
  * 새 종류 추가 → 글 입력 → entities·hierarchy_edges 직접 조회 → 검색 entityHits → 일반 글
  * 회귀를 한 흐름으로 돌려, 코드 수준 작동을 눈으로 확인한다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../src/test-utils/cleanup-schedule.ts";
 import { Bgem3Embedder } from "../../src/embedding/bge-m3.ts";
 import { openMemoryDatabase } from "../../src/db/migrations.ts";
 import { SqliteMemoryStore } from "../../src/db/store.ts";
@@ -37,7 +38,7 @@ setEntityTypeOverride(store.entityTypeRegistryDb.listUserEntityTypes());
 resetConceptTypeVocabularyCache();
 resetClassifierCache();
 
-const app = buildMemoryApi({ store, retriever, assembler });
+const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
 
 async function req(
   method: string,

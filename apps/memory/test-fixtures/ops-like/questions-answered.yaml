@@ -1,0 +1,672 @@
+# 답 있는 문항. answers 는 key 묶음의 목록이다 — 묶음 사이는 "모두 찾아야 함", 묶음 안은 "아무거나 하나".
+# detail 은 긴 기록의 두 번째 청크 이후에만 있는 구절이다. paraphrased: true 는 글의 낱말을 그대로 쓰지 않은 물음.
+# 형식은 README.md 참조.
+questions:
+  # --- 긴 기록 뒤쪽 세부 ---
+  - id: d01
+    query: 창고지기 SQLite 동시 쓰기 시험에서 잠금 오류가 처음 났던 처리량이 얼마였지?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wh-01, phrase: 초당 38건에서 SQLITE_BUSY }
+    answers: [[wh-01]]
+    why: wh-01 다섯째 문단에만 동시 쓰기 시험 결과(초당 38건)가 있다.
+  - id: d02
+    query: 카메라 바코드 인식 해상도를 바꾼 뒤 성공률이 얼마에서 얼마로 올랐어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wh-04, phrase: 해상도를 1280x720 으로 낮추자 인식률이 61%에서 94%로 }
+    answers: [[wh-04]]
+    why: wh-04 처치 문단에만 61% 에서 94% 로 오른 수치가 있다.
+  - id: d03
+    query: 재고 원장 백업을 처음 시험 복원했을 때 몇 분 걸렸어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wh-12, phrase: 11분 40초 }
+    answers: [[wh-12]]
+    why: wh-12 복원 리허설 문단에 첫 리허설 시간이 적혀 있다.
+  - id: d04
+    query: 입고 화면 베타 출시를 막았던 날짜 입력 쪽 버그가 정확히 뭐였어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wh-15, phrase: "#34 는 유통기한 입력 칸이 YYMMDD 6자리만 받는 문제" }
+    answers: [[wh-15]]
+    why: wh-15 의 #34 문단이 유통기한 칸 문제를 설명한다.
+  - id: d05
+    query: 저사양 휴대폰에서 별똥줍기 후반부 평균 프레임이 몇이 나왔지?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: sg-01, phrase: 평균 52fps }
+    answers: [[sg-01]]
+    why: sg-01 성능 측정 문단에 스냅드래곤 680 기기 평균 52fps 가 있다.
+  - id: d06
+    query: 빠른 별이 바구니를 뚫고 지나가던 문제를 고친 검사 방식의 프레임당 비용
+    categories: [detail]
+    paraphrased: true
+    detail: { key: sg-03, phrase: CCD 프레임당 0.4ms }
+    answers: [[sg-03]]
+    why: sg-03 최종 처치 문단에 연속 충돌 검사 비용 0.4ms 가 있다.
+  - id: d07
+    query: 게임 진행 기록이 빈 파일로 날아가던 걸 어떤 쓰기 순서로 막았어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: sg-08, phrase: 임시 파일에 먼저 쓰고 rename 으로 바꿔치기 }
+    answers: [[sg-08]]
+    why: sg-08 처치 1 문단이 임시 파일 후 이름 바꾸기를 설명한다.
+  - id: d08
+    query: 게임이 비정상 종료될 때 메모리에 들고 있다가 파일로 떨구는 기록은 몇 줄이야?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: sg-13, phrase: 마지막 200줄 }
+    answers: [[sg-13]]
+    why: sg-13 의 링 버퍼 문단에 마지막 200줄이 있다.
+  - id: d09
+    query: 물길 원시 측정값이 한 시간에 몇 행씩 쌓이는지 계산한 값
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wl-01, phrase: 센서 42개 × 10분 간격 = 시간당 252행 }
+    answers: [[wl-01]]
+    why: wl-01 저장 용량 문단에 시간당 252행 계산이 있다.
+  - id: d10
+    query: 센서 값이 몇 시간씩 안 들어온 긴 빈 구간은 채우지 않고 어떻게 표시하기로 했어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wl-03, phrase: 3시간 넘는 공백은 보간하지 않고 NaN 으로 두고 gap_long 표시 }
+    answers: [[wl-03]]
+    why: wl-03 긴 공백 문단이 NaN 과 gap_long 표시 규칙을 정한다.
+  - id: d11
+    query: 게이트웨이가 서버 전송에 실패했을 때 다시 보내는 대기 간격과 횟수 제한
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wl-06, phrase: "2, 4, 8초 간격으로 최대 4회" }
+    answers: [[wl-06, wl-07]]
+    why: wl-06 과 거의 같은 글 wl-07 의 처치 2 문단에 같은 재시도 규칙이 있다. 둘 중 하나면 된다.
+  - id: d12
+    query: 수위 백업 파일을 별관 서버로 옮기는 명령 옵션과 실행 시각
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wl-11, phrase: rsync --checksum 으로 04:30 }
+    answers: [[wl-11]]
+    why: wl-11 의 보조 서버 이동 문단에 rsync --checksum 04:30 이 있다.
+  - id: d13
+    query: 책갈피에서 비밀번호를 잊었을 때 받는 메일 링크는 얼마 동안 쓸 수 있어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: bk-01, phrase: 재설정 링크는 30분 동안만 유효 }
+    answers: [[bk-01]]
+    why: bk-01 비밀번호 재설정 문단에 30분 유효 규칙이 있다.
+  - id: d14
+    query: 독서 통계 화면에서 기준으로 삼자고 한 측정 단위가 뭐였지?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: bk-03, phrase: 읽은 시간(분)을 기본 단위로 }
+    answers: [[bk-03]]
+    why: bk-03 의 넷째 문단에서 읽은 시간(분)을 기본 단위로 제안한다.
+  - id: d15
+    query: 서버 로그에 사용자 메일 주소를 꼭 남겨야 할 때는 어떻게 가리기로 했어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: bk-09, phrase: 이메일 앞 2글자만 남기고 마스킹 }
+    answers: [[bk-09]]
+    why: bk-09 개인 정보 칸 문단에 앞 2글자만 남기는 규칙이 있다.
+  - id: d16
+    query: 스토어에 올리는 빌드 번호를 사람 손 안 대고 정하는 방법
+    categories: [detail]
+    paraphrased: true
+    detail: { key: bk-10, phrase: 빌드 번호는 git 커밋 수로 }
+    answers: [[bk-10]]
+    why: bk-10 셋째 문단에서 빌드 번호를 커밋 수로 정한다.
+  - id: d17
+    query: 게임 저장이 깨졌을 때 대신 읽는 직전 판 파일 이름
+    categories: [detail]
+    paraphrased: true
+    detail: { key: sg-08, phrase: save_v1.bak.json }
+    answers: [[sg-08]]
+    why: sg-08 처치 2 문단에 직전 판 파일 이름이 있다.
+  - id: d18
+    query: 물길 보조 서버 동기화할 때 원본에서 지워진 파일도 같이 지우게 했어?
+    categories: [detail]
+    paraphrased: true
+    detail: { key: wl-11, phrase: rsync 에 --delete 는 주지 않는다 }
+    answers: [[wl-11]]
+    why: wl-11 전송 경로 문단이 --delete 를 쓰지 않는 이유를 적는다.
+
+  # --- 프로젝트 범위가 갈리는 문항(같은 물음, 다른 범위) ---
+  - id: p01
+    query: 데이터 사본은 어디에 어떤 방식으로 떠 두기로 했지?
+    categories: [project_scope]
+    scope: 창고지기
+    pair: p02
+    paraphrased: true
+    answerPhrase: "매일 새벽 3시에 pg_dump 로 논리 백업"
+    answers: [[wh-12]]
+    why: 창고지기 범위에서 백업 방식 결정은 wh-12 하나다.
+  - id: p02
+    query: 데이터 사본은 어디에 어떤 방식으로 떠 두기로 했지?
+    categories: [project_scope]
+    scope: 물길
+    pair: p01
+    paraphrased: true
+    answers: [[wl-11]]
+    why: 물길 범위에서 백업 방식 결정은 wl-11 하나다.
+  - id: p03
+    query: 진단용 기록을 남길 때 지키기로 한 원칙
+    categories: [project_scope]
+    scope: 별똥줍기
+    pair: p04
+    paraphrased: true
+    answers: [[sg-13]]
+    why: 별똥줍기의 로그 규칙 정리는 sg-13 이다.
+  - id: p04
+    query: 진단용 기록을 남길 때 지키기로 한 원칙
+    categories: [project_scope]
+    scope: 책갈피
+    pair: p03
+    paraphrased: true
+    answers: [[bk-09]]
+    why: 책갈피의 로그 규칙 정리는 bk-09 이다.
+  - id: p05
+    query: 자동 테스트는 어떤 방식으로 돌리기로 했어?
+    categories: [project_scope]
+    scope: 창고지기
+    pair: p06
+    paraphrased: false
+    answerPhrase: "실제 PostgreSQL 16 컨테이너(testcontainers)로 돌린다"
+    answers: [[wh-13]]
+    why: 창고지기 테스트 방식 결정은 wh-13(실제 PostgreSQL 컨테이너)이다.
+  - id: p06
+    query: 자동 테스트는 어떤 방식으로 돌리기로 했어?
+    categories: [project_scope]
+    scope: 별똥줍기
+    pair: p05
+    paraphrased: false
+    answers: [[sg-14]]
+    why: 별똥줍기는 GUT 자동 테스트 제안(sg-14)뿐이다.
+  - id: p07
+    query: 판 번호를 매기는 규칙은 어떻게 하기로 했어?
+    categories: [project_scope]
+    scope: 물길
+    pair: p08
+    paraphrased: true
+    answers: [[wl-15]]
+    why: 물길은 API·펌웨어 버전 관리를 묻는 열린 질문 wl-15 가 유일하다.
+  - id: p08
+    query: 판 번호를 매기는 규칙은 어떻게 하기로 했어?
+    categories: [project_scope]
+    scope: 책갈피
+    pair: p07
+    paraphrased: true
+    answerPhrase: "앱 스토어에 보이는 버전은 세 자리(1.4.2)로"
+    answers: [[bk-10]]
+    why: 책갈피의 버전 번호 규칙 결정은 bk-10 이다.
+  - id: p09
+    query: 외부 패키지를 언제 어떻게 올릴지에 대한 제안
+    categories: [project_scope]
+    scope: 창고지기
+    pair: p10
+    paraphrased: true
+    answers: [[wh-14]]
+    why: 창고지기의 의존성 업데이트 제안은 wh-14(Renovate)다.
+  - id: p10
+    query: 외부 패키지를 언제 어떻게 올릴지에 대한 제안
+    categories: [project_scope]
+    scope: 책갈피
+    pair: p09
+    paraphrased: true
+    answers: [[bk-11]]
+    why: 책갈피의 업그레이드 일정 제안은 bk-11 이다.
+  - id: p11
+    query: 오류가 한꺼번에 몰릴 때 개발자가 알아차리는 방법
+    categories: [project_scope]
+    scope: 별똥줍기
+    pair: p12
+    paraphrased: true
+    answers: [[sg-15]]
+    why: 별똥줍기는 크래시 알림 방법을 묻는 sg-15 가 해당한다.
+  - id: p12
+    query: 오류가 한꺼번에 몰릴 때 개발자가 알아차리는 방법
+    categories: [project_scope]
+    scope: 물길
+    pair: p11
+    paraphrased: true
+    answers: [[wl-16]]
+    why: 물길은 오류 알림 폭주를 묶음 처리로 고친 wl-16 이 해당한다.
+  - id: p13
+    query: 값이 비는 구간을 다루는 규칙
+    categories: [project_scope]
+    scope: 물길
+    paraphrased: true
+    answers: [[wl-03], [wl-04]]
+    why: 물길 결측 처리 규칙은 긴 공백 교훈 wl-03 과 보간 방법 결정 wl-04 둘 다다.
+  - id: p14
+    query: 로그인 수단은 지금 무엇으로 정해져 있어?
+    categories: [project_scope, kind]
+    scope: 책갈피
+    paraphrased: true
+    answerPhrase: "소셜 로그인(애플, 구글) 두 가지로만"
+    answers: [[bk-02]]
+    why: 책갈피 로그인은 bk-01(이메일) 뒤 bk-02(소셜만)로 바뀌었다. 지금 결정은 bk-02.
+
+  # --- 날짜 말이 든 문항 ---
+  - id: t01
+    query: 지난주에 정한 백업 방식이 뭐였지?
+    categories: [date]
+    paraphrased: false
+    answers: [[wh-12]]
+    why: 백업 결정 중 지난주(7일 전)에 저장된 것은 wh-12 다. wl-11 은 15일 전이다.
+  - id: t02
+    query: 지난주에 알림 보내는 채널을 바꾼 결정
+    categories: [date]
+    paraphrased: false
+    answers: [[wl-13]]
+    why: 알림 채널 변경 결정 wl-13 이 7일 전에 저장됐다.
+  - id: t03
+    query: 어제 배포하면서 닫힌 이슈가 뭐였지?
+    categories: [date]
+    paraphrased: false
+    answers: [[wh-16]]
+    why: 어제(1일 전) 저장된 배포 기록은 wh-16 이다.
+  - id: t04
+    query: 그저께 정리한 게임 로그 규칙
+    categories: [date]
+    paraphrased: false
+    answers: [[sg-13]]
+    why: 2일 전에 저장된 게임 로그 정리는 sg-13 이다.
+  - id: t05
+    query: 어제 메모해 둔 약속 장소가 어디였지?
+    categories: [date]
+    paraphrased: true
+    answerPhrase: "을지로3가역 4번 출구 노가리 골목"
+    answers: [[m12]]
+    why: 어제(1일 전) 쓴 메모 m12 에 을지로 약속 장소가 있다.
+  - id: t06
+    query: 3일 전에 남긴 메모 동기화 충돌 질문
+    categories: [date]
+    paraphrased: false
+    answers: [[bk-13]]
+    why: 3일 전에 저장된 동기화 충돌 질문은 bk-13 이다.
+
+  # --- 종류로 묻는 문항 ---
+  - id: k01
+    query: 창고지기에서 아직 답을 못 찾은 물음들
+    categories: [kind]
+    scope: 창고지기
+    paraphrased: true
+    answers: [[wh-05], [wh-17]]
+    why: 창고지기의 save_question 은 wh-05(지하 오프라인 스캔)와 wh-17(지점 간 이동) 둘이다.
+  - id: k02
+    query: 별똥줍기 저장 파일 형식에 대한 결정
+    categories: [kind]
+    paraphrased: false
+    answers: [[sg-06, sg-07]]
+    why: 저장 형식 결정은 거의 같은 글 sg-06, sg-07 둘이다. 하나면 된다.
+  - id: k03
+    query: 물길 담당자 첫 화면을 바꾸자는 아이디어
+    categories: [kind]
+    paraphrased: true
+    answers: [[wl-09, wl-10]]
+    why: 지도 첫 화면 아이디어는 거의 같은 글 wl-09, wl-10 이다.
+  - id: k04
+    query: 책갈피 앱 안내 문장 말투에 대한 사용자 취향
+    categories: [kind]
+    paraphrased: true
+    answers: [[bk-12]]
+    why: 문구 말투 선호는 bk-12 다.
+  - id: k05
+    query: 물길 데이터 처리 쿼리를 어떻게 쓰길 원하는지에 대한 선호
+    categories: [kind]
+    paraphrased: true
+    answers: [[wl-14]]
+    why: 손으로 쓴 SQL 파일 선호는 wl-14 다.
+  - id: k06
+    query: 별똥줍기 충돌 레이어에 관한 결정
+    categories: [kind]
+    paraphrased: false
+    answers: [[sg-04]]
+    why: 충돌 레이어 다섯 개 고정 결정은 sg-04 다.
+  - id: k07
+    query: 지금 재고 원장이 쓰기로 한 데이터베이스 결정
+    categories: [kind]
+    paraphrased: true
+    answers: [[wh-02]]
+    why: SQLite(wh-01)에서 PostgreSQL 로 바꾼 최신 결정은 wh-02 다.
+  - id: k08
+    query: GDScript 코드 쓰는 방식에 대한 선호
+    categories: [kind]
+    paraphrased: false
+    answers: [[sg-12]]
+    why: 정적 타입 선호는 sg-12 다.
+  - id: k09
+    query: 물길 결측 때문에 위험 알림이 안 나갈 수 있다는 열린 질문
+    categories: [kind]
+    paraphrased: false
+    answers: [[wl-05]]
+    why: 결측과 위험 알림을 묻는 save_question 은 wl-05 다.
+  - id: k10
+    query: 창고지기 순환 실사로 바꾸자는 보류된 제안
+    categories: [kind]
+    paraphrased: false
+    answers: [[wh-06]]
+    why: 순환 실사 아이디어(보류)는 wh-06 이다.
+
+  # --- 일반 문항 ---
+  - id: o01
+    query: 특정 태블릿과 폰에서 카메라로 상품 코드를 거의 못 읽던 원인
+    categories: [plain]
+    paraphrased: true
+    answers: [[wh-04]]
+    why: 큰 해상도 프레임 처리 시간이 원인이었다는 교훈 wh-04.
+  - id: o02
+    query: 분기 재고 조사에서 수량이 안 맞았던 이유
+    categories: [plain]
+    paraphrased: true
+    answers: [[wh-07]]
+    why: 포장 단위 환산 계수가 비어 있던 실사 결과 wh-07.
+  - id: o03
+    query: API 응답에 새로 넣은 칸이 화면에서 안 보이던 원인
+    categories: [plain]
+    paraphrased: true
+    answers: [[wh-08, wh-09]]
+    why: Fastify 응답 스키마 누락 교훈 wh-08 과 거의 같은 글 wh-09.
+  - id: o04
+    query: API 오류 응답 모양에 대한 선호
+    categories: [plain]
+    paraphrased: false
+    answers: [[wh-10, wh-11]]
+    why: 같은 선호 글 wh-10, wh-11.
+  - id: o05
+    query: 마이그레이션 파일 이름 규칙
+    categories: [plain]
+    paraphrased: false
+    answers: [[wh-18]]
+    why: 네 자리 일련번호 선호 wh-18.
+  - id: o06
+    query: 본점에서 다른 매장으로 물건을 옮길 때 장부에 어떻게 적을지 고민
+    categories: [plain]
+    paraphrased: true
+    answers: [[wh-17]]
+    why: 지점 간 재고 이동 기록 질문 wh-17.
+  - id: o07
+    query: 별 꼬리 효과가 일부 폰에서 검은 네모로 보이던 문제
+    categories: [plain]
+    paraphrased: true
+    answers: [[sg-09, sg-10]]
+    why: 셰이더 정밀도 교훈 sg-09 와 같은 글 sg-10.
+  - id: o08
+    query: 날짜를 씨앗값으로 쓰는 하루 한 판 모드
+    categories: [plain]
+    paraphrased: false
+    answers: [[sg-11]]
+    why: 오늘의 하늘 모드 아이디어 sg-11.
+  - id: o09
+    query: 게임 그림·소리 파일 이름 붙이는 규칙
+    categories: [plain]
+    paraphrased: true
+    answers: [[sg-16]]
+    why: 자원 파일 접두어 선호 sg-16.
+  - id: o10
+    query: 방패를 켠 채 운석과 황금 별이 동시에 닿으면 어떻게 처리해?
+    categories: [plain]
+    paraphrased: false
+    answers: [[sg-05]]
+    why: 동시 충돌 처리 순서를 묻는 질문 sg-05.
+  - id: o11
+    query: 수집 서버가 DB 에 못 쓴 값을 모아 두는 곳
+    categories: [plain]
+    paraphrased: true
+    answers: [[wl-08]]
+    why: 보류 함(ingest_dead_letters) 결정 wl-08.
+  - id: o12
+    query: 짧은 결측 보간에 스플라인을 쓰지 않은 이유
+    categories: [plain]
+    paraphrased: false
+    answers: [[wl-04]]
+    why: 선형 보간을 고른 결정 wl-04.
+  - id: o13
+    query: 같은 책이 종이책과 전자책으로 따로 잡히는 문제
+    categories: [plain]
+    paraphrased: true
+    answers: [[bk-05, bk-06]]
+    why: 판본 묶기 질문 bk-05 와 거의 같은 글 bk-06.
+  - id: o14
+    query: 시력이 약한 사용자를 위한 글씨 크기 대응
+    categories: [plain]
+    paraphrased: true
+    answers: [[bk-07, bk-08]]
+    why: 글자 크기 배율 결정 bk-07 과 같은 글 bk-08.
+  - id: o15
+    query: 통계 그래프를 외부 라이브러리 없이 직접 그리기로 한 이유
+    categories: [plain]
+    paraphrased: true
+    answers: [[bk-04]]
+    why: react-native-svg 직접 그리기 결정 bk-04.
+  - id: o16
+    query: 화면 코드 폴더를 어떻게 나누길 원하는지
+    categories: [plain]
+    paraphrased: true
+    answers: [[bk-14]]
+    why: 기능별 폴더 선호 bk-14.
+  - id: o17
+    query: 서지안한테 줄 선물 뭐로 하려고 했지?
+    categories: [plain]
+    paraphrased: true
+    answerPhrase: "수동 원두 그라인더"
+    answers: [[m18]]
+    why: 집들이 선물 메모 m18.
+  - id: o18
+    query: 망원시장에서 맛있었던 떡
+    categories: [plain]
+    paraphrased: false
+    answerPhrase: "꿀떡이 제일 맛있었음"
+    answers: [[m11]]
+    why: 떡집 메모 m11.
+  - id: o19
+    query: 치과 예약이 언제였더라
+    categories: [plain]
+    paraphrased: false
+    answerPhrase: "내일 오전 10시 반 치과 스케일링 예약"
+    answers: [[m01]]
+    why: 치과 스케일링 예약 메모 m01.
+  - id: o20
+    query: 내가 못 먹는 채소가 뭐였지
+    categories: [plain]
+    paraphrased: true
+    answerPhrase: "나는 오이가 정말 싫다"
+    answers: [[m20]]
+    why: 오이를 싫어한다는 지속 선호 메모 m20.
+  - id: o21
+    query: 권태오는 무슨 음료를 즐겨 마셔?
+    categories: [plain]
+    paraphrased: true
+    answerPhrase: "아이스 아메리카노만 마신다"
+    answers: [[m26]]
+    why: 권태오의 아이스 아메리카노 메모 m26.
+  - id: o22
+    query: 노은채랑 같이 식사할 때 조심할 것
+    categories: [plain]
+    paraphrased: true
+    answerPhrase: "땅콩 알레르기가 있음"
+    answers: [[m16]]
+    why: 땅콩 알레르기 메모 m16.
+  - id: o23
+    query: 별똥줍기 목표 프레임을 낮춘 이유
+    categories: [plain]
+    paraphrased: true
+    answers: [[sg-02]]
+    why: 60fps 에서 30fps 로 바꾼 결정 sg-02.
+  - id: o24
+    query: 집계 간격을 15분으로 줄인 이유
+    categories: [plain]
+    paraphrased: false
+    answers: [[wl-02]]
+    why: 1시간에서 15분으로 바꾼 결정 wl-02.
+  - id: o25
+    query: 검진 받기 전날 지켜야 할 것
+    categories: [plain]
+    paraphrased: true
+    answerPhrase: "전날 밤 9시부터 물 말고는 아무것도 먹지 말 것"
+    answers: [[m09]]
+    why: 건강검진 전날 금식 메모 m09.
+  - id: o26
+    query: 영화 볼 때 자막이랑 더빙 중 어느 쪽을 좋아해?
+    categories: [plain]
+    paraphrased: false
+    answerPhrase: "항상 자막판으로 본다"
+    answers: [[m22]]
+    why: 자막판 선호 메모 m22.
+  # --- 단계 D 평가 보강(D0, 판정 R48·R49·R58): 청크 없는 긴 글 뒷부분(tail) ---
+  # tail 은 청크로 나뉘지 않는 긴 글의 뒤쪽(본문 1,000자 이후, 실제 토큰 520 이후)에만 있는 구절이다.
+  # 이 묶음의 문항은 모두 그 글의 프로젝트 범위로 묻는다 — 범위 없이 부른 recall_context 는 프로젝트 없는
+  # 기억만 보므로, 범위가 없으면 답 구절 지표가 구조적으로 0 이 된다.
+  - id: tl01
+    query: 창고지기 새 품목 분류에서 얼린 생선이나 새우 같은 건 무슨 코드로 묶기로 했지?
+    categories: [tail]
+    scope: 창고지기
+    paraphrased: true
+    tail: { key: wh-19, phrase: 냉동 수산물은 F07 로 정했고 }
+    answerPhrase: "냉동 수산물은 F07 로 정했고"
+    answers: [[wh-19]]
+    why: wh-19 마지막 문단에만 냉동 수산물 분류 코드 F07 이 있다. wh-20·wh-21 은 앞부분만 같고 이름 규칙이 없다.
+  - id: tl02
+    query: 품목 분류 개편 회의에서 냉동 수산물 분류 코드를 뭐로 확정했어?
+    categories: [tail]
+    scope: 창고지기
+    paraphrased: false
+    tail: { key: wh-19, phrase: 냉동 수산물은 F07 로 정했고 }
+    answerPhrase: "냉동 수산물은 F07 로 정했고"
+    answers: [[wh-19]]
+    why: wh-19 끝의 이름 규칙 문단. 같은 회의 첫머리를 공유하는 경쟁 글 wh-20 이 있다.
+  - id: tl03
+    query: 별똥줍기 튜토리얼에서 끌기 동작을 보여 주는 손 모양 그림은 몇 초짜리로 바꿨지?
+    categories: [tail]
+    scope: 별똥줍기
+    paraphrased: true
+    tail: { key: sg-17, phrase: 1.8초에서 0.9초로 줄이고 }
+    answerPhrase: "1.8초에서 0.9초로 줄이고"
+    answers: [[sg-17]]
+    why: sg-17 마지막 문단에만 안내 그림 길이(1.8초 → 0.9초)가 있다. sg-18·sg-19 는 같은 이탈 숫자로 시작한다.
+  - id: tl04
+    query: 튜토리얼 이탈 분석 회의에서 셋째 화면 손가락 안내 그림 길이를 어떻게 정했어?
+    categories: [tail]
+    scope: 별똥줍기
+    paraphrased: false
+    tail: { key: sg-17, phrase: 1.8초에서 0.9초로 줄이고 }
+    answerPhrase: "1.8초에서 0.9초로 줄이고"
+    answers: [[sg-17]]
+    why: sg-17 끝 문단. 셋째 화면 문구만 다룬 경쟁 글 sg-19 가 있다.
+  - id: tl05
+    query: 물길 가을 출장 때 하류 3번 측정함 뚜껑 안에 물이 맺히던 건 어떻게 처리했어?
+    categories: [tail]
+    scope: 물길
+    paraphrased: true
+    tail: { key: wl-17, phrase: 방수 패킹은 실리콘 재질로 바꾸고 }
+    answerPhrase: "방수 패킹은 실리콘 재질로 바꾸고"
+    answers: [[wl-17]]
+    why: wl-17 마지막 문단에만 하류 3번 함체 패킹 교체가 있다. wl-18·wl-19 는 같은 출장으로 시작한다.
+  - id: tl06
+    query: 가을 현장 점검 출장에서 하류 3번 함체 방수 패킹은 어떻게 했어?
+    categories: [tail]
+    scope: 물길
+    paraphrased: false
+    tail: { key: wl-17, phrase: 방수 패킹은 실리콘 재질로 바꾸고 }
+    answerPhrase: "방수 패킹은 실리콘 재질로 바꾸고"
+    answers: [[wl-17]]
+    why: wl-17 끝 문단. 점검 일정만 적은 경쟁 글 wl-18 이 있다.
+  # --- 단계 D 평가 보강(D0): 식별자(지어낸 커밋 해시·함수 이름) ---
+  - id: ix01
+    query: 9c2fe1a07 커밋에서 뭘 고쳤지?
+    categories: [identifier]
+    scope: 책갈피
+    paraphrased: false
+    answerPhrase: "표지 이미지 캐시 만료를 7일로"
+    answers: [[bk-15]]
+    why: bk-15 가 커밋 9c2fe1a07 의 변경(표지 캐시 만료 7일)을 적는다.
+  - id: ix02
+    query: rollStarBurst 는 어디서 불러?
+    categories: [identifier]
+    scope: 별똥줍기
+    paraphrased: false
+    answerPhrase: "ComboTracker 의 on_combo_reached 콜백에서만"
+    answers: [[sg-20]]
+    why: sg-20 이 rollStarBurst 를 부르는 곳을 한 곳으로 정했다.
+  # --- 단계 D 평가 보강(D0, 판정 R48): 영어·코드가 섞인 긴 AI 기록(long_mixed) ---
+  # 정답 글은 지금 추정기(token-counter)로는 2000 아래라 청크가 없지만 실제 토큰은 1,000~4,500 이다.
+  # 단계 F 의 첫 작업이 추정기를 고치면 이 글들은 청크로 나뉘어 이 범주의 수치가 움직인다.
+  - id: lm01
+    query: 물길 수위 요약 CSV 를 엑셀에서 열 때 한글이 안 깨지게 파일 맨 앞에 뭘 넣었어?
+    categories: [long_mixed]
+    scope: 물길
+    paraphrased: true
+    answerPhrase: "prepend a UTF-8 BOM"
+    answers: [[wl-20]]
+    why: wl-20 의 "Excel compatibility" 절(리랭커 창 5번째, 글 가운데)에 BOM 을 붙인다는 내용이 있다.
+  - id: lm02
+    query: 물길 CSV 내보내기에서 파일 하나에 넣는 최대 행 수는?
+    categories: [long_mixed]
+    scope: 물길
+    paraphrased: true
+    answerPhrase: "caps each file at 50,000 rows"
+    answers: [[wl-20]]
+    why: wl-20 마지막 문장(마지막 창)에 파일당 50,000행 상한이 있다.
+  - id: lm03
+    query: 책갈피 서재 검색 칸 입력 지연(debounce)은 최종적으로 몇 ms 로 정했지?
+    categories: [long_mixed]
+    scope: 책갈피
+    paraphrased: false
+    answerPhrase: "settled on a 180 ms debounce"
+    answers: [[bk-16]]
+    why: bk-16 맨 끝 문단(마지막 창)에 180 ms 로 정한 결론이 있다.
+  - id: lm04
+    query: 책갈피 서재 검색 결과 목록의 FlatList windowSize 를 얼마로 바꿨어?
+    categories: [long_mixed]
+    scope: 책갈피
+    paraphrased: false
+    answerPhrase: "reduced windowSize from 21 to 7"
+    answers: [[bk-16]]
+    why: bk-16 "List virtualisation settings" 절(셋째 창)에 windowSize 21 → 7 이 있다.
+  - id: lm05
+    query: 별똥줍기 고스트 리플레이는 바구니 위치를 초당 몇 번 기록해?
+    categories: [long_mixed]
+    scope: 별똥줍기
+    paraphrased: true
+    answerPhrase: "sampled at 20 Hz"
+    answers: [[sg-21]]
+    why: sg-21 첫 문단(첫 창)에 20 Hz 로 기록한다는 요약이 있다.
+  # --- 단계 E(E3, 판정 R87): 청크로 나뉜 긴 글의 뒷부분 청크에만 답이 있고 프로젝트 범위로 묻는 문항 ---
+  # recall_context 가 접힌 원본 줄에 맞은 청크 글을 싣는지 답 구절 지표로 잰다(설계 7.3). 구절은 detail 범주 검사가
+  # 두 번째 이후 청크 안에만 통째로 있는지 확인한다.
+  - id: dp01
+    query: 재고 원장 쓰기 시험에서 잠금 오류가 터지기 시작한 처리량은 얼마였어?
+    categories: [detail, project_scope]
+    scope: 창고지기
+    paraphrased: true
+    detail: { key: wh-01, phrase: 초당 38건에서 SQLITE_BUSY }
+    answerPhrase: "초당 38건에서 SQLITE_BUSY"
+    answers: [[wh-01]]
+    why: wh-01 의 뒷부분 청크에만 동시 쓰기 시험 결과가 있다.
+  - id: dp02
+    query: 별이 바구니를 통과하던 문제의 최종 처치가 한 프레임에 쓰는 시간은?
+    categories: [detail, project_scope]
+    scope: 별똥줍기
+    paraphrased: true
+    detail: { key: sg-03, phrase: CCD 프레임당 0.4ms }
+    answerPhrase: "CCD 프레임당 0.4ms"
+    answers: [[sg-03]]
+    why: sg-03 의 뒷부분 청크 최종 처치 문단에만 연속 충돌 검사 비용이 있다.
+  - id: dp03
+    query: 수위 기록이 오래 끊긴 구간은 채워 넣지 않고 어떻게 표시하기로 했지?
+    categories: [detail, project_scope]
+    scope: 물길
+    paraphrased: true
+    detail: { key: wl-03, phrase: 3시간 넘는 공백은 보간하지 않고 NaN 으로 두고 gap_long 표시 }
+    answerPhrase: "3시간 넘는 공백은 보간하지 않고 NaN 으로 두고 gap_long 표시"
+    answers: [[wl-03]]
+    why: wl-03 의 뒷부분 청크에만 긴 공백 처리 규칙이 있다.
+  - id: dp04
+    query: 책갈피 로그에 남는 사용자 메일 주소는 어떻게 가리기로 했어?
+    categories: [detail, project_scope]
+    scope: 책갈피
+    paraphrased: true
+    detail: { key: bk-09, phrase: 이메일 앞 2글자만 남기고 마스킹 }
+    answerPhrase: "이메일 앞 2글자만 남기고 마스킹"
+    answers: [[bk-09]]
+    why: bk-09 의 뒷부분 청크에만 이메일 가림 규칙이 있다.

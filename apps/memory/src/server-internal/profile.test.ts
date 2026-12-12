@@ -5,6 +5,7 @@
  * 미지정 저장분 unclassified 합류, 선호 0건 시 설명 포함 성공 응답, ALL-facets vs
  * 단일 facet, idx_kn_memory_type 인덱스 사용(EXPLAIN QUERY PLAN)을 검증한다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../embedding/bge-m3.ts";
@@ -14,7 +15,9 @@ import { SqliteMemoryStore } from "../db/store.ts";
 import { retractSharedMemory } from "../memory/shared-memory-mutations.ts";
 import type { MemoryApiDeps } from "./types.ts";
 import { globalScope, projectValuesScope } from "../test-utils/resolved-scope.ts";
-import { getProfile, NOTE_NONE_CURRENT, NOTE_NONE_STORED, noteForFacet, PROFILE_FACETS } from "./profile.ts";
+import {
+  getProfile, NOTE_NONE_CURRENT, NOTE_NONE_STORED, NOTE_NOT_DIRECT_PREFERENCES, noteForFacet, PROFILE_FACETS, PROFILE_ROWS_SQL,
+} from "./profile.ts";
 
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
@@ -28,7 +31,7 @@ let deps: MemoryApiDeps;
 beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
   store = new SqliteMemoryStore(db, embedder);
-  deps = { store, retriever: {} as never, assembler: {} as never };
+  deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: {} as never, assembler: {} as never };
 });
 afterEach(() => {
   db.close();
@@ -56,7 +59,7 @@ test("유일한 선호를 철회하면 NOTE_NONE_STORED 가 아니라 NOTE_NONE_
 
   const report = getProfile(deps, { scope: globalScope() });
   expect(report).toEqual({
-    facets: {}, note: NOTE_NONE_CURRENT, omitted: { outOfScope: 0, notCurrent: 1 },
+    facets: {}, note: NOTE_NONE_CURRENT, omitted: { outOfScope: 0, notCurrent: 1, derived: 0, notDirect: 0 },
   });
 });
 
@@ -70,7 +73,7 @@ test("다른 프로젝트 소속이라 scope 밖으로 빠진 선호는 outOfSco
 
   const report = getProfile(deps, { scope: projectValuesScope(["my-project"], true) });
   expect(report).toEqual({
-    facets: {}, note: NOTE_NONE_CURRENT, omitted: { outOfScope: 1, notCurrent: 0 },
+    facets: {}, note: NOTE_NONE_CURRENT, omitted: { outOfScope: 1, notCurrent: 0, derived: 0, notDirect: 0 },
   });
 });
 
@@ -249,6 +252,64 @@ test("WP-B1-10R — 원문에서 추출된 자식이 supersede되면 원문 항�
   const report = getProfile(deps, { facet: "stack", scope: globalScope() });
   const originEntry = report.facets.stack!.find((e) => e.id === origin)!;
   expect(originEntry.originMarks).toEqual({ openConflicts: [], supersededClaims: [{ childId: child, replacementId: replacement }] });
+  // 단계 E 7.2 — 추출 자식(파생물)은 프로필 항목이 아니다.
+  expect(report.facets.stack!.some((e) => e.id === child)).toBe(false);
+});
+
+// ── 단계 E 설계 7.2 — 직접 저장된 선호만 ───────────────────────────────────────
+
+test("단계 E 7.2 — save_preference·사람 메모·옛 원본 preference 는 들고, 파생물·store_memory preference 는 빠져 수로만 센다", async () => {
+  const direct = await store.addNode({
+    content: "답은 한글로 쓴다", memoryType: "preference", metadata: { facet: "directives", inputKind: "preference" },
+  });
+  const memo = await store.addNode({ content: "나는 매운 음식을 못 먹는다", memoryType: "preference", metadata: { inputKind: "memo" } });
+  const legacy = await store.addNode({ content: "커밋 메시지는 짧게 쓴다", memoryType: "preference", metadata: { facet: "workflow" } });
+  await store.addNode({
+    content: "회의록은 표로 정리하면 좋다고 들었다", memoryType: "preference", metadata: { inputKind: "general" },
+  });
+  await store.addNode({
+    content: "초록색 노트가 마음에 들어", memoryType: "preference", sourceType: "auto_capture",
+    metadata: { inputKind: "memo", source: "regex" },
+  });
+  await store.addNode({ content: "보리차를 좋아함", memoryType: "preference", sourceType: "llm_extract" });
+
+  const report = getProfile(deps, { scope: globalScope() });
+  const entries = Object.values(report.facets).flat();
+  expect(entries.map((e) => e.id).sort((a, b) => a - b)).toEqual([direct, memo, legacy]);
+  expect(entries.find((e) => e.id === direct)!.inputKind).toBe("preference");
+  expect(entries.find((e) => e.id === memo)!.inputKind).toBe("memo");
+  // inputKind 가 없는 옛 원본은 값을 지어내지 않고 null 로 보인다.
+  expect(entries.find((e) => e.id === legacy)!.inputKind).toBeNull();
+  expect(report.omitted).toEqual({ outOfScope: 0, notCurrent: 0, derived: 2, notDirect: 1 });
+  expect(report.notes).toEqual({ notDirect: NOTE_NOT_DIRECT_PREFERENCES });
+  expect(report.note).toBeUndefined();
+});
+
+test("단계 E 7.2 — 파생 선호만 있으면 항목 0, 저장된 직접 선호 없음 문구와 derived 수", async () => {
+  for (const content of ["수채화 톤이 좋아", "연필 스케치도 마음에 들어", "보리차가 좋아"]) {
+    await store.addNode({
+      content, memoryType: "preference", sourceType: "auto_capture", metadata: { inputKind: "memo", source: "regex" },
+    });
+  }
+  const report = getProfile(deps, { scope: globalScope() });
+  expect(report).toEqual({
+    facets: {}, note: NOTE_NONE_STORED, omitted: { outOfScope: 0, notCurrent: 0, derived: 3, notDirect: 0 },
+  });
+});
+
+test("단계 E 7.2 — 범위 밖 파생물은 어느 수에도 들지 않고, 범위 밖 직접 선호만 outOfScope 로 센다", async () => {
+  await store.addNode({
+    content: "다른 프로젝트 조각이 좋아", memoryType: "preference", project_id: "other-project",
+    sourceType: "auto_capture", metadata: { inputKind: "memo", source: "regex" },
+  });
+  await store.addNode({
+    content: "다른 프로젝트 직접 선호", memoryType: "preference", project_id: "other-project",
+    metadata: { inputKind: "preference" },
+  });
+  const report = getProfile(deps, { scope: projectValuesScope(["my-project"], true) });
+  expect(report).toEqual({
+    facets: {}, note: NOTE_NONE_CURRENT, omitted: { outOfScope: 1, notCurrent: 0, derived: 0, notDirect: 0 },
+  });
 });
 
 test("전역 memory_type='preference' 조회는 idx_kn_memory_type 커버링 색인을 탄다(전수 스캔 아님 — D-D)", async () => {
@@ -256,9 +317,7 @@ test("전역 memory_type='preference' 조회는 idx_kn_memory_type 커버링 색
   // 프로덕션 getProfile 과 같은 파라미터 바인딩 형태로 계획을 본다(리터럴 SQL 을
   // 복제하면 프로덕션 쿼리가 바뀔 때 검증 대상이 어긋난다).
   const plan = db
-    .prepare(
-      "EXPLAIN QUERY PLAN SELECT * FROM knowledge_nodes WHERE memory_type = ? ORDER BY created_at DESC, id DESC",
-    )
+    .prepare(`EXPLAIN QUERY PLAN ${PROFILE_ROWS_SQL}`)
     .all("preference") as Array<{ detail: string }>;
   const detail = plan.map((p) => p.detail).join(" ");
   expect(detail).toContain("idx_kn_memory_type");

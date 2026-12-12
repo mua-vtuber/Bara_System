@@ -31,6 +31,7 @@ import {
   EXTRACTOR_MAX_OUTPUT_TOKENS_MIN,
 } from "./extractor-output-limit.ts";
 import { ExtractionOutputTruncatedError } from "./extractor-internal/response-errors.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 /** 쪼갤 가치가 있어(절 접속어미 여럿) 짧은 단일 의미 건너뛰기에 걸리지 않는 입력. */
 const INPUT_TEXT =
@@ -163,7 +164,7 @@ afterAll(() => {
 });
 
 function extractorFor(client: ObservableLlmClient, maxOutputTokens?: number): MemoryExtractor {
-  return new MemoryExtractor(client, store, embedder, maxOutputTokens === undefined ? {} : { maxOutputTokens });
+  return new MemoryExtractor(client, store, embedder, { conflictScan: createTestConflictScan(store, embedder), ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }) });
 }
 
 async function caught(promise: Promise<unknown>): Promise<unknown> {

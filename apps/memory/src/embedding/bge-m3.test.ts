@@ -3,6 +3,8 @@ import { Bgem3Embedder } from "./bge-m3";
 
 const MODEL_LOAD_TIMEOUT_MS = 120_000;
 const EMBED_TIMEOUT_MS = 30_000;
+/** 실제 8190 토큰을 다 쓰는 임베딩은 이 PC 에서 한 번에 10초 넘게 걸린다. */
+const LONG_EMBED_TIMEOUT_MS = 120_000;
 
 function cosineNorm(a: Float32Array, b: Float32Array): number {
   let dot = 0;
@@ -100,44 +102,45 @@ describe("Bgem3Embedder — single text", () => {
   test(
     "handles long text beyond 8192 tokens (truncates internally)",
     async () => {
-      const longText = "메모리 ".repeat(5000); // > 8192 tokens
+      const longText = "메모리 ".repeat(5000); // 실제 약 15,000 토큰 > 8190
       const v = await embedder.embed(longText);
       expect(v.length).toBe(1024);
       expect(l2NormSq(v)).toBeCloseTo(1.0, 4);
     },
-    EMBED_TIMEOUT_MS,
+    LONG_EMBED_TIMEOUT_MS,
   );
 
-  // --- 감사 H2: 사전 토큰 절단 결정론 (Task 3) ---
-  // transformers.js v4.2.0 는 pipe() 에 넘긴 max_length 를 묵음 무시하고,
-  // 토크나이저 config 에 한도가 없으면 model_max_length 가 Infinity 라 전혀
-  // 안 자른다. 우리 코드가 truncateToBudget 로 입력을 먼저 잘라 결정론을 만든다.
+  // --- 감사 H2·단계 F 설계 2.3: 사전 토큰 절단 결정론 ---
+  // transformers.js v4.2.0 는 pipe() 에 넘긴 max_length 를 묵음 무시하고 토크나이저
+  // model_max_length 까지 말없이 자른다(설정에 한도가 없으면 Infinity). 우리 코드가
+  // truncateToEmbedBudget 으로 실제 토큰을 세어 8190(8192 − 특수 토큰 2) 안으로 먼저 자른다.
+  // 아래 글의 실제 토큰 수는 2026-12-10 F0 이 bge-m3 토크나이저로 잰 값이다(특수 토큰 제외).
 
   test(
     "over-budget text still yields a 1024-dim normalized vector",
     async () => {
-      // 8192 token 한도를 넉넉히 넘기는 한국어 글(글자당 2 token → 6000자 ≈ 12000 token).
-      const overBudget = "기억을 저장한다 ".repeat(750);
+      // 실제 약 12,000 토큰인 한국어 글 — 한도 8190 을 넉넉히 넘는다.
+      const overBudget = "기억을 저장한다 ".repeat(3000);
       const v = await embedder.embed(overBudget);
       expect(v.length).toBe(1024);
       expect(l2NormSq(v)).toBeCloseTo(1.0, 4);
     },
-    EMBED_TIMEOUT_MS,
+    LONG_EMBED_TIMEOUT_MS,
   );
 
   test(
-    "deterministic truncation — two texts identical for the first 8192 tokens but differing only past the budget yield cosine ≈ 1.0",
+    "deterministic truncation — two texts identical for the first 8190 tokens but differing only past the budget yield cosine ≈ 1.0",
     async () => {
-      // 앞 8192 token 분량을 한도보다 넉넉히 넘겨 빚는다(글자당 2 token → 5000자 ≈ 10000 token).
-      // 사전 절단이 양쪽을 같은 prefix 로 자르므로 꼬리는 벡터에 안 들어간다.
-      const sharedPrefix = "기억의 단위는 글이다 ".repeat(500);
+      // 공통 앞부분만 실제 약 10,500 토큰이라 한도 8190 을 넘는다. 사전 절단이 양쪽을 같은 앞부분으로
+      // 자르므로 꼬리는 벡터에 안 들어간다.
+      const sharedPrefix = "기억의 단위는 글이다 ".repeat(1500);
       const a = sharedPrefix + " 꼬리가 다른 첫 번째 글의 결말 부분입니다.";
       const b = sharedPrefix + " 완전히 다른 두 번째 글의 마무리 문장이며 길이도 다릅니다 그래서 비교가 된다.";
       const va = await embedder.embed(a);
       const vb = await embedder.embed(b);
       expect(cosineNorm(va, vb)).toBeCloseTo(1.0, 5);
     },
-    EMBED_TIMEOUT_MS,
+    LONG_EMBED_TIMEOUT_MS,
   );
 
   test(

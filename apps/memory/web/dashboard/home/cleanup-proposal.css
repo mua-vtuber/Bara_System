@@ -44,7 +44,22 @@
 .proposal-outcome--failed { color: var(--danger); }
 .proposal-outcome--skipped { color: var(--text-dim); }
 .proposal-refresh-retry { margin-top: var(--sp-3); }
+/* 충돌 정리·중복 합치기 카드(단계 F 설계 4.7) — 두 기억 나란히 + 결정 버튼. 기존 변수만 쓴다. */
+.proposal-cm__pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); margin-bottom: var(--sp-4); }
+.proposal-cm__side { padding: var(--sp-3); border: 1px solid var(--border); }
+.proposal-cm__side h4 { margin: 0 0 var(--sp-2); }
+.proposal-cm__meta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); font-size: var(--fs-sm); }
+.proposal-cm__link { color: var(--accent); }
+.proposal-cm__excerpt { margin: var(--sp-3) 0 0; padding: var(--sp-3); border-left: 3px solid var(--accent); white-space: pre-wrap; line-height: 1.6; background: var(--panel-hover-bg); }
+.proposal-cm__decisions { display: flex; flex-wrap: wrap; gap: var(--sp-3); margin-top: var(--sp-3); }
+.proposal-undo { color: var(--warn); }
+/* 정리 제안 화면 아래 '적용된 제안' 구역(판정 R98 F1cx). 기존 변수만 쓴다. */
+.proposal-applied { margin-top: var(--sp-5); padding-top: var(--sp-4); border-top: 1px solid var(--border); }
+.proposal-applied__title { margin: 0 0 var(--sp-2); font-size: var(--fs-lg); }
+.proposal-applied__count { margin: var(--sp-2) 0 var(--sp-3); color: var(--text-soft); font-size: var(--fs-sm); }
+.proposal-applied__status { margin: var(--sp-3) 0 0; color: var(--text-soft); white-space: pre-wrap; }
 @media (max-width: 600px) {
+  .proposal-cm__pair { grid-template-columns: minmax(0, 1fr); }
   .proposal-card { padding: var(--sp-4); }
   .proposal-facts { grid-template-columns: minmax(0, 1fr); }
   .proposal-comparison { grid-template-columns: minmax(0, 1fr); }

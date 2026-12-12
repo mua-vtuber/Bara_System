@@ -34,7 +34,10 @@ import type { ScheduleVisibilityResult } from "./home/dashboard-api.ts";
 import { removeTrashedFromSearch } from "./home/search-result-filter.ts";
 import { memoryIdFromSearch, pageFromLocation } from "./home/memory-link.ts";
 import { renderArchiveList } from "./home/archive-list.ts";
+import { renderConflictList } from "./home/conflict-list.ts";
+import { CONFLICT_STRINGS } from "./home/conflict-strings.ts";
 import { renderCleanupProposal } from "./home/cleanup-proposal.ts";
+import { createAppliedProposalsSection, withAppliedReload } from "./home/cleanup-proposals-applied.ts";
 import { createAutoRegisterPanel, type AutoRegisterPanel } from "./home/auto-register-panel.ts";
 import { ENTITY_REGISTER_STRINGS } from "./home/entity-register-strings.ts";
 import type {
@@ -71,8 +74,10 @@ interface DashboardDom {
   mainPage: HTMLElement;
   archivePage: HTMLElement;
   proposalsPage: HTMLElement;
+  conflictsPage: HTMLElement;
   archiveList: HTMLElement;
   proposalsList: HTMLElement;
+  conflictsList: HTMLElement;
 }
 
 type DashboardComputeState =
@@ -112,7 +117,7 @@ const state: DashboardState = {
 };
 
 const dom = buildShell();
-root.replaceChildren(dom.mainPage, dom.archivePage, dom.proposalsPage);
+root.replaceChildren(dom.mainPage, dom.archivePage, dom.proposalsPage, dom.conflictsPage);
 
 function escapeHtml(value: unknown): string {
   return String(value)
@@ -369,6 +374,9 @@ function buildShell(): DashboardDom {
     proposalsList,
   );
 
+  const conflictsList = el("div", { className: "dash-secondary-list" }, loadingState(CONFLICT_STRINGS.loading));
+  const conflictsPage = secondaryPage("conflicts", CONFLICT_STRINGS.title, CONFLICT_STRINGS.hint, conflictsList);
+
   function clearSearchSurface(): void {
     state.searchRequestId += 1;
     state.searchFeedback = null;
@@ -415,8 +423,10 @@ function buildShell(): DashboardDom {
     mainPage,
     archivePage,
     proposalsPage,
+    conflictsPage,
     archiveList,
     proposalsList,
+    conflictsList,
   };
 }
 
@@ -450,6 +460,7 @@ function renderNav(): void {
   const current: NavRailItem =
     state.page === "archive" ? "archive" :
     state.page === "proposals" ? "proposals" :
+    state.page === "conflicts" ? "conflicts" :
     "dashboard";
   navHost?.replaceChildren(renderNavRail(current));
 }
@@ -458,6 +469,7 @@ function renderPage(): void {
   dom.mainPage.hidden = state.page !== "main";
   dom.archivePage.hidden = state.page !== "archive";
   dom.proposalsPage.hidden = state.page !== "proposals";
+  dom.conflictsPage.hidden = state.page !== "conflicts";
   renderNav();
 }
 
@@ -478,6 +490,7 @@ async function switchPage(page: DashboardPage): Promise<void> {
   autoRegisterVisible = autoRegisterNowVisible;
   if (page === "archive") await renderArchive();
   if (page === "proposals") await renderProposals();
+  if (page === "conflicts") dom.conflictsList.replaceChildren(renderConflictList(() => refreshCoreData(true)));
 }
 
 function renderStatus(): void {
@@ -1007,12 +1020,16 @@ async function renderProposals(): Promise<void> {
     more.hidden = pendingIds.size >= total;
   };
 
-  async function onChanged(id: string): Promise<void> {
+  // 적용된 충돌 정리·중복 합치기 제안 — 다시 연 화면에서도 되돌리기에 닿게 한다(판정 R98 F1cx).
+  const applied = createAppliedProposalsSection(() => refreshCoreData(true));
+
+  // 처리 결과 카드는 남겨 두고 목록 갱신만 수행한다. 재시도도 읽기 요청만 보낸다.
+  // 승인 직후 '적용된 제안' 구역도 다시 읽어 방금 적용한 제안이 거기서 바로 되돌려지게 한다(판정 R100 F1by).
+  const onChanged = withAppliedReload(applied, async (id: string): Promise<void> => {
     if (pendingIds.delete(id)) revision += 1;
-    // 처리 결과 카드는 남겨 두고 목록 갱신만 수행한다. 재시도도 읽기 요청만 보낸다.
     const [, remaining] = await Promise.all([refreshCoreData(true), listCleanupProposals(1)]);
     updateCount(remaining.total);
-  }
+  });
 
   async function loadMore(): Promise<void> {
     if (loading) return;
@@ -1058,8 +1075,8 @@ async function renderProposals(): Promise<void> {
     }
   }
   more.addEventListener("click", () => void loadMore());
-  dom.proposalsList.replaceChildren(count, cards, status, more);
-  await loadMore();
+  dom.proposalsList.replaceChildren(count, cards, status, more, applied.root);
+  await Promise.all([loadMore(), applied.reload()]);
 }
 
 window.addEventListener("hashchange", () => void switchPage(pageFromHash()));

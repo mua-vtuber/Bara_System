@@ -182,6 +182,8 @@ test("tools/list = 정확히 19종(이름 배열 정렬 비교)", async () => {
       "update_memory",
       "supersede_memory",
       "retract_memory",
+      // 충돌 아님 1종(2026-12-08 단계 C 6.5).
+      "dismiss_conflict",
       // 사용 안내 1종(2026-10-21 spec 12.1).
       "get_usage_guide",
     ].sort(),
@@ -212,10 +214,15 @@ test("비노출 확인 — 승인·거절/설정/삭제/백업/run 시작·취�
 // 사실 계약(선택 칸 규칙·echo verbatim 등)이 사라지면 여기서 먼저 실패한다.
 
 const DESCRIPTION_PINS: Record<keyof typeof TOOL_DESCRIPTIONS, string[]> = {
-  update_memory: ["expectedRevision", "requestId", "CONFLICT", "hashtags"],
+  update_memory: ["expectedRevision", "requestId", "CONFLICT", "hashtags", "tags to replace the tag line"],
   supersede_memory: ["explicit change", "replacementId", "same project", "history"],
   retract_memory: ["Withdraw", "expectedRevision", "without permanently deleting"],
-  recall_context: ["session start", "Default scope is global", "token budget", "get_memory"],
+  dismiss_conflict: ["not conflicting", "until either claim changes", "after the user confirms both hold"],
+  recall_context: [
+    "session start", "Default scope is global", "token budget", "get_memory",
+    // 단계 E 7.3 — 긴 기억은 맞은 부분으로 잘리고 잘림·빠짐이 응답 칸에 드러난다.
+    "cut to the parts matching the query", "truncatedIds, budgetOmittedIds and matchedPartsOmitted",
+  ],
   search_memory: [
     "no memory of previous sessions", // deficit
     "before starting substantive work", // trigger
@@ -223,6 +230,7 @@ const DESCRIPTION_PINS: Record<keyof typeof TOOL_DESCRIPTIONS, string[]> = {
     "DO NOT SEARCH in the server instructions", // routing(검색 금지 규칙은 instructions 가 단일 보유)
     "Only `query` is required", // 기존 사실 계약
     "`appliedFilters`", // 기존 사실 계약(적용 불가 필터는 조용히 빠지므로 확인 지시)
+    "each row is one distinct memory; matchedVia", // 단계 E 3장 — index 접기
     // contextBudget·since/until 계약은 칸 설명이 보유한다 — FIELD_DESCRIPTION_PINS 참조.
   ],
   get_memory: [
@@ -230,12 +238,15 @@ const DESCRIPTION_PINS: Record<keyof typeof TOOL_DESCRIPTIONS, string[]> = {
     "need its exact wording", // trigger
     "misreport what the user actually recorded", // consequence
     "not-found if the id does not exist", // 기존 사실 계약
+    "revision summary (revisions)", // 단계 E 4장 — 개정 요약
   ],
   list_recent: [
     "each session starts blank", // deficit
     "unanchored reference", // trigger
     "re-explain context", // consequence
     "default 10, max 100", // 기존 사실 계약
+    "not derived parts", // 단계 E 4.4 — 파생물 제외
+    "openConflicts true", // 단계 E 5장 — 열린 충돌 목록
   ],
   store_memory: [
     "lost when it ends unless written down", // deficit
@@ -243,7 +254,8 @@ const DESCRIPTION_PINS: Record<keyof typeof TOOL_DESCRIPTIONS, string[]> = {
     // consequence(실제 저장 동작) — T16 이후 중복은 두 갈래다: 정확 재입력은 흡수,
     // 유사 중복은 DUPLICATE 거부 + force 우회. 문안이 두 갈래를 다 말해야 한다.
     "Exact repeats are absorbed", // consequence(정확 중복 = 흡수)
-    "near-duplicate is refused with code DUPLICATE", // consequence(유사 중복 = 거부)
+    // 유사 중복 검사는 설정(writeGuard.duplicateCheck)으로 끌 수 있어 "can be"(단계 E 설계 8.2).
+    "near-duplicate can be refused with code DUPLICATE", // consequence(유사 중복 = 거부)
     "Do NOT use it for user preferences: call save_preference", // routing
     "the typed save_* tools route those", // routing
   ],
@@ -285,6 +297,7 @@ const DESCRIPTION_PINS: Record<keyof typeof TOOL_DESCRIPTIONS, string[]> = {
     "echo them back verbatim", // 기존 사실 계약
     "targetKey, inputFingerprint and stageVersion", // 기존 사실 계약
     "regexStrengthen | personLink | lensDraft", // 기존 사실 계약
+    "entityRegister | conflictResolve | duplicateMerge", // 충돌 정리·중복 합치기 단계(2026-12-08 단계 F)
   ],
   cleanup_submit_proposal: [
     "lost unless it is filed", // deficit
@@ -312,6 +325,7 @@ const DESCRIPTION_PINS: Record<keyof typeof TOOL_DESCRIPTIONS, string[]> = {
     "Takes no arguments", // 기존 사실 계약
     "exactly one firstBlockingCause", // 기존 사실 계약
     "not a live probe", // 기존 사실 계약(리뷰 Minor — embedder 단계 정직 한계)
+    "warnings and unreadableProtectUntil", // 단계 E 6.2 — 막지 않는 문제 칸
   ],
   get_usage_guide: [
     "before your first save in a session", // trigger
@@ -326,6 +340,7 @@ const DESCRIPTION_PINS: Record<keyof typeof TOOL_DESCRIPTIONS, string[]> = {
     "Optional facet narrows to one of", // 기존 사실 계약(facet enum)
     "grouped under unclassified, never guessed", // 기존 사실 계약(오분류 금지)
     "not an error", // 기존 사실 계약(0건 정직 응답)
+    "Lists only preferences saved with save_preference", // 단계 E 7.2 — 직접 저장 선호만
   ],
 };
 
@@ -400,7 +415,7 @@ test("tools/list annotations — 쓰기 7종은 readOnly false + destructive fal
 
 test("tools/list annotations — 14종 전부 title 노출 + 단일 출처 맵과 일치", async () => {
   const tools = await listTools();
-  expect(tools.length).toBe(19);
+  expect(tools.length).toBe(20);
   for (const tool of tools) {
     const expected = TOOL_ANNOTATIONS[tool.name as keyof typeof TOOL_ANNOTATIONS];
     expect(`${tool.name}: ${tool.annotations?.title}`).toBe(`${tool.name}: ${expected.title}`);
@@ -421,6 +436,24 @@ const FIELD_DESCRIPTION_PINS: Array<[tool: string, field: string, pin: string]> 
   ["search_memory", "until", "YYYY-MM-DD"],
   ["search_memory", "contextBudget", "ignored when responseMode is index"],
   ["search_memory", "responseMode", "call get_memory with the ids you need"],
+  // 단계 E 3장·2장 — index 줄 칸 이름과 점수의 뜻.
+  ["search_memory", "responseMode", "inputKind, oneLine, entities, savedDate} plus score"],
+  ["search_memory", "responseMode", "matchedVia"],
+  ["search_memory", "responseMode", "is not a confidence"],
+  ["search_memory", "responseMode", "rows with rerankScored false or positionPreserved have no score"],
+  // 단계 E 6.1 — 날짜 범위는 저장 날짜도 본다.
+  ["search_memory", "since", "or whose saved date falls in"],
+  ["search_memory", "since", "savedOnlyIds"],
+  // 지침에서 옮긴 문장(P14) — project 칸, 수정 도구 3종의 requestId 칸.
+  ["search_memory", "project", "does not limit results to that project"],
+  ["search_memory", "inputKind", "match none"],
+  ["search_memory", "status", "disputed appears only in hide mode or older data"],
+  ["search_memory", "autoDateRange", "explicit since/until still apply"],
+  ["list_recent", "openConflicts", "unresolved conflict pairs"],
+  ["update_memory", "requestId", "Reuse only for identical retries"],
+  ["supersede_memory", "requestId", "Reuse only for identical retries"],
+  ["retract_memory", "requestId", "Reuse only for identical retries"],
+  ["update_memory", "tags", "removes all tags"],
   ["save_preference", "facet", "Set it when the category is clear"],
   ["cleanup_run_status", "runId", "no tool returns one"],
 ];
@@ -509,7 +542,22 @@ const INSTRUCTION_PINS: Array<[label: string, pin: string]> = [
   ["chain-close", "end with a comma or line break"],
   ["chain-reuse", "do not coin synonyms"],
   ["hashtag-warnings", "hashtagWarnings"],
+  // 11. 2026-12-08 단계 E 설계 8.1 — 종류·상태로 좁히기, 날짜 말 자동 필터 끄기, 저장 뒤 충돌 처리.
+  ["narrow-kind-status", "inputKind or status"],
+  ["auto-date-off", "autoDateRange false"],
+  ["dismiss-conflict", "dismiss_conflict"],
+  ["conflicts-after-save", "Conflicts found after saving appear in get_memory and search conflicts"],
+  ["duplicate-optional", "can return code DUPLICATE"],
 ];
+
+/** 지침에 쓰지 않는 설정 의존 주장(설계 8.2) — 충돌 뒤 상태와 "반드시 거절" 문장. */
+const INSTRUCTION_FORBIDDEN_PHRASES = ["becomes disputed", "both stay active", "save returns code DUPLICATE"];
+
+test("instructions — 설정에 따라 달라지는 주장이 없다(단계 E 설계 8.2)", () => {
+  for (const text of [MCP_INSTRUCTIONS, buildMcpInstructions("read-only")]) {
+    for (const phrase of INSTRUCTION_FORBIDDEN_PHRASES) expect(`${phrase}: ${text.includes(phrase)}`).toBe(`${phrase}: false`);
+  }
+});
 
 test("instructions 고정 — spec G 계약 8항목 문구 보존", () => {
   for (const [label, pin] of INSTRUCTION_PINS) {

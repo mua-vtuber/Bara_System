@@ -5,6 +5,7 @@
  *   - 시스템 프롬프트의 importance 하한 = 추출기가 실제로 버리는 하한(생성자 minImportance).
  *   - 추출 요청은 생각 끄기(think:false)를 싣고, 오늘 날짜를 보내지 않는다.
  *   - memoryType 한 줄 정의와 few-shot 예시가 서로 맞는다.
+ *   - 2026-12-08: preference 정의는 글쓴이 본인의 지속 호불호이고, few-shot 1번의 한 번의 바람은 insight 다.
  *
  * 실제 OllamaClient + 실제 로컬 HTTP 대역 서버(test-utils/provider-stand-in.ts) + 실제 SQLite.
  * 인터페이스를 흉내 내는 객체는 만들지 않는다.
@@ -26,6 +27,7 @@ import {
   buildExtractionMessages,
   buildExtractionSystemPrompt,
 } from "./extractor.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 /** 쪼갤 가치가 있어(절 접속어미 여럿) 짧은 단일 의미 건너뛰기에 걸리지 않는 입력. */
 const INPUT_TEXT =
@@ -63,7 +65,7 @@ function replyWith(items: unknown): void {
 
 function extractor(options: { minImportance?: number } = {}): MemoryExtractor {
   const client = new OllamaClient({ baseUrl: standIn.origin, model: "fixture-model", timeoutMs: 5000 });
-  return new MemoryExtractor(client, store, embedder, options);
+  return new MemoryExtractor(client, store, embedder, { conflictScan: createTestConflictScan(store, embedder), ...(options) });
 }
 
 function sentMessages(): ChatMessage[] {
@@ -162,9 +164,24 @@ describe("memoryType 정의와 few-shot 예시", () => {
     }
   });
 
-  test("few-shot 예시가 다섯 종류를 모두 한 번 이상 보여 준다", () => {
+  // 2026-12-08 단계 B 설계 4.2 2번(Q3, 판정 R8) — few-shot 1번의 "발표는 해보고 싶다." 를 preference 에서
+  // insight 로 바꿨고 새 예시는 넣지 않는다(비겹침 동결 결정). 그래서 few-shot 이 보여 주는 종류에서
+  // preference 가 빠진다 — 옛 기대("다섯 종류 모두")를 이 네 종류로 바꿨다.
+  test("few-shot 예시가 preference 를 뺀 네 종류를 보여 준다", () => {
     const shown = new Set(fewShotItems().map((i) => i.memoryType));
-    for (const type of TYPES) expect(shown.has(type)).toBe(true);
+    expect([...shown].sort()).toEqual(["episode", "fact", "insight", "triple"]);
+  });
+
+  test("노바 예시의 한 번의 바람은 preference 가 아니라 insight", () => {
+    const byContent = new Map(fewShotItems().map((i) => [i.content, i.memoryType]));
+    expect(byContent.get("발표는 해보고 싶다.")).toBe("insight");
+  });
+
+  test("선호 정의는 글쓴이 본인의 지속 호불호", () => {
+    expect(EXTRACTION_SYSTEM_PROMPT).toContain(
+      "- preference: 글쓴이 본인이 오래 지니는 좋아함·싫어함·원함. 한 번의 계획·의견·남의 취향은 아니다.",
+    );
+    expect(EXTRACTION_SYSTEM_PROMPT).not.toContain("- preference: 좋아함·싫어함·원함.");
   });
 
   test("같은 인과 예시 안의 겪은 일은 모두 episode (옛 '시끄러웠다.'=fact 불일치 제거)", () => {

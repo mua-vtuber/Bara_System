@@ -19,6 +19,31 @@ import { nowKst, rowToConceptEdge, rowToEdge } from "./helpers.ts";
 import { warnOnRelationPolicy } from "../../memory/relation-policy.ts";
 import type { Provenance } from "../../memory/provenance-vocabulary.ts";
 
+/**
+ * 연결 통로(getConnectedNodes BFS)가 따라가는 관계 규칙의 단일 출처(작업 D1d, 설계 단계 D
+ * 9장 R-c). 질의는 이 두 목록을 placeholder 로 묶어 쓰고 관계 이름을 따로 적지 않는다.
+ *
+ * - 1단계(씨앗의 바로 옆): related_to·links_to·parent_of·merged_into·supersedes.
+ *   청크·추출 문장에서 원본으로 올라가는 parent_of·merged_into 와 옛 판·새 판을 잇는
+ *   supersedes 는 바로 옆까지만 의미가 있다. contradicts 는 따라가지 않는다(충돌 표시는
+ *   단계 C 의 conflicts 몫).
+ * - 2단계 이후: related_to·links_to 만. parent_of·merged_into 를 두 번 건너면 원본을 거쳐
+ *   형제 청크·문장이 쏟아져 들어온다(형제 홍수). supersedes 도 한 번만 건넌다.
+ *
+ * 목록에 없는 관계 값(옛 DB 에 남은 값 포함)은 어느 단계에서도 따라가지 않는다.
+ */
+export const GRAPH_HOP1_RELATIONS: readonly EdgeRelation[] = [
+  "related_to",
+  "links_to",
+  "parent_of",
+  "merged_into",
+  "supersedes",
+];
+export const GRAPH_HOP2_RELATIONS: readonly EdgeRelation[] = [
+  "related_to",
+  "links_to",
+];
+
 export class EdgeRepository {
   constructor(private readonly db: Database) {}
 
@@ -77,8 +102,9 @@ export class EdgeRepository {
   }
 
   /**
-   * 한 노드에 붙은 'supersedes' 엣지 전체(source·target 양방향). 편집 후 충돌
-   * 재검사(ConflictChecker.recheckAfterEdit)가 기존 충돌 상대를 재평가하는 재료다.
+   * 한 노드에 붙은 'supersedes' 엣지 전체(source·target 양방향). 예전에는 편집 후 충돌
+   * 재검사가 기존 충돌 상대를 재평가하는 재료였지만, 작업 C-3c 로 편집 재검사(recheckAfterEdit)는
+   * 노드를 충돌 검사 대기열에 넣기만 하고 이 조회를 쓰지 않는다.
    * getNeighbors 는 relation 무관 + weight 상위 limit 컷이라 supersedes 엣지가
    * 밀려날 수 있어 relation 한정 전수 조회를 별도로 둔다. 0건 = 빈 배열.
    */
@@ -366,6 +392,9 @@ export class EdgeRepository {
    * `maxHops` levels from `seedIds`, accumulates the highest edge weight
    * encountered along any path to each discovered node, and returns the
    * top `limit` by weight. Seeds themselves are excluded from the result.
+   *
+   * 작업 D1d: 첫 단계는 GRAPH_HOP1_RELATIONS, 둘째 단계부터(maxHops 가 3 이상이면 그
+   * 뒤 단계도)는 GRAPH_HOP2_RELATIONS 에 든 관계의 간선만 따라간다.
    */
   async getConnectedNodes(
     seedIds: readonly number[],
@@ -381,15 +410,18 @@ export class EdgeRepository {
 
     for (let hop = 0; hop < maxHops; hop++) {
       if (frontier.length === 0) break;
+      const relations = hop === 0 ? GRAPH_HOP1_RELATIONS : GRAPH_HOP2_RELATIONS;
       const placeholders = frontier.map(() => "?").join(",");
+      const relationPlaceholders = relations.map(() => "?").join(",");
       // dynamic SQL: placeholder count varies, keep prepare()
       const rows = this.db
         .prepare(
           `SELECT source_id, target_id, weight FROM knowledge_edges
-           WHERE source_id IN (${placeholders})
-              OR target_id IN (${placeholders})`,
+           WHERE (source_id IN (${placeholders})
+              OR target_id IN (${placeholders}))
+             AND relation IN (${relationPlaceholders})`,
         )
-        .all(...frontier, ...frontier) as Array<{
+        .all(...frontier, ...frontier, ...relations) as Array<{
         source_id: number;
         target_id: number;
         weight: number;
@@ -411,7 +443,8 @@ export class EdgeRepository {
       frontier = nextFrontier;
     }
 
-    const sorted = [...discovered.entries()].sort((a, b) => b[1] - a[1]);
+    // 가중치 내림차순, 같으면 노드 번호 오름차순(발견 순서에 기대지 않는다).
+    const sorted = [...discovered.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
     return sorted.slice(0, limit);
   }
 

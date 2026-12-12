@@ -25,6 +25,7 @@
  * timeout 넉넉히 둔다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -32,6 +33,7 @@ import {
   beforeEach,
   describe,
   expect,
+  setSystemTime,
   test,
 } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -53,6 +55,17 @@ import { ingestImage } from "../../memory/ingest-image.ts";
 import type { MemoryApiDeps } from "../types.ts";
 import { buildMemoryApi } from "../../server.ts";
 import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
+
+/**
+ * 검색 점수 비교 시험의 시계(D2). D2 부터 최근성은 실제 시각으로 계산되고 검색은 돌려준 글의 접근 시각을
+ * 다시 쓰므로, 행의 접근 시각만 고정해서는 두 번째 검색에서 값이 바뀐다. 그래서 두 검색이 같은 점수여야
+ * 하는 시험은 시계를 모든 저장 시각보다 앞선 이 시각에 멈춘다 — 최근성 1, 유효 중요도 감쇠 0 으로
+ * 시각 항이 고정되고, 검색이 다시 쓰는 접근 시각도 이 값이다. 시계는 파일 단위 afterEach 가 되돌린다.
+ */
+const CLOCK_BEFORE_WRITES = new Date("2000-01-01T00:00:00Z");
+afterEach(() => {
+  setSystemTime();
+});
 
 const MODEL_LOAD_TIMEOUT_MS = 600_000;
 const E2E_TIMEOUT_MS = 180_000;
@@ -103,7 +116,9 @@ interface Harness {
 interface SearchResultRow {
   id: number;
   content: string;
-  score: number;
+  /** 순서를 정한 값(단계 D 설계 7.4). 자리만 지킨 이미지 줄은 칸이 없다. */
+  score?: number;
+  positionPreserved?: true;
   sources: string[];
   components: Record<string, number>;
   sourceType: string;
@@ -113,6 +128,20 @@ interface SearchResponse {
   query: string;
   count: number;
   results: SearchResultRow[];
+  scoreBasis: "reranker" | "retrieval";
+}
+
+/** index 응답 한 줄 — 순서 근거 칸만 본다(단계 D 설계 7.4). */
+interface IndexRow {
+  id: number;
+  score?: number;
+  positionPreserved?: true;
+  rerankScored?: false;
+}
+interface IndexResponse {
+  responseMode: "index";
+  results: IndexRow[];
+  scoreBasis: "reranker" | "retrieval";
 }
 
 /**
@@ -135,14 +164,14 @@ function makeHarness(withReranker: boolean): Harness {
   if (withReranker) {
     // 서비스는 관측값까지 주는 rerankWithStats 를 부른다(speed-step1 Task 11) — 그 호출을 센다.
     const realRerank = realReranker.rerankWithStats.bind(realReranker);
-    realReranker.rerankWithStats = ((query, candidates) => {
+    realReranker.rerankWithStats = ((query, candidates, limits, chunkedOrigins) => {
       calls += 1;
-      return realRerank(query, candidates);
+      return realRerank(query, candidates, limits, chunkedOrigins);
     }) as typeof realReranker.rerankWithStats;
     reranker = realReranker;
   }
 
-  const deps: MemoryApiDeps = { store, retriever, assembler, searchCache };
+  const deps: MemoryApiDeps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, searchCache };
   if (reranker) deps.reranker = reranker;
   const app = buildMemoryApi(deps);
   return {
@@ -266,6 +295,7 @@ describe("POST /search — 이미지 0건이면 글 전용 경로와 동일 (11e
   test(
     "image_asset 0건 — reranker 미주입 결과가 RRF 순서·점수 그대로 + rerankerScore 없음",
     async () => {
+      setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
       const query = "고양이 사료 추천";
       // 같은 자산을 별도 store 에 적재해 캐시 없는 직접 retrieve 기준선을 만든다.
       const db2 = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
@@ -364,6 +394,55 @@ describe("POST /search — 이미지 생존 + rerankerScore undefined (11e T3 / 
       expect(textResults.length).toBeGreaterThan(0);
       for (const r of textResults) {
         expect(typeof r.components.rerankerScore).toBe("number");
+      }
+    },
+    E2E_TIMEOUT_MS,
+  );
+
+  // 단계 D 설계 7.2·7.4: 리랭커가 채점한 응답에서 채점 구역 안 이미지 줄은 검색기 자리만 지키고
+  // (positionPreserved: true) score 칸을 싣지 않는다. 응답의 score 근거는 "reranker" 하나다.
+  // 글을 3건만 두어 모든 글이 쌍을 받으므로(상한 30) 채점 구역 = 목록 전체이고, full 의 5줄 안에 이미지가 든다.
+  test(
+    "글·이미지 혼합 full·index — 이미지 줄은 positionPreserved true, score 칸 없음, scoreBasis reranker",
+    async () => {
+      await h.store.addNode({ content: "고양이에게 어떤 사료를 먹이면 좋을지 추천을 받았다" });
+      await h.store.addNode({ content: "고양이가 좋아하는 장난감을 새로 샀다" });
+      await h.store.addNode({ content: "사료 가격이 최근 많이 올라서 부담된다" });
+      const { nodeId, hasVec } = await ingestRealImage(h);
+      expect(hasVec).toBe(true);
+      const query = "고양이 사료 추천";
+
+      const full = await postSearch(h, { query, limit: 10, imageSearch: true });
+      expect(full.scoreBasis).toBe("reranker");
+      const fullImg = full.results.find((r) => r.id === nodeId);
+      expect(fullImg).toBeDefined();
+      expect(fullImg!.sourceType).toBe("image_asset");
+      expect(fullImg!.positionPreserved).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fullImg, "score")).toBe(false);
+      const fullTexts = full.results.filter((r) => r.id !== nodeId);
+      expect(fullTexts.length).toBeGreaterThan(0);
+      for (const r of fullTexts) {
+        // 글 줄의 score 는 그 줄의 리랭커 점수이고 자리 표시가 없다.
+        expect(r.score).toBe(r.components.rerankerScore);
+        expect(r.positionPreserved).toBeUndefined();
+      }
+
+      const res = await h.app.request("/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, limit: 10, imageSearch: true, responseMode: "index" }),
+      });
+      expect(res.status).toBe(200);
+      const index = (await res.json()) as IndexResponse;
+      expect(index.scoreBasis).toBe("reranker");
+      const indexImg = index.results.find((r) => r.id === nodeId);
+      expect(indexImg).toBeDefined();
+      expect(indexImg!.positionPreserved).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(indexImg, "score")).toBe(false);
+      // 모든 글이 채점됐으므로 상한 밖 줄은 없다 — 이미지는 상한 밖(rerankScored:false)이 아니다.
+      expect(indexImg!.rerankScored).toBeUndefined();
+      for (const r of index.results.filter((row) => row.id !== nodeId)) {
+        expect(typeof r.score).toBe("number");
       }
     },
     E2E_TIMEOUT_MS,

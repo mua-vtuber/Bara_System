@@ -16,7 +16,7 @@ import type { MemoryApiDeps } from "../types.ts";
 import { parseLimit, err } from "../http-helpers.ts";
 import { InvalidArchiveCursor } from "../../db/store-internal/archive-page.ts";
 import { ArchivedNodeChangedError } from "../../db/store-internal/stats-repository.ts";
-import { resolveRestWriter } from "./memories-shared.ts";
+import { recheckEditedNodeConflicts, resolveRestWriter } from "./memories-shared.ts";
 
 /**
  * 휴지통·evolver·trash 네 라우트를 app 에 등록한다.
@@ -53,6 +53,9 @@ export function registerArchiveRoutes(app: Hono, deps: MemoryApiDeps): void {
   // 신원이 없어 빈 문자열이다.
   // WP-B1-20U 설계 17.4 — 복원은 임베딩을 잠금 밖에서 하고 잠금 안에서 보관 행을 다시 읽는다. 그 사이 메시지
   // 삭제 등으로 사라졌으면(같은 id 복원 두 건이 겹친 두 번째 포함) 404, 같은 번호의 다른 행으로 바뀌었으면 409.
+  // 2026-12-08 단계 C 설계 5.3 — 휴지통은 contradicts 엣지를 되살리지 않고, 복원이 옛 disputed 를 다시 판정해 푼다.
+  // 되살린 글은 편집 직후와 같은 재검사(recheckEditedNodeConflicts → 충돌 검사 대기열)로 필요한 엣지를 새로 얻는다.
+  // 검사는 복원이 끝난 뒤라 실패해도 200 을 되돌리지 않고 응답 warnings 에 싣는다(편집 라우트와 같은 관례).
   app.post("/archive/:id/restore", async (c) => {
     const raw = c.req.param("id");
     const id = parseInt(raw, 10);
@@ -71,7 +74,8 @@ export function registerArchiveRoutes(app: Hono, deps: MemoryApiDeps): void {
     if (!restored) {
       return err(c, 404, "archived node not found");
     }
-    return c.json({ restored }, 200);
+    const warnings = await recheckEditedNodeConflicts(store, deps, restored.id);
+    return c.json({ restored, warnings }, 200);
   });
 
   // ── GET /evolver/activity — 최근 활동 로그 ───────────────────────────

@@ -47,9 +47,7 @@ import {
   runOutcomeToNonOk,
   type StageInferResult,
 } from "./stage-execution.ts";
-import { regexFingerprint } from "./stage-fingerprint.ts";
 import {
-  filterCandidatesByLedger,
   recordStageDeterministicFailure,
   recordStageRetryable,
   recordStageSuccess,
@@ -178,16 +176,12 @@ export async function runRegexStrengthenCycle(
   // ── 1. 후보 조회(놓친 글 + 제안 멱등) → 결과 원장 2차 제외 ─────────────────
   //   SQL·정규식 1차(findRegexMissedCandidates) 뒤 결과 원장으로 이미 처리된(완료·무산출·
   //   terminal·재시도 대기) 대상을 뺀다(spec 4.A-3 이중 안전벨트). fingerprint = 노드 content.
-  const rawCandidates = findRegexMissedCandidates(deps.db, deps.extractor, deps.batchSize);
-  const candidates = filterCandidatesByLedger(
+  //   원장 거르기는 findRegexMissedCandidates 안에서 쪽마다 걸린다(자르기 전에 거름).
+  const candidates = findRegexMissedCandidates(
     deps.db,
-    "regex_strengthen",
-    rawCandidates.map((c) => ({
-      ...c,
-      targetKey: String(c.id),
-      inputFingerprint: regexFingerprint({ content: c.content }),
-      stageVersion: deps.stageVersion,
-    })),
+    deps.extractor,
+    deps.batchSize,
+    deps.stageVersion,
   );
   if (candidates.length === 0) {
     return empty;
@@ -370,20 +364,11 @@ export function detectRegexDryRun(deps: {
   batchSize: number;
   stageVersion: number;
 }): { candidatesFound: number; estimatedInputTokens: number } {
-  const rawCandidates = findRegexMissedCandidates(
+  const candidates = findRegexMissedCandidates(
     deps.db,
     deps.extractor,
     deps.batchSize,
-  );
-  const candidates = filterCandidatesByLedger(
-    deps.db,
-    "regex_strengthen",
-    rawCandidates.map((c) => ({
-      ...c,
-      targetKey: String(c.id),
-      inputFingerprint: regexFingerprint({ content: c.content }),
-      stageVersion: deps.stageVersion,
-    })),
+    deps.stageVersion,
   );
   let estimatedInputTokens = 0;
   for (const cand of candidates) {

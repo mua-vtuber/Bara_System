@@ -14,6 +14,7 @@ import type { AutoCleanupTriggerHandle } from "../auto-cleanup-trigger.ts";
 import { describeInputSource } from "../node-sources/source-ref.ts";
 import { linkAuthorPerson } from "../person-link.ts";
 import { parseTags } from "../tag-extractor.ts";
+import { nodeEmbeddingText } from "../node-embedding-text.ts";
 import { normalizeProjectId } from "../project-scope.ts";
 
 /**
@@ -104,7 +105,7 @@ export async function applyHashtagWiring(
   if (trimmedBody.length > 0) {
     // embedder 가 주어지면 미리 계산해서 addNode 에 넘김 — 한 번 더 계산 회피.
     const embedding = options.embedder
-      ? await options.embedder.embed(bodyContent)
+      ? await options.embedder.embed(nodeEmbeddingText(bodyContent))
       : undefined;
     bodyNodeId = await store.addNode({
       content: bodyContent,

@@ -17,6 +17,7 @@ import { runMetadataInferCycle } from "../metadata-infer-cycle.ts";
 import { runPersonLinkInferCycle } from "../person-link-infer-cycle.ts";
 import { collectEntityRegisterCandidates, readOriginalMemo } from "./entity-register/candidate-query.ts";
 import { findRegexMissedCandidates } from "./candidate-query.ts";
+import { CLEANUP_STAGE_LLM_LIMITS } from "./stage-constants.ts";
 import { findChunkSummaryCandidates } from "./summary-candidate-query.ts";
 import { detectLensDraftCandidates, entityTargetKey } from "./lens-draft-candidate-query.ts";
 import { processEntityRegisterMemo } from "./entity-register/process.ts";
@@ -25,6 +26,7 @@ import { judgeProfileFromLanguage } from "./entity-register/judge.ts";
 import { isCleanupExcludedNode } from "./cleanup-eligibility.ts";
 import { describeInputSource } from "../node-sources/source-ref.ts";
 
+const REGEX_STAGE_VERSION = CLEANUP_STAGE_LLM_LIMITS.regex_strengthen.stageVersion;
 let db: Database;
 let store: SqliteMemoryStore;
 beforeEach(() => {
@@ -71,11 +73,11 @@ test("person candidates inherit project AI exclusion through lineage without los
   const child = derived(ai, "document_chunk");
   const grandchild = derived(child);
   const personal = node({ type: "llm_extract", platform: "mcp" });
-  expect(personCandidates(db, 1).map((r) => r.id)).toEqual([personal]);
-  expect(personCandidates(db, 10, [grandchild])).toEqual([]);
+  expect(personCandidates(db, 1, null).map((r) => r.id)).toEqual([personal]);
+  expect(personCandidates(db, 10, null, [grandchild])).toEqual([]);
   // A malformed lineage cycle must not recurse forever.
   db.run("INSERT INTO knowledge_edges (source_id, target_id, relation, provenance) VALUES (?, ?, 'parent_of', 'system')", [ai, grandchild]);
-  expect(personCandidates(db, 1).map((r) => r.id)).toEqual([personal]);
+  expect(personCandidates(db, 1, null).map((r) => r.id)).toEqual([personal]);
 });
 
 test("regex strengthening excludes project AI originals before its batch limit", () => {
@@ -84,7 +86,7 @@ test("regex strengthening excludes project AI originals before its batch limit",
   const personal = node({ platform: "mcp" });
   derived(personal);
   const extractor = new RegexL0Extractor({ patternPaths: [], boosterPaths: [], langs: ["ko"] });
-  expect(findRegexMissedCandidates(db, extractor, 1).map((r) => r.id)).toEqual([personal]);
+  expect(findRegexMissedCandidates(db, extractor, 1, REGEX_STAGE_VERSION).map((r) => r.id)).toEqual([personal]);
 });
 
 test("summary candidates inherit exclusion from their AI project original", () => {

@@ -25,6 +25,7 @@ function input(
     memoEventAt: { found: true, eventAt: null, source: null },
     memoDateIgnored: false,
     autoApply: true,
+    memoAiAuthored: false,
     profile: PROFILE,
     ...over,
   };

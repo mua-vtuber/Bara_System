@@ -79,6 +79,13 @@ import {
 import { EVAL_QUERIES } from "../../../test-fixtures/sandbox/eval-queries.ts";
 import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
 
+/**
+ * 검색 기준 시각(RetrieveOptions.now, D2). 모든 저장 시각보다 앞선 고정 시각이라 최근성은 1, 유효 중요도는
+ * 감쇠 없이 그대로다 — 언제 저장·검색했는지와 무관하게 같은 입력의 두 검색 점수가 같다(D2 부터 최근성은
+ * 실제 시각을 따라 두 검색 사이 몇 ms 에도 마지막 자릿수가 바뀐다).
+ */
+const SEARCH_NOW = new Date("2000-01-01T00:00:00Z");
+
 /** flat 글 코퍼스 — T1 과 같은 텍스트 자산(운영 default full-rrf 측정 대상). */
 const FLAT_CORPUS_PATH = join(
   import.meta.dir,
@@ -264,13 +271,14 @@ describe("Phase 11e T8 — 이미지 0건 글-only 검색 byte 동일 재확인 
    */
   async function buildFlatTextOnly(): Promise<{
     retriever: HybridRetriever;
+    store: SqliteMemoryStore;
     close: () => void;
   }> {
     const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     const store = new SqliteMemoryStore(db, embedder);
     await loadCorpus(store, FLAT_CORPUS_PATH); // 글만 — image_asset 0건.
     const retriever = new HybridRetriever(store, embedder);
-    return { retriever, close: () => db.close() };
+    return { retriever, store, close: () => db.close() };
   }
 
   test(
@@ -284,6 +292,7 @@ describe("Phase 11e T8 — 이미지 0건 글-only 검색 byte 동일 재확인 
         for (const q of EVAL_QUERIES) {
           const results = await a.retriever.retrieve(q.query, {
             limit: FLAT_LIMIT,
+            now: SEARCH_NOW,
           });
           // 글만 적재 — 어떤 결과도 image_asset/image_caption 이 아니어야 한다.
           const hasImageNode = results.some(
@@ -316,6 +325,7 @@ describe("Phase 11e T8 — 이미지 0건 글-only 검색 byte 동일 재확인 
         for (const q of EVAL_QUERIES) {
           const results = await b.retriever.retrieve(q.query, {
             limit: FLAT_LIMIT,
+            now: SEARCH_NOW,
           });
           lines.push(`### ${q.id} ${q.query}`);
           lines.push(serializeRanking(results));
@@ -349,10 +359,16 @@ describe("Phase 11e T8 — 이미지 0건 글-only 검색 byte 동일 재확인 
           for (const q of EVAL_QUERIES) {
             const rrf = await ctx.retriever.retrieve(q.query, {
               limit: FLAT_LIMIT,
+              now: SEARCH_NOW,
             });
             // 길1 슬롯 보존 로직이 들어간 현재 reranker. 글-only 라 후보가 전부
             // 비-image_asset → 글 묶음만 cross-encoder 재정렬, 이미지 묶음은 0건.
-            const reranked = await reranker.rerank(q.query, rrf);
+            const reranked = await reranker.rerank(
+              q.query,
+              rrf,
+              { maxPairs: reranker.topKInput, outputLimit: reranker.topKOutput },
+              ctx.store.nodeRepo.listOriginsWithActiveChunks(rrf.map((r) => r.node.id)),
+            );
             const hasImageNode = reranked.some(
               (r) =>
                 r.node.sourceType === "image_asset" ||

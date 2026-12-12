@@ -27,6 +27,7 @@ import { PRODUCT_RELEASE_SOURCE } from "../shared/self-update.ts";
 import { PET_VERSION } from "../shared/version.ts";
 import { SelfUpdateService } from "./self-update/service.ts";
 import { RunCount } from "../shared/run-count.ts";
+import { OffsiteSchedule } from "./offsite/offsite-schedule.ts";
 
 function text(value: unknown, label: string): string {
   if (typeof value !== "string") throw serviceError("INVALID_INPUT", messages.rpc.checkField(label));
@@ -81,7 +82,10 @@ export class PetService {
   /** `install.local` and `install.remote` from acceptance to their end (`AppStatus.installing`). */
   private readonly installs = new RunCount();
   /** The startup check, run once per service start (`startup.check`); see `startupCheck`. */
-  private readonly startup = new SharedRun<StartupCheckResult>((ctx) => this.startupCheck(ctx));
+  private readonly startup = new SharedRun<StartupCheckResult>((ctx) => this.startupCheck(ctx).finally(() => { void this.offsite.start(); }));
+  /** The remote server's backups copied to this PC every 7 days (`offsite/offsite-schedule.ts`); its first check runs
+   * once the startup check has opened the connection. */
+  private readonly offsite: OffsiteSchedule;
   /** Opens the saved SSH tunnel again on its own after it closed or the startup check could not open it, so external
    * AI apps that use its local port (Claude Code's bara MCP) do not wait for a Pet request; see `reopenTunnel`. */
   private readonly tunnelKeeper = new TunnelKeeper((signal) => this.reopenTunnel(signal));
@@ -118,6 +122,9 @@ export class PetService {
     this.backup = new BackupService(this.config, paths, { updating: () => this.gate.busy, restoring: () => this.restore.active });
     // The pet's own update reads the one public release address (spec 9); it starts with the pet window's first ask.
     this.selfUpdate = new SelfUpdateService({ paths, currentVersion: PET_VERSION, source: PRODUCT_RELEASE_SOURCE });
+    this.offsite = new OffsiteSchedule({ paths, freeSpace: freeBytesAt, now: () => new Date(),
+      credentials: async () => { const { settings, ownerToken } = await this.config.snapshot(); return { connection: settings.connection, ownerToken }; },
+      assertSendable: (connection) => this.client.assertSendable(connection) });
   }
 
   private async withConnection<T>(ctx: RequestContext, work: () => Promise<T>): Promise<T> {
@@ -274,7 +281,7 @@ export class PetService {
       case "backup.restore": return this.restore.restore(params, ctx);
       // The settings backup and the restore are the service's jobs: a settings screen opened again finds them here
       // and joins them, and only its "중단" stops one (`background-job.ts`).
-      case "backup.status": return { export: this.backup.status(), restore: this.restore.status() };
+      case "backup.status": return { export: this.backup.status(), restore: this.restore.status(), offsite: this.offsite.status() };
       case "backup.join": return this.backupJob(params.kind).join(ctx);
       case "backup.cancel": return { cancelled: this.backupJob(params.kind).cancel() };
       case "dashboard.link": {
@@ -321,7 +328,7 @@ export class PetService {
     const keeper = this.tunnelKeeper.stop();
     this.startup.close();
     this.cleanupOnSave.close();
-    await Promise.all([this.restore.close(), this.backup.close()]);
+    await Promise.all([this.restore.close(), this.backup.close(), this.offsite.close()]);
     await Promise.all([this.installer.close(), this.gate.close(), keeper]);
   }
 }

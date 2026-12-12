@@ -104,14 +104,27 @@ test("CLEANUP_STAGE_TEMPERATURE — 단일 출처 상수(spec 5.B-3, 4단계 공
   expect(CLEANUP_STAGE_TEMPERATURE).toBe(0.1);
 });
 
-test("CLEANUP_STAGE_LLM_LIMITS — 맵이 5 stage 키 노출(entity_register 합류)", () => {
+test("CLEANUP_STAGE_LLM_LIMITS — 맵이 7 stage 키 노출(entity_register, 충돌 정리·중복 합치기 합류)", () => {
   expect(Object.keys(CLEANUP_STAGE_LLM_LIMITS).sort()).toEqual([
+    "conflict_resolve",
     "entity_register",
     "lens_draft",
+    "memory_merge",
     "person_link",
     "regex_strengthen",
     "summary",
   ]);
+});
+
+test("충돌 정리·중복 합치기 한도는 entity_register 항목 값을 그대로 옮겼고 계약 버전은 1 이다(단계 F 설계 5.6)", () => {
+  const base = cleanupStageLlmLimitsOf("entity_register");
+  for (const stage of ["conflict_resolve", "memory_merge"] as const) {
+    const limits = cleanupStageLlmLimitsOf(stage);
+    expect(limits.maxOutputTokens).toBe(base.maxOutputTokens);
+    expect(limits.outputTokensPerItem).toBe(base.outputTokensPerItem);
+    expect(limits.maxOutputTokensCap).toBe(base.maxOutputTokensCap);
+    expect(limits.stageVersion).toBe(1);
+  }
 });
 
 test("entity_register has its own limits and contract version", () => {

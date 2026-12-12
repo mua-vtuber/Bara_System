@@ -7,6 +7,7 @@ import { COLLECTIONS } from '../collections.ts';
 import { sha256 } from '../validate.ts';
 import type { PortableRecord } from '../format.ts';
 import { expect } from 'bun:test';
+import type { Database } from 'bun:sqlite';
 import { encodePng } from '../../memory/image-preserve/decode.ts';
 export async function expectRestoreAbort(work: Promise<unknown>, signal: AbortSignal): Promise<void> {
     let failure: unknown;
@@ -19,6 +20,26 @@ export async function expectRestoreAbort(work: Promise<unknown>, signal: AbortSi
     expect(signal.aborted).toBe(true);
     expect(failure).toBe(signal.reason);
     expect((failure as Error).name).toBe('AbortError');
+}
+/** 2판 fixture 추가분: 항목 자동 등록 기록·무시 기록(지어낸 값). 번호는 일부러 듬성듬성하고, 한 줄은 영구 삭제되어
+ * 없는 노드(424242)를 가리킨다(외래 키가 없어 원본에서도 가능한 상태). sqlite_sequence 는 남은 줄 번호보다 크다. */
+export const V2_REGISTER_SEQUENCE = 9100;
+export function insertV2RegisterRows(db: Database): void {
+    const record = db.prepare(`INSERT INTO entity_register_records(id,stage,run_id,proposal_id,source_node_id,item_kind,target_type,target_id,name,decided_by,status,detail_json,created_at,reverted_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const ignore = db.prepare('INSERT INTO entity_register_ignores(source_node_id,kind,name_key,reason,created_at) VALUES(?,?,?,?,?)');
+    try {
+        record.run(41, 'entity_register', 'run_fixture', null, 7, 'entity_linked', 'project', 'project_portable', 'portable memory', 'auto', 'active', ' {"aliasAdded":false} ', '2026-01-02 03:04:05', null);
+        record.run(9001, 'entity_register', null, 'prop_fixture', 424242, 'schedule_created', 'schedule', '8', '찻집 모임', 'approved', 'reverted', '{"undo":"kept"}', '2026-01-03 04:05:06', '2026-01-04 05:06:07');
+        ignore.run(7, 'entity', 'portable memory', 'ignored', '2026-01-02 03:04:05');
+        ignore.run(424242, 'schedule', '찻집 모임', 'reverted', '2026-01-04 05:06:07');
+    }
+    finally {
+        record.finalize();
+        ignore.finalize();
+    }
+    // 위 INSERT 가 sqlite_sequence 줄을 만들었다(이름에 UNIQUE 가 없어 새 줄을 넣지 않고 고친다).
+    db.run("UPDATE sqlite_sequence SET seq=? WHERE name='entity_register_records'", [V2_REGISTER_SEQUENCE]);
 }
 export async function createRestoreFixture(root: string, embeddingDim = 384): Promise<{
     dbPath: string;
@@ -93,6 +114,7 @@ export async function createRestoreFixture(root: string, embeddingDim = 384): Pr
                 }
             }
             db.run("UPDATE sqlite_sequence SET seq=1000000 WHERE name='knowledge_nodes'");
+            insertV2RegisterRows(db);
         });
     }
     finally {

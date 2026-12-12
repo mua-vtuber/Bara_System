@@ -7,12 +7,8 @@ import { Hono } from "hono";
 import type { MemoryApiDeps } from "../types.ts";
 import { err, parseLimit } from "../http-helpers.ts";
 import { EXTERNAL_CANDIDATE_STAGES, externalStageContractOf } from "../cleanup-external/stage-map.ts";
-import {
-  CleanupExternalDisabledError,
-  CleanupExternalInputError,
-  EXTERNAL_NODE_IDS_MAX,
-  listExternalCandidates,
-} from "../cleanup-external/candidates.ts";
+import { EXTERNAL_NODE_IDS_MAX, listExternalCandidates } from "../cleanup-external/candidates.ts";
+import { CleanupExternalDisabledError, CleanupExternalInputError } from "../cleanup-external/external-common.ts";
 import { reportExternalNoFinding } from "../cleanup-external/proposals.ts";
 
 const DEFAULT_LIMIT = 20;

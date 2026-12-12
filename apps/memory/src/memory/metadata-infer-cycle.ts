@@ -55,6 +55,8 @@ import {
   METADATA_INFER_MAX_OUTPUT_TOKENS_KEY,
   metadataInferMaxOutputTokensError,
 } from "./metadata-infer-output-limit.ts";
+import { readFieldSource } from "./field-provenance.ts";
+import { TEXT_STATED_PLACE_PROVENANCES } from "./provenance-vocabulary.ts";
 
 // ── 모듈 상수 (하드코딩 금지 — 한곳에 격리) ──────────────────────────────────
 
@@ -85,6 +87,13 @@ const MCP_LINEAGE_MAX_DEPTH = 4;
 function sqlQuote(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
+
+/**
+ * 근거 장소로 세는 연결 출처의 SQL 목록 — 글에 적힌 장소(단독 `#장소:값`·콜론 사슬)만.
+ * 추출 AI·정리 승인이 붙인 장소는 근거가 아니다(그 값이 이웃 메모로 번지는 것을 막는다).
+ * has_place(대상 칸이 이미 찼는지)에는 쓰지 않는다 — 어떤 출처든 장소가 있으면 찬 칸이다.
+ */
+const EVIDENCE_PLACE_PROVENANCE_SQL = TEXT_STATED_PLACE_PROVENANCES.map(sqlQuote).join(", ");
 
 /** payload·event 의 metadata_fill 식별 문자열. Task 4 KNOWN_KINDS 와 정합. */
 export const METADATA_FILL_KIND = "metadata_fill";
@@ -161,10 +170,13 @@ interface CandidateRow {
   created_at: string;
   has_place: number;
   has_event_at: number;
+  /** 근거 장소 한 개(LLM 입력 맥락용) — 글에 적힌 출처의 연결만. 없으면 NULL. */
   place_value: string | null;
-  /** 이 노드에 붙은 장소 이름 전부(JSON 배열 문자열) — place_value 는 그중 한 개일 뿐이다. */
+  /** 근거 장소 이름 전부(JSON 배열 문자열) — place_value 와 같은 출처 조건. */
   place_values: string | null;
   event_at_value: string | null;
+  /** 노드 metadata — event_at 출처(fieldSources.event_at) 판정용. */
+  metadata_json: string | null;
 }
 
 export interface MetadataInferCycleDeps {
@@ -416,8 +428,14 @@ export async function runMetadataInferCycle(
  *     단계4 T4 통합 엣지 이전·옛 place_concept_edges 폐기). ①만 보던 옛 SQL 이 직접/콜론
  *     장소를 has_place=0 으로 오인하던 결함을 닫는다.
  *   - has_event_at — event_at IS NOT NULL.
- *   - place_value — 가장 닮은 장소 값 한 개(LLM 입력 맥락용 / 없으면 NULL). 경로1 우선
+ *   - place_value — 근거 장소 값 한 개(LLM 입력 맥락용 / 없으면 NULL). 경로1 우선
  *     COALESCE 경로2(place-엔티티 잎 개념 이름).
+ *   - place_values — 근거 장소 이름 전부(두 경로 합집합, 제안 값 대조용).
+ *   - 근거 장소(place_value·place_values)는 연결 출처가 TEXT_STATED_PLACE_PROVENANCES
+ *     (사람이 글에 적은 단독 `#장소:값`=user_input, 콜론 사슬=hashtag)인 연결만 센다. 추출 AI
+ *     (llm_extract)·정리 승인(evolver)이 붙인 장소는 근거가 아니다 — 추론한 값이 이웃으로 번지지
+ *     않게 한다. 항목 자동 등록은 노드를 role 'mention' 으로 이어 애초에 classification 조건에
+ *     걸리지 않는다. has_place 에는 출처 조건을 붙이지 않는다(어떤 장소든 있으면 찬 칸).
  *
  * created_at ASC + id ASC 정렬은 세션 묶기 전제(시간순)와 정합한다. batchSize 로
  * 한 사이클 처리량을 제한한다(하드코딩 0 — 설정값).
@@ -463,6 +481,7 @@ function queryCandidates(
       )                AS has_place,
       (kn.event_at IS NOT NULL) AS has_event_at,
       kn.event_at      AS event_at_value,
+      kn.metadata_json AS metadata_json,
       COALESCE(
         -- 경로1 우선(추론 concept→concept).
         (
@@ -475,6 +494,7 @@ function queryCandidates(
            AND ckey.name = '장소'
           JOIN concept_nodes cval ON cval.concept_id = nce.concept_id
           WHERE nce.node_id = kn.id AND nce.role = 'classification'
+            AND nce.provenance IN (${EVIDENCE_PLACE_PROVENANCE_SQL})
           LIMIT 1
         ),
         -- 경로2: place-엔티티 잎 개념 이름(후속 M-2·단계4 T4 통합 엣지 + place 종류 필터).
@@ -486,6 +506,7 @@ function queryCandidates(
             ON pe.entity_id = pce.entity_id AND pe.type_name = 'place'
           JOIN concept_nodes cval ON cval.concept_id = nce.concept_id
           WHERE nce.node_id = kn.id AND nce.role = 'classification'
+            AND nce.provenance IN (${EVIDENCE_PLACE_PROVENANCE_SQL})
           LIMIT 1
         )
       )                AS place_value,
@@ -502,6 +523,7 @@ function queryCandidates(
            AND ckey.name = '장소'
           JOIN concept_nodes cval ON cval.concept_id = nce.concept_id
           WHERE nce.node_id = kn.id AND nce.role = 'classification'
+            AND nce.provenance IN (${EVIDENCE_PLACE_PROVENANCE_SQL})
           UNION
           SELECT cval.name AS pname FROM node_concept_edges nce
           JOIN entity_concept_edges pce
@@ -510,6 +532,7 @@ function queryCandidates(
             ON pe.entity_id = pce.entity_id AND pe.type_name = 'place'
           JOIN concept_nodes cval ON cval.concept_id = nce.concept_id
           WHERE nce.node_id = kn.id AND nce.role = 'classification'
+            AND nce.provenance IN (${EVIDENCE_PLACE_PROVENANCE_SQL})
         )
       )                AS place_values
     FROM knowledge_nodes kn
@@ -638,21 +661,41 @@ function placeKey(raw: string): string {
   return raw.normalize("NFC").trim().toLowerCase();
 }
 
-/** 노드 한 행에 붙은 장소 이름 전부(place_values JSON + place_value 보강). */
+/**
+ * 노드 한 행의 근거 장소 이름 전부(place_values JSON + place_value 보강). 둘 다 후보 SQL 이
+ * 글에 적힌 출처(TEXT_STATED_PLACE_PROVENANCES)의 연결로만 채운다 — AI 가 붙인 장소는 없다.
+ * place_values 는 SQLite json_group_array 가 만든 값이라 깨진 JSON 이면 조용히 넘기지 않고 멈춘다.
+ */
 function placesOf(row: CandidateRow): string[] {
   const out: string[] = [];
   if (row.place_values) {
+    let parsed: unknown;
     try {
-      const parsed: unknown = JSON.parse(row.place_values);
-      if (Array.isArray(parsed)) {
-        for (const v of parsed) if (typeof v === "string") out.push(v);
-      }
-    } catch {
-      // 깨진 JSON — 아래 place_value 만으로 대조(근거 부족이면 제안이 버려질 뿐 안전한 쪽).
+      parsed = JSON.parse(row.place_values);
+    } catch (e) {
+      throw new Error(
+        `metadata-infer: node ${row.id} 의 place_values 가 JSON 배열이 아니다 — ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
     }
+    if (!Array.isArray(parsed)) {
+      throw new Error(`metadata-infer: node ${row.id} 의 place_values 가 JSON 배열이 아니다`);
+    }
+    for (const v of parsed) if (typeof v === "string") out.push(v);
   }
   if (row.place_value) out.push(row.place_value);
   return out;
+}
+
+/**
+ * 노드 한 행의 근거 시각 — 사람이 직접 넣은 event_at(fieldSources.event_at = direct: `#날짜:`·
+ * 입력 폼 날짜)만. 추출(system)·추론(inferred)이 채운 값과 출처 기록이 없는 옛 값은 근거가
+ * 아니다(AI 가 추론한 시각이 이웃 메모로 번지지 않게 한다). 없으면 null.
+ */
+function eventAtEvidenceOf(row: CandidateRow): string | null {
+  if (row.event_at_value === null) return null;
+  return readFieldSource(row.metadata_json, "event_at") === "direct" ? row.event_at_value : null;
 }
 
 /** event_at 비교 — 둘 다 시각으로 파싱되면 같은 순간인지, 아니면 문자열 그대로. */
@@ -679,10 +722,12 @@ function buildInferInput(
     return {
       id: n.id,
       content: row?.content ?? "",
+      // 근거 값만 넘긴다(placesOf·eventAtEvidenceOf 와 같은 규칙) — AI 가 붙인 장소·시각은
+      // LLM 에게도 보이지 않아 전파 재료가 되지 않는다. 칸이 찼어도 근거가 아니면 null.
       place: n.hasPlace ? (row?.place_value ?? null) : null,
       // 시각 원값을 그대로 넘긴다 — 전파는 "다른 메모에 실제로 있는 값 복사"라,
       // 값을 가리면 LLM 이 본문에서 시각을 지어내는 것 말고는 채울 길이 없다.
-      eventAt: n.hasEventAt ? (row?.event_at_value ?? null) : null,
+      eventAt: n.hasEventAt && row ? eventAtEvidenceOf(row) : null,
     };
   });
   return { nodes };
@@ -692,8 +737,10 @@ function buildInferInput(
  * 제안 값 검증 — 갈래 2 는 *전파* 단계라, 채울 값은 같은 세션의 다른 노드에 이미 있는
  * 장소·시각 값과 같아야 한다. 대상 칸이 이미 차 있으면 버린다.
  * 본문에서 짐작한 값("저장 후" 같은 날짜 아닌 시각, 화면 이름 같은 장소)이 여기서 걸린다.
- *   - 장소: NFC·trim·대소문자 무시로 비교하고, 다른 노드에 붙은 장소 *전부*(place_values)와 대조한다.
- *   - 시각: 같은 순간이면 같은 값으로 본다(표기만 다른 ISO 문자열 허용).
+ *   - 장소: NFC·trim·대소문자 무시로 비교하고, 다른 노드의 근거 장소 *전부*(place_values)와 대조한다.
+ *     근거 장소는 글에 적힌 출처의 연결만이다(placesOf) — 추출 AI·정리 승인이 붙인 장소는 근거가 아니다.
+ *   - 시각: 같은 순간이면 같은 값으로 본다(표기만 다른 ISO 문자열 허용). 근거 시각은 사람이 직접 넣은
+ *     event_at 만이다(eventAtEvidenceOf).
  * 세션에는 MCP 노드가 이미 빠져 있어(queryCandidates) 근거로도 못 쓰인다.
  * 통과하면 null, 버릴 사유가 있으면 그 사유 문자열을 돌려준다.
  */
@@ -714,8 +761,9 @@ function rejectReasonForValue(
     if (!row) continue;
     if (proposal.field === "place") {
       if (placesOf(row).some((p) => placeKey(p) === wantedPlace)) return null;
-    } else if (row.event_at_value && sameEventAt(row.event_at_value, value)) {
-      return null;
+    } else {
+      const evidence = eventAtEvidenceOf(row);
+      if (evidence !== null && sameEventAt(evidence, value)) return null;
     }
   }
   return "같은 세션 다른 메모에 없는 값";

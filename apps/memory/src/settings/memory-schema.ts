@@ -27,9 +27,9 @@
  *   - 옛 `embedding` 그룹 (model 1 칸) → `db` 그룹으로 흡수 (`db.embeddingModel`).
  *   - 옛 `search` 9 칸 → 신규 2 그룹 분리:
  *       search (mergeSimThreshold / conflictCheckMin / conflictSameMax /
- *               mentionBoost — 옛 clusterSimLow 칸은 2026-06-07 제거,
+ *               conflictMode / mentionBoost — 옛 clusterSimLow 칸은 2026-06-07 제거,
  *               자동 정리 러너가 default 로만 동작하던 거짓 노브였음) +
- *       valueDecay 3 칸 (importanceDecay / recencyHalfLifeDays /
+ *       valueDecay 2 칸 (recencyHalfLifeDays /
  *                       importanceHalfLifeDays).
  *   - 옛 `dedupSim` + `clusterSimHigh` 통합 → `mergeSimThreshold` 한 칸.
  *   - 옛 `extractor` cron 운영 그룹 (backfillBatchSize + backfillMinImportance)

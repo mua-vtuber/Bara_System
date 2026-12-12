@@ -13,8 +13,10 @@ import { CURRENT_SCHEMA_VERSION, openMemoryDatabase } from "../db/migrations.ts"
 import { makeWalTempDir } from "../db/wal-test-helpers.ts";
 import type { BackupRunDeps } from "./backup-runner.ts";
 
-/** 자산 파일명은 `{sha256}.{ext}` 꼴 — sha256 hex 64글자를 흉내 낸 실제 파일. */
-export const TEST_ASSET_NAME = "a".repeat(64) + ".png";
+/** 시험 첨부 파일의 내용. */
+export const TEST_ASSET_BYTES = "png-bytes";
+/** 자산 파일명은 `{sha256}.{ext}` 꼴 — 앞 64글자가 실제 내용(TEST_ASSET_BYTES)의 sha256 이다(복원·미러가 이름과 내용을 대조한다). */
+export const TEST_ASSET_NAME = `${new Bun.CryptoHasher("sha256").update(TEST_ASSET_BYTES).digest("hex")}.png`;
 
 export interface BackupTestEnv {
   dir: string;
@@ -35,7 +37,7 @@ export function makeEnv(): BackupTestEnv {
   const backupDir = join(dir, "backups");
   const assetDir = join(dir, "assets");
   mkdirSync(join(assetDir, "content"), { recursive: true });
-  writeFileSync(join(assetDir, "content", TEST_ASSET_NAME), "png-bytes");
+  writeFileSync(join(assetDir, "content", TEST_ASSET_NAME), TEST_ASSET_BYTES);
   const settingsPath = join(dir, "memory-settings.json");
   writeFileSync(settingsPath, JSON.stringify({ time: { zone: "Asia/Seoul" } }));
   const secretsPath = join(dir, "secrets.json");
@@ -45,7 +47,6 @@ export function makeEnv(): BackupTestEnv {
 
 export function depsOf(e: BackupTestEnv): BackupRunDeps {
   return {
-    db: e.db,
     dbPath: e.file,
     backupDir: e.backupDir,
     assetDir: e.assetDir,

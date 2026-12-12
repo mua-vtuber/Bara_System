@@ -100,7 +100,7 @@ describe("모델→차원 단일 출처 (embedding/factory)", () => {
   // ── 모델 연동 충돌·중복 임계 — 차원·baseline 과 같은 양식 ──
   test("conflictThresholdsOf — bge-m3 실측 추정", () => {
     expect(conflictThresholdsOf("bge-m3")).toEqual({
-      conflictLow: 0.55,
+      conflictLow: 0.65,
       conflictHigh: 0.85,
       dedupSim: 0.85,
     });
@@ -108,16 +108,16 @@ describe("모델→차원 단일 출처 (embedding/factory)", () => {
 
   test("EMBEDDING_CONFLICT_THRESHOLDS 맵이 bge-m3 를 보유", () => {
     expect(EMBEDDING_CONFLICT_THRESHOLDS).toEqual({
-      "bge-m3": { conflictLow: 0.55, conflictHigh: 0.85, dedupSim: 0.85 },
+      "bge-m3": { conflictLow: 0.65, conflictHigh: 0.85, dedupSim: 0.85 },
     });
   });
 
-  test("bge-m3 충돌 하한은 관련 글(0.559)은 통과·무관 글(≤0.49)은 컷하는 분기점", () => {
-    // 실측 분포: 진짜 관련 글 cosine ≈ 0.559, 무관 글 0.28~0.49. conflictLow 0.55 가
-    // 관련 글은 충돌 후보로 받고 무관 글은 거른다 — 옛 0.786 은 관련 글(0.559)조차
-    // 못 닿아 supersede 가 조용히 꺼지던 흠을 푼다.
+  test("bge-m3 충돌 하한은 실제로 바뀐 사실 쌍을 0.02 넘는 여유로 받고 무관 글(≤0.49)은 거른다", () => {
+    // 2026-12-12 단계 H2 실측(지어낸 글, 실제 bge-m3): 실제로 바뀐 사실 쌍 cosine 최솟값 0.6862(짧은 메모 쌍,
+    // 글 단위 = 문장 단위), 평가 자료의 바뀐 사실 6쌍은 글 단위 최솟값 0.7317·문장 단위 0.7354. 무관 글은 0.28~0.49.
+    // 옛 0.786 은 바뀐 사실 쌍 일부조차 못 닿아 supersede 가 조용히 꺼지던 흠이 있었다 — 그 방향으로 되돌아가지 않는지도 본다.
     const { conflictLow } = conflictThresholdsOf("bge-m3");
-    expect(0.559).toBeGreaterThanOrEqual(conflictLow);
+    expect(0.6862 - conflictLow).toBeGreaterThanOrEqual(0.02);
     expect(0.49).toBeLessThan(conflictLow);
   });
 

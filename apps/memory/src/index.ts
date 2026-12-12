@@ -24,11 +24,13 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { Hono } from "hono";
 import { createMemoryApi } from "./server.ts";
+import type { CleanupScheduleView } from "./server-internal/types.ts";
 import { EVENT_TYPES } from "./server-internal/event-bus.ts";
 import {
   startBackfillScheduler,
   startVisionBackfillScheduler,
   startCleanupDeepPassScheduler,
+  startConflictScanScheduler,
   type BackfillSchedulerHandle,
 } from "./scheduler.ts";
 import { buildLlmClientWithReason } from "./server-internal/llm-wiring.ts";
@@ -43,6 +45,7 @@ import {
   shouldRunCleanupDeepPass,
 } from "./memory/cleanup-deep-pass/scheduler-gate.ts";
 import { createRunCycle } from "./memory/cleanup-deep-pass/run-cycle-runner.ts";
+import { conflictMergeRunCycleDeps, conflictMergeStageLogLines } from "./memory/cleanup-deep-pass/conflict-merge-wiring.ts";
 import { CleanupRunsLedger, emptyRunAggregates } from "./memory/cleanup-deep-pass/cleanup-runs-ledger.ts";
 import type { CleanupRunsRouteDeps } from "./server-internal/routes/cleanup-runs.ts";
 import type { CleanupRunContext } from "./scheduler.ts";
@@ -53,8 +56,10 @@ import {
   type AutoCleanupTriggerHandle,
 } from "./memory/auto-cleanup-trigger.ts";
 import { startTrashCron, type TrashCronHandle } from "./memory/trash-manager.ts";
-import { startBackupCron, type BackupCronHandle } from "./backup/backup-cron.ts";
+import { notifyBackupFailed, startBackupCron, type BackupCronHandle } from "./backup/backup-cron.ts";
 import { cleanupIncompleteRounds } from "./backup/backup-runner.ts";
+import { cleanupDownloadTemp } from "./backup/backup-manifest.ts";
+import { BACKUP_CATCHUP_DELAY_MS } from "./backup/backup-constants.ts";
 import { serverBackupRunDeps } from "./backup/server-backup-deps.ts";
 import { DEFAULT_SSE_TOKEN_PATH } from "./federation/sse-tokens.ts";
 import {
@@ -77,7 +82,14 @@ import { createSettingsRoutes } from "./settings/routes.ts";
 import { getMemorySettings, resolveSettingsFilePaths } from "./settings/memory-settings.ts";
 import { createBodyLimit } from "./server-internal/body-limit.ts";
 import { createAuthGate } from "./server-internal/auth-gate.ts";
-import { createGracefulExit } from "./server-internal/graceful-exit.ts";
+import {
+  createGracefulExit,
+  createServerStop,
+  SHUTDOWN_DRAIN_TIMEOUT_MS,
+  SHUTDOWN_FORCE_STOP_TIMEOUT_MS,
+} from "./server-internal/graceful-exit.ts";
+import { createShutdownGate } from "./server-internal/shutdown-gate.ts";
+import { EVENTS_STREAM_PATH } from "./server-internal/routes/events.ts";
 import { RESTART_EXIT_CODE } from "./server-internal/restart-policy.ts";
 import { verifyAuthPathRegistration } from "./server-internal/auth-gate-scoped-routes.ts";
 import { createHostGuard } from "./server-internal/host-guard.ts";
@@ -204,7 +216,13 @@ const {
   setCleanupRuns,
   // 데이터 초기화 0단계 — 아래 세 스케줄러 중 하나라도 사이클을 돌고 있는지 확인하는 함수를 얹는 셋터.
   setBackgroundWritersRunning,
+  setCleanupSchedule,
+  setBackupRoundRunner,
   documentOcrRuntime,
+  // 2026-12-08 단계 C 16.7.5 (C-3b) — 저장 뒤 문장 단위 충돌 검사 대기열(저장 경로와 주기 검사가 함께 쓰는 직렬 실행기).
+  conflictScan,
+  // 2026-12-08 단계 F 6.2(F1d) — 서버 정리 회차의 충돌 정리·중복 합치기 단계가 제안을 넣는 묶음(외부 제출과 같은 검사).
+  conflictMergeCycleSink,
   shutdown,
 } = await createMemoryApi({
   dbPath, assetDir, sseTokenFilePath, settingsFilePath,
@@ -266,6 +284,10 @@ app.route(
 // 상태라, body-limit/auth/host guard 를 inner app 에 뒤늦게 박으면 정적 핸들러에
 // 미적용된다. outer 한 겹이 단일 진입점이다.
 const outerApp = new Hono({ strict: false });
+
+// G1d — 종료 중 표시·진행 중 요청 세기. 맨 앞이라 종료가 시작되면 어떤 요청도 처리 함수에 닿기 전에 503 이다.
+const shutdownGate = createShutdownGate({ eventStreamPath: EVENTS_STREAM_PATH });
+outerApp.use("*", shutdownGate.middleware);
 
 // P1-A2 — Host/Origin 검증 미들웨어 (DNS 리바인딩 차단).
 // 미들웨어 스택 최최상단 — body-limit·auth-gate 앞. 리바인딩
@@ -451,6 +473,9 @@ if (intervalMin > 0) {
       batchSize: extractorSlot.backfill.batchSize,
       minImportance: extractorSlot.backfill.minImportance, chunking: settings.chunking,
       retry: { policy: extractorSlot.backfill }, // 2026-10-14 spec 4.4 — maxAttempts·retryDelayMin·retryMaxDelayMin
+      // 2026-12-08 단계 B 설계 2.4 — 주기마다 지금 설정(설정 저장 때 다시 읽히는 settings)을 읽는다.
+      // 거짓이면 AI 가 쓴 기록을 백필 후보에서 뺀다.
+      aiRecordsDecompose: () => settings.extractor.aiRecords.decompose === true,
       // Phase 7 2차 Task 6 — extractor 사이클 끝마다 갈래 2 한 사이클을 잇는다.
       onCycleComplete: onExtractorCycleComplete,
     });
@@ -574,8 +599,12 @@ let memoSavedTrigger: MemoSavedCleanupTrigger | null = null;
 // 데이터 초기화는 DB 에 결과를 쓰는 세 스케줄러(추출 백필·이미지 분석 백필·정리 깊은 패스) 중 하나라도 사이클을 돌면
 // 409 로 물러난다(routes/cleanup.ts 0단계). 세 변수가 모두 선언된 여기서 얹는다(그 전 closure 는 TDZ). Bun.serve 뒤
 // 여기까지 top-level await 가 없어 그 사이 요청이 처리되지 않는다. 나중에 만들어지는 스케줄러도 호출 시점에 본다.
+// 2026-12-08 단계 C 16.7.5·16.9.5 (C-3b) — 저장 뒤 충돌 검사의 주기 검사. 판정 LLM(추출 슬롯)이 없어도 켠다 — 그때 회차는
+// 꺼진 사유 한 줄만 남긴다. 시작 로그에 주기·오프셋·건수와 판정 모델 또는 꺼진 사유를 남긴다.
+const conflictScanScheduler = startConflictScanScheduler(conflictScan);
 setBackgroundWritersRunning(
   () =>
+    conflictScan.isRunning() ||
     scheduler?.isRunning() === true ||
     visionScheduler?.isRunning() === true ||
     cleanupDeepPassScheduler?.isRunning() === true ||
@@ -608,6 +637,17 @@ const cleanupLlm = cleanupLlmBuild.client;
 // spec 5.B-2 — 단계별 자기 게이트(요약은 shouldRunSummaryStage, regex 는 강화 토글 + regexL0 가용,
 // 나머지는 자기 토글) + 정리 AI 모델 빈칸 검사. 계산은 boot-wiring.ts 한 곳(run API 가능 여부와 공유).
 const cleanupGateInput = buildCleanupGateInput(settings, { cleanupLlmAvailable: cleanupLlm !== null, cleanupLlmFailureReason: cleanupLlmBuild.reason, regexAvailable: regexL0 !== undefined });
+// 단계 G 설계 10.2 — doctor 가 정리 일정의 켜짐·꺼짐과 이유를 읽는 단일 값. 스케줄러를 켜는 판정(아래 shouldRunCleanupDeepPass)과
+// 주의: 게이트 입력(cleanupGateInput)이 LLM 준비 뒤에 계산돼 Bun.serve 보다 늦다. 그 사이(부팅 직후 짧은 순간)에 bara_doctor 를
+// 부르면 setCleanupSchedule 이 아직 안 불려 cleanup 단계가 이름 붙은 오류로 비정상이 나올 수 있다(오류를 숨기지 않는 쪽을 택했다).
+// 꺼진 이유(cleanupDeepPassGateReasons)를 그대로 쓴다. 꺼졌는데 이유가 비면 게이트 계산과 어긋난 것이라 멈춘다.
+const cleanupScheduleView: CleanupScheduleView = shouldRunCleanupDeepPass(cleanupGateInput)
+  ? { state: "on", reason: null, intervalDays: cleanupSlot.intervalDays }
+  : { state: "off", reason: cleanupDeepPassGateReasons(cleanupGateInput).join(", "), intervalDays: cleanupSlot.intervalDays };
+if (cleanupScheduleView.state === "off" && cleanupScheduleView.reason === "") {
+  throw new Error("cleanup deep-pass 게이트가 꺼짐인데 꺼진 이유를 하나도 대지 못함 — scheduler-gate.ts 의 판정과 사유 계산이 어긋남");
+}
+setCleanupSchedule(() => cleanupScheduleView);
 const { regexStageOn, personLinkStageOn, lensDraftStageOn, entityRegisterStageOn } = cleanupGateInput;
 const summaryStageEnabled = cleanupGateInput.summaryStageOn;
 if (shouldRunCleanupDeepPass(cleanupGateInput)) {
@@ -664,6 +704,7 @@ if (shouldRunCleanupDeepPass(cleanupGateInput)) {
     personLinkStageOn,
     lensDraftStageOn,
     entityRegisterStageOn,
+    ...conflictMergeRunCycleDeps(settings, cleanupGateInput, conflictMergeCycleSink),
   });
 
   // 스케줄러 runCycle 래퍼 — 수동 run(ctx 존재)은 그대로 통과, 정기 tick(ctx 없음)은
@@ -766,6 +807,7 @@ if (shouldRunCleanupDeepPass(cleanupGateInput)) {
   );
   console.log(`[memory-api] cleanup deep-pass 정리 시점: ${settings.llm.cleanup.trigger}${memoSavedTrigger ? " (입력 직후 정리 가동)" : ""}`);
   console.log(`[memory-api] cleanup deep-pass 항목·일정 자동 등록 단계: ${entityRegisterStageOn ? `가동 (batch=${settings.cleanupDeepPass.entityRegister.batchSize}, 자동등록=${String(settings.cleanupDeepPass.entityRegister.autoApply)})` : "off (cleanupDeepPass.entityRegister.enabled=false)"}`);
+  for (const line of conflictMergeStageLogLines(settings, cleanupGateInput)) console.log(`[memory-api] ${line}`);
 } else {
   // 어느 조건이 빠져 안 켜졌는지 사유 배열로 명시(정직한 비활성 — 0건 위장 금지). 게이트
   // 사유는 scheduler-gate.ts 가 단일 출처(run API 409 사유와 같은 함수 — spec 5.B-2/B-1).
@@ -788,7 +830,7 @@ const autoCleanupTrigger: AutoCleanupTriggerHandle = startAutoCleanupTrigger({
   store,
   cleanupOptions: { valueThreshold: settings.autoCleanup.valueThreshold },
   // 반복단어 emerge 운영 배선(Task 4 옵셔널 주입의 실제 연결) — store 는
-  // getAllNodes·findOrCreateConcept 를 그대로 노출해 ConceptEmergeStore 를
+  // getAllNodes·findOrCreateConceptReportingCreated 를 그대로 노출해 ConceptEmergeStore 를
   // 만족한다. 미주입 시 emerge 단계가 no-op 이었으나, 사용자가 emerge 켜기로
   // 결정해 종료 사이클마다 반복단어 승격이 실제로 돌도록 store 를 주입한다.
   emergeStore: store,
@@ -838,7 +880,8 @@ console.log(
 );
 
 // P4 D1 — 서버 내장 백업 cron. 시각 해석은 settings.time.zone(zone-aware) —
-// trash cron 의 시스템 TZ 방식과 다르다(backup-cron.ts). 부팅 시 반쪽 회차 청소.
+// trash cron 의 시스템 TZ 방식과 다르다(backup-cron.ts). 부팅 시 반쪽 회차와 남은 내려받기 임시 폴더 청소.
+// 회차가 실패하면 backup_failed 를 발행한다(봇이 주인에게 알림). 놓친 회차는 시작 5분 뒤 한 번 보충한다.
 // dbPath=":memory:" 부팅은 스냅샷을 만들 수 없어(파일 DB 전용) cron 등록을
 // 건너뛰고 경고 한 줄만 남긴다 — 조용한 no-op 금지.
 let backupCron: BackupCronHandle | null = null;
@@ -851,18 +894,28 @@ if (dbPath === ":memory:") {
       `[memory-api] backup 반쪽 회차 ${incompleteRounds.length}개 청소: ${incompleteRounds.join(", ")}`,
     );
   }
+  const leftoverDownloads = cleanupDownloadTemp(settings.backup.dir);
+  if (leftoverDownloads.length > 0) {
+    console.warn(
+      `[memory-api] backup 남은 내려받기 임시 폴더 ${leftoverDownloads.length}개 청소: ${leftoverDownloads.join(", ")}`,
+    );
+  }
   backupCron = startBackupCron({
     cronTime: settings.backup.cronTime,
     zone: settings.time.zone,
     enabled: () => settings.backup.enabled,
     retentionDays: settings.backup.retentionDays,
+    minKeepCount: settings.backup.minKeepCount,
+    onRoundFailed: notifyBackupFailed(eventBus),
+    catchUp: { delayMs: BACKUP_CATCHUP_DELAY_MS },
     // settings·비밀값 파일은 설정 읽기·/settings 라우트와 같은 부팅 한 쌍(settingsFiles) — 백업이 따로 고르지 않는다.
     runDeps: () => serverBackupRunDeps({
-      db: store.getRawDb(), dbPath, backupDir: settings.backup.dir, assetDir, settingsFiles, sseTokenFilePath,
+      dbPath, backupDir: settings.backup.dir, assetDir, settingsFiles, sseTokenFilePath,
     }),
   });
+  setBackupRoundRunner(backupCron.tickNow); // 수리 도구·파생물 다시 만들기가 실행 전에 회차 하나를 즉시 돌린다
   console.log(
-    `[memory-api] backup cron: enabled=${settings.backup.enabled}, cronTime=${settings.backup.cronTime} ${settings.time.zone}, retention=${settings.backup.retentionDays}d, dir=${settings.backup.dir}`,
+    `[memory-api] backup cron: enabled=${settings.backup.enabled}, cronTime=${settings.backup.cronTime} ${settings.time.zone}, retention=${settings.backup.retentionDays}d, minKeep=${settings.backup.minKeepCount}, dir=${settings.backup.dir}`,
   );
 }
 
@@ -871,19 +924,32 @@ const handleSignal = createGracefulExit({
   log: console.log,
   error: console.error,
   exit: (code) => process.exit(code),
-  stop: async () => {
-    healthPoller.stop();
-    if (scheduler) await scheduler.stop();
-    if (visionScheduler) await visionScheduler.stop();
-    memoSavedTrigger?.stop();
-    if (cleanupDeepPassScheduler) await cleanupDeepPassScheduler.stop();
-    await documentOcrRuntime.stop();
-    await autoCleanupTrigger.stop();
-    trashCron.stop();
-    if (backupCron) backupCron.stop();
-    server.stop(true);
-    shutdown();
-  },
+  // 순서(단계 G 설계 5.3): 503 표시 → SSE 먼저 닫기 → 백그라운드 작업 멈춤·백업 회차 중단 → 진행 중 요청을
+  // 기다림 → server.stop(true) 하나만(상한 있음) → DB 닫기.
+  stop: createServerStop({
+    gate: shutdownGate,
+    closeEventStreams: () => eventBus.closeAll(),
+    stopBackgroundWork: async () => {
+      healthPoller.stop();
+      if (scheduler) await scheduler.stop();
+      if (visionScheduler) await visionScheduler.stop();
+      memoSavedTrigger?.stop();
+      if (cleanupDeepPassScheduler) await cleanupDeepPassScheduler.stop();
+      await documentOcrRuntime.stop();
+      await autoCleanupTrigger.stop();
+      // 주기 검사를 먼저 멈춘 뒤(진행 중 회차를 기다림) 대기열을 멈춘다(기다리는 항목은 비우고 실행 중 항목을 기다림).
+      await conflictScanScheduler.stop();
+      await conflictScan.stop();
+      trashCron.stop();
+      if (backupCron) await backupCron.stopAndAbort();
+    },
+    server,
+    closeDatabase: shutdown,
+    drainTimeoutMs: SHUTDOWN_DRAIN_TIMEOUT_MS,
+    forceStopTimeoutMs: SHUTDOWN_FORCE_STOP_TIMEOUT_MS,
+    log: console.log,
+    warn: console.warn,
+  }),
 });
 process.on("SIGINT", () => {
   void handleSignal("SIGINT", 0);

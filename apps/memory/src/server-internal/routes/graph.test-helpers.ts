@@ -5,6 +5,7 @@
  * makeGraphTestDeps() 한 번 호출 → MemoryApiDeps(store 포함) + 정리 핸들 반환.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import type { Database } from "bun:sqlite";
 import type { MemoryApiDeps } from "../types.ts";
 import { Bgem3Embedder } from "../../embedding/bge-m3.ts";
@@ -46,7 +47,7 @@ export async function makeGraphTestDeps(): Promise<GraphTestContext> {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const deps: MemoryApiDeps = { store, retriever, assembler };
+  const deps: MemoryApiDeps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler };
   return {
     deps,
     store,

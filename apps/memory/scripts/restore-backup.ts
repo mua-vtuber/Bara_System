@@ -8,8 +8,9 @@
  *   cd apps/memory
  *   bun run scripts/restore-backup.ts <회차폴더> [--data-dir <dir>] [--port 3001] --yes
  *   펫 방식 서버(관리 배치 db/, config/, tokens/, assets/):
- *   bun run scripts/restore-backup.ts <회차폴더> --managed-data <서버 폴더>/data [--port <n>] --yes
- *   — 경로·포트는 <data>/config/memory-settings.json 에서 읽고, 다른 서버 폴더의 회차는 거부한다.
+ *   bun run scripts/restore-backup.ts <회차폴더|다운로드.zip|펫 사본 폴더> --managed-data <서버 폴더>/data [--port <n>] --yes
+ *   — 경로·포트는 <data>/config/memory-settings.json 에서 읽는다. 서버 회차는 같은 서버 폴더의 것만 받고, 다운로드 ZIP·펫 사본
+ *     (다른 서버에서 온 사본)은 설정 경로를 이 폴더 값으로 바꿔 쓴다. 첨부 폴더가 다른 서버의 것이면 보존 폴더로 옮긴다.
  *
  * "서버 정지 확인" 의 정직한 한계 (spec D2-d — 확인을 위장하지 않는다):
  *   - 파일 존재 검사로 정지를 위장하지 않는다.
@@ -28,6 +29,7 @@ import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { getMemorySettings, resolveSettingsFilePaths } from "../src/settings/memory-settings.ts";
 import {
+  assertFlatRestoreSource,
   assertManagedRound,
   executeRestore,
   managedTargets,
@@ -35,12 +37,32 @@ import {
   readManagedRestoreSettings,
   RestoreError,
 } from "../src/backup/restore.ts";
-import type { RestorePlan } from "../src/backup/restore.ts";
+import type { RestorePlan, RestoreResult } from "../src/backup/restore.ts";
+import { executeManagedPortableRestore } from "../src/backup/restore-managed-portable-kinds.ts";
+import { OLLAMA_NUM_CTX_ENV } from "../src/llm/ollama-num-ctx.ts";
 import { managedLayout } from "../src/settings/managed-layout.ts";
 
 const HEALTH_PROBE_TIMEOUT_MS = 1500;
 /** systemd unit of a pet-installed server (managed layout). */
 const MANAGED_SERVICE = "bara-pet-memory.service";
+
+/** 다른 서버의 첨부 폴더를 보존 폴더로 옮겼으면 그 자리를 알린다(단계 G 설계 8.4 — 지우지 않고 옮긴다). */
+function printMovedAssets(result: RestoreResult): void {
+  if (result.movedAssetsDir === undefined) return;
+  console.log(
+    `[restore] 첨부 폴더가 다른 서버(다른 DB)의 것이라 지우지 않고 통째로 옮겨 두었다: ${result.movedAssetsDir} — ` +
+      "복원한 DB 의 첨부는 빈 폴더에서 다시 시작한다. 옮긴 폴더가 필요 없으면 확인한 뒤 직접 지운다.",
+  );
+}
+
+/** 원천 회차가 상해서 뺀 첨부를 알린다(판정 R113 Jx5-2) — 그 첨부는 백업에 없어 되돌리지 못했다. 이름은 첨부 파일 이름만. */
+function printCorruptAssets(result: RestoreResult): void {
+  if (result.corruptAssets.length === 0) return;
+  console.log(
+    `[restore] 경고 — 이 회차는 첨부 ${result.corruptAssets.length}개가 상해 사본에서 빠진 채 만들어져 복원하지 못했다: ` +
+      `${result.corruptAssets.join(", ")} — 그 글의 원본 파일·이미지는 열 수 없다. 다른 회차·서버 밖 사본에서 같은 이름의 첨부를 찾아 되살린다.`,
+  );
+}
 
 interface ManagedArgs { roundDir: string; managedData: string; port: number | null; yes: boolean }
 
@@ -71,7 +93,7 @@ export function parseManagedArgs(argv: string[]): ManagedArgs | null | "invalid"
   return roundDir === null || managedData === null ? "invalid" : { roundDir, managedData, port, yes };
 }
 
-/** Restores a server round into the pet-managed layout the managed settings file describes. */
+/** Restores a server round, a download ZIP or a pet copy into the pet-managed layout the managed settings file describes. */
 async function mainManaged(args: ManagedArgs): Promise<number> {
   const roundDir = resolve(args.roundDir);
   if (!existsSync(roundDir)) {
@@ -96,11 +118,26 @@ async function mainManaged(args: ManagedArgs): Promise<number> {
     }
     console.log(`[restore] /health(포트 ${port}) 응답 없음 — 정지 증명은 아니다. --yes 로 운영자가 정지를 확인했다고 보고 진행한다.`);
     const plan = planRestore(roundDir);
-    if (plan.sourceFormat === "download-zip") throw new RestoreError("다운로드 ZIP은 --managed-data 로 복원하지 않는다. --data-dir 로 비어 있는 새 폴더에 복원하라.");
-    assertManagedRound(roundDir, plan, settings);
-    const result = executeRestore(roundDir, join(dirname(roundDir), "assets-mirror"), managedTargets(layout, settings));
+    // 서버 회차·펫 사본의 첨부 미러는 회차 폴더의 형제다(`<backupDir>/assets-mirror/`). ZIP 은 첨부가 없어 쓰지 않는다.
+    const mirrorDir = join(dirname(roundDir), "assets-mirror");
+    let result: RestoreResult;
+    if (plan.sourceFormat === "server-round") {
+      assertManagedRound(roundDir, plan, settings);
+      result = executeRestore(roundDir, mirrorDir, managedTargets(layout, settings));
+    } else {
+      const portable = executeManagedPortableRestore(roundDir, plan, mirrorDir, layout, settings);
+      result = portable;
+      console.log(`[restore] 사본 종류: ${plan.sourceFormat === "download-zip" ? "다운로드 ZIP (DB·설정만)" : "펫 사본"} — 설정의 DB·첨부·백업 경로와 연결 포트는 이 관리 폴더 값으로 바꿔 썼다. 비밀·토큰 파일은 그대로 두었다.`);
+      if (portable.secretsToReenter.length > 0)
+        console.log(`[restore] 다시 넣어야 할 값(사본에 없고 이 서버에도 없어 비운 채 복원함) — 그 칸을 쓰는 기능이 있으면 설정 화면에서 다시 넣는다: ${portable.secretsToReenter.join(", ")}`);
+      if (portable.missingAssets > 0)
+        console.log(`[restore] ${plan.sourceFormat === "download-zip" ? "ZIP 에 없어" : "사본에 없어"} 복원되지 않은 첨부 ${portable.missingAssets}개 — 그 글의 원본 파일·이미지는 열 수 없다. 서버 회차와 assets-mirror 에서 따로 되살린다.`);
+    }
     console.log(`[restore] 완료 — 파일 ${result.files}개, 자산 ${result.assets}개를 ${layout.root} 의 관리 배치로 되돌렸다.`);
     if (result.beforeRestoreDir) console.log(`[restore] 복원 전 파일은 보존 폴더에 있다: ${result.beforeRestoreDir}`);
+    printMovedAssets(result);
+    printCorruptAssets(result);
+    console.log(`[restore] 설정 검사의 Ollama 출력 한도는 이 복원 프로세스의 환경 변수 ${OLLAMA_NUM_CTX_ENV} 기준으로 봤다. 서비스 환경 값이 다르면 서버 시작 때 다시 검사된다.`);
     console.log(`[restore] 서버를 다시 켠다: sudo systemctl start ${MANAGED_SERVICE}`);
     return 0;
   } catch (e) {
@@ -168,8 +205,10 @@ function printUsage(): void {
     "사용법: bun run scripts/restore-backup.ts <다운로드.zip|회차폴더> [--data-dir <dir>] [--port 3001] --yes",
   );
   console.log(
-    `펫 방식 서버: bun run scripts/restore-backup.ts <회차폴더> --managed-data <서버 폴더>/data --yes (먼저 sudo systemctl stop ${MANAGED_SERVICE})`,
+    `펫 방식 서버: bun run scripts/restore-backup.ts <회차폴더|다운로드.zip|펫 사본 폴더> --managed-data <서버 폴더>/data --yes (먼저 sudo systemctl stop ${MANAGED_SERVICE})`,
   );
+  console.log("  펫 방식 서버에 다운로드 ZIP·펫 사본을 넣으면 DB·설정을 바꾸고 비밀·토큰 파일은 그대로 둔다. 비어 있던 비밀 칸은 끝에 목록으로 알린다.");
+  console.log("  펫 사본은 --managed-data 로만 복원한다(--data-dir 은 사본의 다른 서버 설정을 그대로 덮어써서 거절한다).");
   console.log("");
   console.log("복원 절차:");
   console.log("  1) 서버를 먼저 정지한다:  systemctl stop bara-memory");
@@ -305,6 +344,8 @@ async function main(): Promise<number> {
   let dataDir: string;
   try {
     plan = planRestore(roundDir);
+    // 펫 사본은 설정 경로를 바꿔 써야 해서 --managed-data 로만 받는다(executeRestore 도 같은 검사로 막는다).
+    assertFlatRestoreSource(plan.sourceFormat, roundDir);
     dataDir = resolveRestoreDataDir(args, plan, dbPath);
   } catch (e) {
     if (e instanceof RestoreError) {
@@ -357,6 +398,8 @@ async function main(): Promise<number> {
   if (result.beforeRestoreDir !== undefined) {
     console.log(`[restore] 기존 파일 보존: ${result.beforeRestoreDir}`);
   }
+  printMovedAssets(result);
+  printCorruptAssets(result);
   if (plan.sourceFormat === "download-zip") {
     console.log(`[restore] 시작할 때 MEMORY_SETTINGS_PATH=${join(dataDir, "memory-settings.json")} 를 선택하라.`);
     console.log(`[restore] MEMORY_DB_PATH=${join(dataDir, "bara.sqlite")} 및 BARA_ASSET_DIR=${join(dataDir, "assets")} 를 명시하라.`);

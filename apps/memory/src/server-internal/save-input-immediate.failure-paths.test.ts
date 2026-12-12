@@ -23,6 +23,7 @@ import type { MemorySettings } from "../settings/memory-settings.ts";
 import { startProviderStandIn, type ProviderStandIn } from "../test-utils/provider-stand-in.ts";
 import { saveTextInput } from "./save-input.ts";
 import { EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT } from "../memory/extractor-output-limit.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 const MODEL = "test-model";
 const LLM_NAME = `ollama:${MODEL}`;
@@ -66,7 +67,7 @@ afterEach(() => {
 });
 
 function extractor(maxOutputTokens?: number): MemoryExtractor {
-  return new MemoryExtractor(new OllamaClient({ baseUrl: standIn.origin, model: MODEL, timeoutMs: 5000 }), store, embedder, maxOutputTokens === undefined ? {} : { maxOutputTokens });
+  return new MemoryExtractor(new OllamaClient({ baseUrl: standIn.origin, model: MODEL, timeoutMs: 5000 }), store, embedder, { conflictScan: createTestConflictScan(store, embedder), ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }) });
 }
 
 function chatRequests(): number {
@@ -75,6 +76,7 @@ function chatRequests(): number {
 
 async function save(ex: MemoryExtractor) {
   return saveTextInput(store, {
+    aiRecordsDecompose: false,
     content: CONTENT, source: "dashboard:manual", chunking: { tokenCap: 2000 },
     extractor: ex, extractorSettings: immediateSlot(),
   });
@@ -113,6 +115,7 @@ describe("저장 직후 추출 — 출력 한도에 잘림", () => {
 
     // 백필 한 주기 — 후보에서 빠지고 요청이 가지 않는다.
     const handle = startBackfillScheduler(ex, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000, batchSize: 5, logPrefix: "[immediate-test]", retry: { policy: POLICY }, now: () => Date.now(),
     });
     try {
@@ -144,6 +147,7 @@ describe("저장 직후 추출 — 출력 한도에 잘림", () => {
 describe("저장 직후 추출 — 출력 한도가 기록 줄 지문에 든다 (output-limit spec 6장)", () => {
   function backfillTick(ex: MemoryExtractor) {
     const handle = startBackfillScheduler(ex, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000, batchSize: 5, logPrefix: "[immediate-test]", retry: { policy: POLICY }, now: () => Date.now(),
     });
     return handle.tickNow().finally(() => handle.stop());
@@ -190,6 +194,7 @@ describe("저장 직후 추출 — NFD 입력", () => {
     standIn.reply = () => ({ body: TRUNCATED_BODY });
     const ex = extractor();
     const result = await saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: nfd, source: "dashboard:manual", chunking: { tokenCap: 2000 },
       extractor: ex, extractorSettings: immediateSlot(),
     });
@@ -200,6 +205,7 @@ describe("저장 직후 추출 — NFD 입력", () => {
     expect(chatRequests()).toBe(1);
 
     const handle = startBackfillScheduler(ex, store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000, batchSize: 5, logPrefix: "[immediate-test]", retry: { policy: POLICY }, now: () => Date.now(),
     });
     try {

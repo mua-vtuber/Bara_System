@@ -9,13 +9,20 @@
  * env 로 유지 (DB 위치 결정).
  *
  * 회귀 테스트 아닌 새 환경 셋업 sanity 진단용. 결과는 콘솔 출력 후 종료.
+ * 추출기는 저장 뒤 충돌 검사 대기열을 반드시 받는다(작업 C-3c) — 같은 LLM 으로 판정기를 만들어 운영 조립처럼 넘기고,
+ * 추출 뒤 대기열을 비울 때까지 기다린다.
  */
 
 import { openMemoryDatabase } from "../src/db/migrations.ts";
 import { SqliteMemoryStore } from "../src/db/store.ts";
-import { createEmbedder } from "../src/embedding/factory.ts";
+import { conflictThresholdsOf, createEmbedder } from "../src/embedding/factory.ts";
 import { OllamaClient } from "../src/llm/ollama-client.ts";
+import { ConflictChecker } from "../src/memory/conflict-checker.ts";
+import { createConflictJudge } from "../src/memory/conflict-judge.ts";
+import { ConflictScanQueue } from "../src/memory/conflict-scan-queue.ts";
 import { MemoryExtractor } from "../src/memory/extractor.ts";
+import { resolveModelSentinel } from "../src/server.ts";
+import { readConflictJudgeAiRecords } from "../src/settings/memory-settings-slots.ts";
 import { describeInputSource } from "../src/memory/node-sources/source-ref.ts";
 import { getMemorySettings, resolveSettingsFilePaths } from "../src/settings/memory-settings.ts";
 
@@ -35,7 +42,28 @@ const llm = new OllamaClient({
   baseUrl: settings.llm.extractor.ollamaUrl,
   model: settings.llm.extractor.ollamaModel,
 });
+const simLow = resolveModelSentinel(
+  settings.search.conflictCheckMin,
+  conflictThresholdsOf(settings.db.embeddingModel).conflictLow,
+);
+const aiRecordsDecompose = () => settings.extractor.aiRecords.decompose === true;
+const conflictScan = new ConflictScanQueue({
+  store,
+  checker: new ConflictChecker(store, { simLow, mode: settings.search.conflictMode, aiRecordsDecompose }),
+  embedder,
+  judge: createConflictJudge(llm, {
+    disabledReason: null,
+    forceJsonFormat: settings.llm.extractor.forceJsonFormat,
+    maxOutputTokens: settings.llm.extractor.maxOutputTokens,
+    provider: "ollama",
+  }),
+  simLow,
+  aiRecordsDecompose,
+  conflictJudgeAiRecords: () => readConflictJudgeAiRecords(settings.llm.extractor),
+  retryPolicy: () => settings.llm.extractor.backfill,
+});
 const extractor = new MemoryExtractor(llm, store, embedder, {
+  conflictScan,
   maxOutputTokens: settings.llm.extractor.maxOutputTokens,
 });
 
@@ -49,6 +77,7 @@ const result = await extractor.extractAndStore(smokeInput, {
   childSource: describeInputSource({ source: smokeInput.platform, author: smokeInput.author }),
 });
 const elapsedMs = Math.round(performance.now() - started);
+await conflictScan.stop(); // 대기열에 넣은 충돌 검사가 끝날 때까지 기다린다
 
 console.log(`[smoke] elapsed: ${elapsedMs}ms`);
 console.log("[smoke] result:");

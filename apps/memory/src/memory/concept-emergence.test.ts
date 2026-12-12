@@ -159,8 +159,8 @@ describe("emergeRepeatedWords — 반복단어 개념 승격", () => {
     expect(coffee!.fromSources).toContain(String(idC));
   });
 
-  test("emerged nodeId 가 findOrCreateConcept 가 돌려준 실제 conceptId 와 일치", async () => {
-    // 미리 "커피" 개념을 만들어 두면 emerge 는 같은 행에 합류 — nodeId 도 그 id.
+  test("이미 있던 개념에 합류한 단어는 emerged 에서 빠진다(개념 수는 그대로)", async () => {
+    // 미리 "커피" 개념을 만들어 두면 emerge 는 같은 행에 합류만 한다 — 탄생 신호 대상 아님.
     const preId = await store.findOrCreateConcept("커피");
     await addDoc("커피 하나");
     await addDoc("커피 둘");
@@ -168,9 +168,25 @@ describe("emergeRepeatedWords — 반복단어 개념 승격", () => {
 
     const summary = await emergeRepeatedWords(store, { threshold: 3 });
 
-    const coffee = summary.emerged.find((e) => e.word === "커피");
+    expect(summary.emerged.find((e) => e.word === "커피")).toBeUndefined();
+    // 합류는 conceptsUpserted 에는 그대로 센다(뜻 불변).
+    expect(summary.conceptsUpserted).toBe(summary.candidateWords);
+    expect((await store.findConceptByName("커피"))?.conceptId).toBe(preId);
+  });
+
+  test("같은 자료로 두 번 돌리면 첫 회차만 신호가 나가고 두 번째는 0", async () => {
+    await addDoc("커피 한잔 마셨다");
+    await addDoc("커피 향이 좋다");
+    await addDoc("커피 또 마셨다");
+
+    const first = await emergeRepeatedWords(store, { threshold: 3 });
+    const coffee = first.emerged.find((e) => e.word === "커피");
     expect(coffee).toBeDefined();
-    expect(coffee!.nodeId).toBe(`concept:${preId}`);
+    expect(coffee!.nodeId).toBe(`concept:${(await store.findConceptByName("커피"))!.conceptId}`);
+
+    const second = await emergeRepeatedWords(store, { threshold: 3 });
+    expect(second.candidateWords).toBe(first.candidateWords);
+    expect(second.emerged).toEqual([]);
   });
 
   test("후보 0 이면 emerged 빈 배열(정직한 빈 결과)", async () => {

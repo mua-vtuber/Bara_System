@@ -16,13 +16,15 @@
  */
 export const TOOL_DESCRIPTIONS = {
   update_memory:
-    "Correct an existing text memory when the user changes its wording. Read it first: expectedRevision must match sharedMemory.revision. Supply a unique requestId (retry and conflict rules: see CORRECTING in the server instructions). Existing hashtags are preserved; pass body text without hashtags. CONFLICT returns the current revision. Derived memories are invalidated. Use supersede_memory for a changed fact and retract_memory to withdraw it.",
+    "Correct an existing text memory when the user changes its wording. Read it first: expectedRevision must match sharedMemory.revision. Supply a unique requestId (retry rule: see its argument; CONFLICT: see CORRECTING in the server instructions). Existing hashtags are preserved; pass body text without hashtags, tags to replace the tag line (\"\" removes all), and validFrom/validUntil (ISO, null clears) to set validity. CONFLICT returns the current revision. Derived memories are invalidated. Use supersede_memory for a changed fact and retract_memory to withdraw it.",
   supersede_memory:
     "Record an explicit change of fact, not mere similarity. Save the replacement first, then provide its replacementId and the old memory id, expectedRevision and requestId. Both must be in the same project. The old memory becomes superseded and is excluded from ordinary recall; its history remains available. A disputed replacement is accepted only as a conflict candidate of the old memory; after the user confirms it, this one call makes it active. Check the response's openConflicts for others still unresolved. Use update_memory for wording corrections.",
   retract_memory:
     "Withdraw a memory the user says is wrong or should no longer be used. Provide id, expectedRevision and a unique requestId. Retraction excludes the memory and invalidates dependent derived memories without permanently deleting history or backups. Do not retract merely because a search missed it.",
+  dismiss_conflict:
+    "Mark two memories flagged as conflicting as not conflicting, after the user confirms both hold. Pass memoryId and otherId; reason is optional. They stop being conflict candidates until either claim changes.",
   recall_context:
-    "At session start or before work on a project, retrieve current preferences plus relevant memories within an estimated token budget. Default scope is global; a project scope includes global preferences unless includeGlobal is false. query is optional. The returned context identifies sources and inference status. Missing information is not evidence; report uncertainty. Use get_memory to inspect individual sources, including their history state.",
+    "At session start or before work on a project, retrieve current preferences plus relevant memories within an estimated token budget. Default scope is global; a project scope includes global preferences unless includeGlobal is false. query is optional. The returned context identifies sources and inference status. Long memories are cut to the parts matching the query; truncatedIds, budgetOmittedIds and matchedPartsOmitted report what was left out. Missing information is not evidence; report uncertainty. Use get_memory to inspect individual sources, including their history state.",
   search_memory:
     "You have no memory of previous sessions with this user. Search before " +
     "starting substantive work, or " +
@@ -30,28 +32,30 @@ export const TOOL_DESCRIPTIONS = {
     "contradict decisions the user already made. When not to search: see DO NOT " +
     "SEARCH in the server instructions. Only `query` is required. A filter that " +
     "cannot be applied is dropped without error: check `appliedFilters` in the " +
-    "response.",
+    "response. In index mode each row is one distinct memory; matchedVia names " +
+    "the derived parts that matched.",
   get_memory:
     "Search results and context blocks cite memories by id but carry only an " +
     "excerpt, so the full stored content and its metadata are not in front of you. " +
     "Call this when a cited memory looks decisive and you need its exact wording " +
     "before acting or quoting it. Guessing at the omitted remainder is how you " +
-    "misreport what the user actually recorded. Fails with not-found if the id " +
-    "does not exist.",
+    "misreport what the user actually recorded. The response adds a short " +
+    "revision summary (revisions). Fails with not-found if the id does not exist.",
   list_recent:
     "You cannot see what this user has been working on lately; each session starts " +
     "blank. Call this to orient yourself when the user opens with an unanchored " +
     "reference — \"the thing from yesterday\", \"that plan we made\" — and no search " +
     "query is obvious yet. Without it you will ask the user to re-explain context " +
     "they reasonably expect you to hold. Returns the most recently stored memories " +
-    "(default 10, max 100).",
+    "(default 10, max 100), source memories only, not derived parts; " +
+    "openConflicts true lists memories with unresolved conflicts instead.",
   store_memory:
     "Anything learned in this conversation is lost when it ends unless written " +
     "down here. Call this for durable general knowledge — facts, project context " +
     "worth recalling months later — the moment it becomes clear. Do NOT " +
     "use it for user preferences: call save_preference; for decisions, ideas, or " +
     "open questions the typed save_* tools route those. Exact repeats are " +
-    "absorbed; a near-duplicate is refused with code DUPLICATE plus that " +
+    "absorbed; a near-duplicate can be refused with code DUPLICATE plus that " +
     "memory's id and excerpt (handling: see WRITING in the server instructions).",
   save_decision:
     "Decisions the user makes in conversation vanish with the session, and their " +
@@ -59,7 +63,7 @@ export const TOOL_DESCRIPTIONS = {
     "the reasoning is still in context, so a future session honors it instead of " +
     "relitigating it. A decision is a choice in force; an idea is a " +
     "possibility not chosen (save_idea); an open question is save_question; a " +
-    "standing rule is save_preference. A near-duplicate is refused with code " +
+    "standing rule is save_preference. A near-duplicate can be refused with code " +
     "DUPLICATE (see WRITING in the server instructions). If it is " +
     "ambiguous, ask the user first.",
   save_idea:
@@ -68,7 +72,7 @@ export const TOOL_DESCRIPTIONS = {
     "feature, an approach, a direction — though nothing is committed yet. Unlike " +
     "save_decision, this records something not chosen; unlike save_question, it " +
     "asserts rather than asks; unlike save_preference, it is about what to build. " +
-    "A near-duplicate is refused with code DUPLICATE (see WRITING in the server " +
+    "A near-duplicate can be refused with code DUPLICATE (see WRITING in the server " +
     "instructions). If it is ambiguous, ask the user first.",
   save_question:
     "Open questions raised mid-conversation are lost at session end. Call this " +
@@ -76,7 +80,7 @@ export const TOOL_DESCRIPTIONS = {
     "review. Skip it and the question is silently dropped rather than answered " +
     "later, and nobody notices it went missing. It records " +
     "what is still unknown — save_decision records what was settled, save_idea a " +
-    "proposal, save_preference a standing rule. A near-duplicate is refused with " +
+    "proposal, save_preference a standing rule. A near-duplicate can be refused with " +
     "code DUPLICATE (see WRITING in the server instructions). If it is " +
     "ambiguous, ask the user first.",
   save_preference:
@@ -89,13 +93,15 @@ export const TOOL_DESCRIPTIONS = {
   cleanup_list_candidates:
     "The memory store accumulates entries needing curation, and you cannot see " +
     "that backlog from the conversation. Call this to obtain work items for one " +
-    "stage (regexStrengthen | personLink | lensDraft | entityRegister) before " +
-    "proposing any cleanup — proposals invented without a candidate are rejected. " +
+    "stage (regexStrengthen | personLink | lensDraft | entityRegister | " +
+    "conflictResolve | duplicateMerge) before proposing any cleanup — " +
+    "proposals invented without a candidate are rejected. " +
     "Each candidate carries targetKey, inputFingerprint and stageVersion; echo them " +
-    "back verbatim, because altered values mark it stale. nodeIds narrows " +
-    "personLink or entityRegister to those memos. For entityRegister and " +
-    "regexStrengthen, answer each candidate exactly as shared.instruction says and " +
-    "submit that object as the payload (kind entity_register or regex_pattern_add).",
+    "back verbatim, because altered values go stale. nodeIds narrows " +
+    "personLink or entityRegister to those memos. For entityRegister, regexStrengthen, " +
+    "conflictResolve and duplicateMerge, submit the object " +
+    "shared.instruction asks for as the payload (kind entity_register, regex_pattern_add, " +
+    "conflict_resolve or memory_merge).",
   cleanup_submit_proposal:
     "Curation is lost unless it is filed against its candidate. " +
     "Call this with an improvement for a candidate obtained from " +
@@ -125,20 +131,21 @@ export const TOOL_DESCRIPTIONS = {
     "user's graph cannot group. Takes no arguments. Returns the guide text plus live lists of " +
     "classification values and projects.",
   bara_doctor:
-    "An empty search result looks identical whether nothing was stored on this " +
-    "topic or the embedder, vector index, or FTS index is broken — you cannot " +
-    "tell the difference from the response alone. Call this when a search " +
-    "returns empty unexpectedly, or before concluding memories are missing. " +
-    "Takes no arguments. Returns per-stage health plus exactly one " +
-    "firstBlockingCause naming the first failing stage with a concrete fix, " +
-    "or null if healthy. The embedder stage checks configuration coherence " +
-    "only, not a live probe.",
+    "An empty search result looks identical whether nothing was stored or the " +
+    "embedder, vector index, or FTS index is broken — you cannot tell the " +
+    "difference from the response alone. Call this when a search returns empty " +
+    "unexpectedly, or before concluding memories are missing. Takes no " +
+    "arguments. Returns per-stage health plus exactly one firstBlockingCause " +
+    "with a concrete fix, or null if healthy. warnings and unreadableProtectUntil " +
+    "report non-blocking issues; notices (CLEANUP_OFF, BACKUP_OFF, REPAIR_NEEDED) " +
+    "and stateCounts (null if a lookup failed) do too. The embedder stage is " +
+    "not a live probe.",
   get_profile:
     "Preferences rarely resemble the wording of a later query, so " +
     "search_memory structurally misses them — you would keep working against " +
     "stale defaults without knowing a standing rule exists. Call this at " +
-    "session start, or before a style, tone, tooling, or workflow choice the " +
-    "user may already have settled. Optional facet narrows to one of " +
+    "session start or before a style, tooling or workflow choice. Lists only " +
+    "preferences saved with save_preference; others are counted in omitted. Optional facet narrows to one of " +
     "directives | anti_preferences | communication | workflow | stack; " +
     "omitted returns all. Unfaceted preferences are grouped under " +
     "unclassified, never guessed into a category. Zero preferences is a " +
@@ -153,6 +160,7 @@ export const TOOL_DESCRIPTIONS = {
 export const CLEANUP_LIST_CANDIDATES_READ_ONLY =
   "The memory store accumulates entries needing curation, and you cannot see " +
   "that backlog from the conversation. Call this to inspect work items for one " +
-  "stage (regexStrengthen | personLink | lensDraft | entityRegister). This " +
+  "stage (regexStrengthen | personLink | lensDraft | entityRegister | " +
+  "conflictResolve | duplicateMerge). This " +
   "connection is read-only, so you cannot submit proposals; report what you " +
   "find to the user. nodeIds narrows personLink or entityRegister to those memos.";

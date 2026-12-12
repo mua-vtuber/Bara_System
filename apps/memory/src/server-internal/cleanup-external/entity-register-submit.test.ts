@@ -3,6 +3,7 @@
  * 판정 함수(processEntityRegisterMemo)를 지나는지(spec 8장, D7) 실제 SQLite + 실제 bge-m3 로 확인한다.
  * LLM 자리(서버 사이클 쪽)에는 고정 답을 돌려주는 함수를 넣는다(클래스 가짜 구현 없음).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../db/migrations.ts";
@@ -33,6 +34,7 @@ beforeEach(() => {
   eventBus = new EventBus(new EventRepository(db));
   settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],

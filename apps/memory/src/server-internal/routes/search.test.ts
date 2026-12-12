@@ -19,6 +19,7 @@
  * project_vocabularies 에 실제 행이 없어도 정상 검색 복귀(expansion 0 자연 degrade).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -26,6 +27,7 @@ import {
   beforeEach,
   describe,
   expect,
+  setSystemTime,
   test,
 } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -42,6 +44,17 @@ import { detectCues } from "../../memory/search-cues.ts";
 import { RELATION_CUE_GRAPH_BOOST } from "../../memory/search-tuning.ts";
 import { resolvePlaceSignal } from "./search.ts";
 import { SearchCache } from "../../memory/search-cache.ts";
+
+/**
+ * 검색 점수 비교 시험의 시계(D2). D2 부터 최근성은 실제 시각으로 계산되고 검색은 돌려준 글의 접근 시각을
+ * 다시 쓰므로, 행의 접근 시각만 고정해서는 두 번째 검색에서 값이 바뀐다. 그래서 두 검색이 같은 점수여야
+ * 하는 시험은 시계를 모든 저장 시각보다 앞선 이 시각에 멈춘다 — 최근성 1, 유효 중요도 감쇠 0 으로
+ * 시각 항이 고정되고, 검색이 다시 쓰는 접근 시각도 이 값이다. 시계는 파일 단위 afterEach 가 되돌린다.
+ */
+const CLOCK_BEFORE_WRITES = new Date("2000-01-01T00:00:00Z");
+afterEach(() => {
+  setSystemTime();
+});
 
 let embedder: Bgem3Embedder;
 
@@ -69,6 +82,8 @@ interface Harness {
 function makeHarness(opts?: {
   maxContextTokens?: number;
   withCache?: boolean;
+  /** 저장 경로(POST /memories)가 읽는 설정 배선 — 기본 설정을 그대로 넣는다(Bx1). */
+  withSettings?: boolean;
 }): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
@@ -92,11 +107,15 @@ function makeHarness(opts?: {
       chunking: { ...base.chunking, maxContextTokens: opts.maxContextTokens },
     };
     getSettings = () => overridden;
+  } else if (opts?.withSettings === true) {
+    const defaults = getMemorySettings("/nonexistent-default-search-test", "/nonexistent-default-search-test.secrets.json");
+    getSettings = () => defaults;
   }
   // searchCache 는 createMemoryApi 만 자동 주입한다(buildMemoryApi 직호출은 미주입).
   // 0건 폴백 캐시 키 분리(T6 D6)를 검증하려면 캐시를 직접 주입해야 한다.
   const searchCache = opts?.withCache ? new SearchCache() : undefined;
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,
@@ -122,7 +141,7 @@ async function jsonBody(res: Response): Promise<unknown> {
 describe("POST /search — T6 project body 칸 + 1.1a 응답 형태 보존", () => {
   let h: Harness;
   beforeEach(() => {
-    h = makeHarness();
+    h = makeHarness({ withSettings: true });
   });
   afterEach(() => {
     h.db.close();
@@ -643,6 +662,7 @@ describe("POST /search — 14b T3 인접 청크 + 문서 ref 후처리", () => {
   });
 
   test("불변식 — 인접 청크 후처리가 results 의 id 순서·score·count 를 안 바꾼다", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     // 같은 query 를 두 번 보내 결과의 id 배열·score 배열·count 가 동일함을 확인한다.
     // 후처리는 *필드만 추가* 하므로(neighbors/documentRef) RRF 산출은 불변이다.
     const a = await postSearchEnriched(h, { query: "회의 예산 논의", limit: 10 });
@@ -665,6 +685,7 @@ describe("POST /search — 14b T3 인접 청크 + 문서 ref 후처리", () => {
   });
 
   test("불변식 직접 대조 — 인접 묶기 한도만 다른 두 검색의 results id·score·count 가 byte 동일(차이는 neighbors 채움뿐)", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     // 같은 데이터·같은 query 를 maxContextTokens 만 다르게 두 harness 로 검색한다.
     //   - h0: maxContextTokens=0 → assembleNeighborContext 가 인접을 하나도
     //         안 묶는다(neighbor-chunks.ts L84~87) → 모든 결과 neighbors=[].
@@ -868,6 +889,7 @@ describe("POST /search — 장소 칸 place body 선언 + 0 diff(T2)", () => {
   });
 
   test("place 미전달 = 도입 전 결과와 동일(라우트 0 diff)", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     const a = await postSearch(h, { query: "영화", limit: 20 });
     const b = await postSearch(h, { query: "영화", limit: 20 });
     expect(a.results.map((r) => r.id)).toEqual(b.results.map((r) => r.id));
@@ -1079,7 +1101,7 @@ describe("POST /search — 1.2 T12 memory_type 한정 필터", () => {
 describe("POST /memories — 엔티티 wiring + Discord 작성자 메타데이터", () => {
   let h: Harness;
   beforeEach(() => {
-    h = makeHarness();
+    h = makeHarness({ withSettings: true });
   });
   afterEach(() => {
     h.db.close();
@@ -1339,6 +1361,7 @@ describe("POST /search — 계산 경로 합류 후 byte 동일 회귀(단계5 T
   afterEach(() => h.db.close());
 
   test("같은 query 두 번 검색 → node.id 순서 + score toBeCloseTo(…,10) 일치", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     const a = await postSearch(h, { query: "예산 회의", limit: 10 });
     const b = await postSearch(h, { query: "예산 회의", limit: 10 });
     expect(a.count).toBe(b.count);
@@ -1397,6 +1420,7 @@ describe("POST /search — 새 종류 검색 별 통로 entityHits(단계3 T5)",
   });
 
   test("새 종류 1개+ — 그 엔티티가 entityHits 에 뜨고 글 results 는 영향 0", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     // 글 검색만으로 1차 결과를 잡아 둔다(새 종류 추가 전 results 기준선).
     const before = await postRaw({ query: "예산 회의", limit: 10 });
 
@@ -1446,6 +1470,7 @@ describe("POST /search — NFC 유니코드 정규화 경계(G3-a)", () => {
   });
 
   test("NFD 질의와 NFC 질의가 같은 검색 결과를 낸다", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     const nfc = "노란후드".normalize("NFC");
     const nfd = "노란후드".normalize("NFD");
     // 사전 조건 — 두 표현이 실제로 다른 바이트인지 확인(테스트 전제).

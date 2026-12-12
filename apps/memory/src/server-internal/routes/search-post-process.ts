@@ -12,14 +12,63 @@
 import type { MemoryNode } from "../../memory/types.ts";
 import type { RetrievalResult } from "../../memory/retriever.ts";
 import type { SqliteMemoryStore } from "../../db/store.ts";
-import type { SearchEnrichedResult } from "../types.ts";
+import type { RerankedResult } from "../../memory/reranker.ts";
+import type { RowRankFields, ScoreBasis, SearchEnrichedResult } from "../types.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import { readDocumentChunkMetadata } from "../../memory/document-chunk-metadata.ts";
 import { gateRelationEdge } from "../../memory/cleanup-deep-pass/summary-gates.ts";
 import { explicitDisplayKind } from "../../memory/entity-type-classifier.ts";
 import { listOpenConflicts, listOriginMarks } from "../../memory/open-conflicts.ts";
 import { buildEnriched } from "./search-enrich.ts";
+import { matchesRequestedStatuses } from "./search-index-mode.ts";
+import type { SharedMemoryStatus } from "../../memory/shared-memory-contract.ts";
 import type { AncillaryVisibility } from "./search-ancillary-visibility.ts";
+import { requireRerankerScore } from "./search-result-floor.ts";
+
+/** 응답에 실릴 한 줄의 재료: 검색기·리랭커 결과와 그 줄의 순서 근거 칸(설계 7.4). */
+export interface RankedRow {
+  result: RetrievalResult;
+  rank: RowRankFields;
+}
+
+/** 채점 구역 뒤(상한 밖) 줄의 순서 근거 칸 — score 없이 rerankScored:false 만(설계 7.2·7.4, index 에만). */
+export const UNSCORED_RANK: Readonly<RowRankFields> = Object.freeze({ rerankScored: false as const });
+
+/**
+ * 결과 한 줄의 순서 근거 칸을 정한다(설계 7.4). 한 응답 안의 score 는 모두 scoreBasis 한 근거다.
+ *   - "retrieval": 리랭커가 꺼졌거나 채점하지 않음 → 검색기 최종 점수(result.score).
+ *   - "reranker" : 자리만 지킨 이미지는 positionPreserved 만, 채점한 글은 리랭커 점수(+ 부분 채점 표시).
+ * 리랭커가 채점한 응답에 점수도 자리 표시도 없는 줄이 오면 병합 계약 위반이라 멈춘다(빈 점수로 가리지 않는다).
+ */
+export function rowRankFieldsOf(result: RerankedResult, basis: ScoreBasis): RowRankFields {
+  if (basis === "retrieval") return { score: result.score };
+  if (result.positionPreserved === true) return { positionPreserved: true };
+  const score = requireRerankerScore(result);
+  return result.rerankPartial === true ? { score, rerankPartial: true } : { score };
+}
+
+/**
+ * 표시용 항목(full 한 줄)에 순서 근거 칸을 덮어쓴다. score 가 없는 줄은 score 칸을 지우고, 표시 칸은 해당할 때만 싣는다.
+ * buildEnriched 가 채운 검색기 점수는 여기서 rank.score 로 바뀐다 — 응답 score 가 순서를 정한 값이 되도록.
+ */
+export function applyRankFields(item: SearchEnrichedResult, rank: RowRankFields): SearchEnrichedResult {
+  if (rank.score === undefined) delete item.score;
+  else item.score = rank.score;
+  if (rank.positionPreserved === true) item.positionPreserved = true;
+  else delete item.positionPreserved;
+  if (rank.rerankPartial === true) item.rerankPartial = true;
+  else delete item.rerankPartial;
+  return item;
+}
+
+/** 표시용 항목에서 순서 근거 칸만 다시 읽는다 — 부모 치환 때 자식 줄의 칸을 부모 줄로 옮기는 데 쓴다. */
+function rankFieldsOfItem(item: SearchEnrichedResult): RowRankFields {
+  return {
+    ...(item.score !== undefined ? { score: item.score } : {}),
+    ...(item.positionPreserved === true ? { positionPreserved: true as const } : {}),
+    ...(item.rerankPartial === true ? { rerankPartial: true as const } : {}),
+  };
+}
 
 /**
  * 인접 청크 enrich 대상 상위 결과 수(14b T3 / 14.5). RRF 결과 상위 N개
@@ -112,26 +161,35 @@ export function applyNeighborContext(
  *   - llm_extract:   merged_into 엣지로 부모 원본(auto_capture·document 등)을 역추적해
  *                    치환(입력 통로 통합 Task 4 / Task 3 확정 relation).
  * 같은 부모가 자식 경로와 부모 직접 경로 둘 다로 결과에 들면 한 번만 표시(dedup)하고,
- * 점수는 둘 중 높은 값을 부모가 승계한다(점수 순서 = 첫 등장 슬롯 보존 / dedup 으로
- * 항목이 줄 뿐 순서는 안 뒤집힌다). 고아 자식(부모 엣지 없음·부모가 표시 가능 원본
+ * 그 줄의 순서 근거 칸(score·positionPreserved·rerankPartial)은 최종 순서에서 맨 먼저 나온 구성원의 것을 쓴다
+ * (단계 D 설계 7.4·판정 R55 — index 접기와 같은 규칙. 글끼리는 점수 내림차순이라 첫 구성원이 최댓값이다.
+ * dedup 으로 항목이 줄 뿐 순서는 안 뒤집힌다). 고아 자식(부모 엣지 없음·부모가 표시 가능 원본
  * 아님)은 자식 노드 그대로 둔다 — 가짜 부모를 만들지 않는다(No-fallback).
  *
  * 이 단계는 enriched(표시용)만 변환하고 results(RetrievalResult)·RRF 코어·리랭커는
  * 호출조차 하지 않는다(neighbor-chunks 후처리 선례 정합 / 불변식). context 조립은
- * 파사드가 results 를 그대로 쓰므로 이 치환과 무관하다.
+ * 파사드가 results(맞은 자식 글 그대로)에서 droppedChildIds 만 덜어 낸 것을 쓴다 — 부모 치환과는
+ * 무관하지만, 줄에서 뺀 자식이 문맥에 남지 않게 한다(판정 R95·R108).
  *
  * 부모 노드 조회는 자식이 실제 결과에 들었을 때만 발생하므로 N+1 부담이 작다
  * (limit 최대 50 / 그중 자식 항목 한정). parentNodeById 캐시로 같은 부모 중복 getNode 회피.
  *
  * WP-B1-03 — 부모는 결과가 아닌 다른 노드라, 이번 응답의 조회 규칙에서 허용된 부모로만
  * 치환한다(ancillary.substitutesParent). 허용되지 않은 부모면 자식을 그대로 둔다.
+ *
+ * 요청한 상태 목록(statuses)이 있으면, 자식을 바꿔 들인 부모의 상태가 그 목록에 없을 때 그 줄을 뺀다
+ * (index 접기와 같은 기준 — matchesRequestedStatuses. 자식을 대신 남기지 않는다). 검색은 맞은 노드 자신의
+ * 상태로만 거르므로 자식은 active 인데 부모만 disputed 일 수 있다. 뺀 줄의 자식 id 는 droppedChildIds 로
+ * 돌려줘 호출자가 접근 기록에서 제외하게 한다. statuses 가 undefined 면 상태 한정 없음 — 지금 동작 그대로.
  */
 export async function dedupChildToParent(
   store: SqliteMemoryStore,
   enriched: SearchEnrichedResult[],
   ancillary: AncillaryVisibility,
-): Promise<SearchEnrichedResult[]> {
+  statuses: readonly SharedMemoryStatus[] | undefined,
+): Promise<{ results: SearchEnrichedResult[]; droppedChildIds: number[] }> {
   const dedupedResults: SearchEnrichedResult[] = [];
+  const droppedChildIds: number[] = [];
   // 대표 부모 노드 id → dedupedResults 안 슬롯 인덱스. 노드 id 는 종류와 무관하게
   // 전역 유일하므로(rowid) 부모 직접 등장과 자식 치환을 같은 키 공간에 둬 중복을 한
   // 슬롯으로 합친다.
@@ -171,6 +229,11 @@ export async function dedupChildToParent(
           parentNode = await store.getNode(resolved);
           parentNodeById.set(resolved, parentNode);
         }
+        if (parentNode && !matchesRequestedStatuses(parentNode, statuses)) {
+          // 요청하지 않은 상태의 부모 — 줄을 빼고 자식도 대신 남기지 않는다.
+          droppedChildIds.push(item.id);
+          continue;
+        }
         if (parentNode) {
           // 부모 원본을 자식의 점수/sources/components 를 승계해 조립(치환). 부모 종류 배지는
           // 부모 본문(parentNode.content)이 콜론으로 명시됐을 때만(explicitDisplayKind)
@@ -179,14 +242,21 @@ export async function dedupChildToParent(
           // 부모 노드는 이미 손에 있어 추가 조회 0(explicitDisplayKind 순수 함수 조합).
           // 본문에 종류 신호 없거나 평문 어휘 경계(seed)면 null(가짜 0 금지).
           const parentDisplayKind = explicitDisplayKind(parentNode.content);
-          displayItem = await buildEnriched(
-            store,
-            parentNode,
-            item.score,
-            item.sources,
-            item.components,
-            parentDisplayKind,
-            ancillary,
+          // 자식(캡션·추출 문장)은 글이라 늘 점수가 있다(리랭커 점수 또는 검색기 점수). 없으면 앞 단계 계약 위반이다.
+          if (item.score === undefined) {
+            throw new Error(`부모로 바꿀 자식 결과(node ${item.id})에 점수가 없음 — 글 줄은 순서를 정한 점수를 가져야 함`);
+          }
+          displayItem = applyRankFields(
+            await buildEnriched(
+              store,
+              parentNode,
+              item.score,
+              item.sources,
+              item.components,
+              parentDisplayKind,
+              ancillary,
+            ),
+            rankFieldsOfItem(item),
           );
           parentId = resolved;
         }
@@ -206,16 +276,10 @@ export async function dedupChildToParent(
       // 이 부모 첫 등장 — 슬롯 확보(점수 순서상 첫 등장이 최고 점수 자리).
       slotByParentId.set(parentId, dedupedResults.length);
       dedupedResults.push(displayItem);
-    } else {
-      // 같은 부모 재등장(자식 경로 + 부모 직접 경로) — 슬롯 안 더한다(dedup).
-      // 점수만 둘 중 높은 값으로 승계(순서는 첫 등장 슬롯 고정).
-      const slot = dedupedResults[existingSlot]!;
-      if (displayItem.score > slot.score) {
-        slot.score = displayItem.score;
-      }
     }
+    // 같은 부모 재등장(자식 경로 + 부모 직접 경로) — 슬롯을 더하지 않는다(dedup). 첫 등장 구성원의 칸을 그대로 둔다.
   }
-  return dedupedResults;
+  return { results: dedupedResults, droppedChildIds };
 }
 
 /**

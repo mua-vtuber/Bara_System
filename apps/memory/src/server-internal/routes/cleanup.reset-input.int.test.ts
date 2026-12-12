@@ -15,6 +15,11 @@ import { saveSharedMemoryInput } from "../shared-memory-write.ts";
 import type { MemoryApiDeps } from "../types.ts";
 import { registerCleanupRoutes } from "./cleanup.ts";
 import { registerIngestRoutes } from "./ingest.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 // Real cached bge-m3, SQLite, store, extractor and Ollama HTTP client. The loopback
 // response fixture only controls when the LLM response arrives; no live server data.
@@ -26,7 +31,7 @@ test("ingest post-save classification retains its reset protection until the res
   const store = new SqliteMemoryStore(db, embedder);
   const dir = mkdtempSync(join(tmpdir(), "bara-reset-ingest-"));
   const app = new Hono();
-  const deps = { store, assetStore: new AssetStore(dir) } as unknown as MemoryApiDeps;
+  const deps = { store, assetStore: new AssetStore(dir), getSettings: () => settings } as unknown as MemoryApiDeps;
   registerCleanupRoutes(app, deps);
   registerIngestRoutes(app, deps);
   let started!: () => void;
@@ -76,7 +81,7 @@ for (const [name, save] of [["REST text", saveTextInput], ["MCP evidence text", 
       await gate;
       return Response.json({ model: "fixture", message: { role: "assistant", content: "[]" }, done: true });
     } });
-    const extractor = new MemoryExtractor(new OllamaClient({ baseUrl: `http://127.0.0.1:${server.port}`, model: "fixture" }), store, embedder);
+    const extractor = new MemoryExtractor(new OllamaClient({ baseUrl: `http://127.0.0.1:${server.port}`, model: "fixture" }), store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
     const app = new Hono();
     registerCleanupRoutes(app, { store, extractor } as unknown as MemoryApiDeps);
     const reset = () => app.request("/admin/reset-memory", {
@@ -85,6 +90,7 @@ for (const [name, save] of [["REST text", saveTextInput], ["MCP evidence text", 
     });
     const content = "배포 창구는 금요일 오후로 정했다. 롤백 담당은 운영팀이 맡는다.";
     const saving = save(store, {
+      aiRecordsDecompose: false,
       content, source: "fixture", extractor,
       extractorSettings: { ...MEMORY_DEFAULTS.llm.extractor, enabled: true, mode: "immediate" },
     });

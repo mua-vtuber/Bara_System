@@ -44,7 +44,15 @@ export interface SearchResult {
   memoryType: string;
   importance: number;
   confidence: number;
-  score: number;
+  /**
+   * 그 줄의 순서를 정한 값(응답 최상위 scoreBasis 가 근거를 말한다). 리랭커가 채점한 응답에서
+   * 검색기 자리만 지킨 이미지 줄(positionPreserved)은 이 칸이 없다.
+   */
+  score?: number;
+  /** 리랭커가 채점하지 않고 검색기 자리를 지킨 이미지 줄. score 가 없다. */
+  positionPreserved?: true;
+  /** 창 일부만 채점한 줄. score 는 채점한 창의 최댓값. */
+  rerankPartial?: true;
   sources: string[];
   sourceType?: string;
   neighbors?: SearchNeighborChunk[];
@@ -86,7 +94,8 @@ export interface ExtractFromTextResult {
   stored: number[];
   bumped: number[];
   filteredOut: number;
-  conflicts: number;
+  /** 저장 뒤 충돌 검사 대기열에 넣은 수 — 충돌 판정 결과가 아니다(판정은 저장 응답 뒤에 돈다). */
+  conflictScanQueued: number;
   items: Array<{
     content: string;
     memoryType: string;

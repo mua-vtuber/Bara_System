@@ -19,6 +19,7 @@
  * mock 0 — data fixture만. 관계 wiring 은 실제 wireEntityRelations 를 거친다(LLM 미사용).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import type { Database } from "bun:sqlite";
@@ -124,6 +125,7 @@ function makeHarness(withRepo = true): Harness {
   resetClassifierCache();
 
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

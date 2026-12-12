@@ -2,6 +2,7 @@
  * 서버 OCR 사이클 — 실제 SQLite·실제 마이그레이션·실제 bge-m3·실제 자산 저장소·실제 PDF fixture·대역 공급자 서버
  * (2026-10-11 document-ocr spec T7). 재과금 방지는 대역 서버가 받은 요청 수로 확인한다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -54,6 +55,7 @@ beforeEach(() => {
   ocr.schedule.batchSize = 5;
   ocr.pageImage.maxEdgePx = 512;
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),

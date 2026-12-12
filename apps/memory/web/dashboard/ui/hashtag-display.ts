@@ -7,6 +7,8 @@
  * 태그 칸에 넣지 않는다.
  */
 
+import { isFlatTagToken, isHashtagKeyChar } from "../../../src/memory/tag-extractor.ts";
+
 const CONTENT_NODE_TYPES: ReadonlySet<string> = new Set([
   "memory",
   "document",
@@ -19,7 +21,6 @@ const CONTENT_NODE_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 const HASH_TAG_TOKEN = /#[\p{L}\p{N}_-]+:?/u;
-const HASHTAG_KEY_CHAR = /[\p{L}\d_]/u;
 const DEFAULT_TITLE_LIMIT = 40;
 const TAG_ONLY_FALLBACK = "태그만 있는 글";
 
@@ -48,10 +49,6 @@ function hasHashTagToken(text: string): boolean {
 interface RemoveRange {
   start: number;
   end: number;
-}
-
-function isHashtagKeyChar(ch: string | undefined): boolean {
-  return ch !== undefined && HASHTAG_KEY_CHAR.test(ch);
 }
 
 function normalizeLineBreaks(content: string): string {
@@ -99,7 +96,13 @@ function scanDisplayTagRanges(content: string): { tags: string[]; ranges: Remove
       continue;
     }
 
-    normalized.add(content.slice(keyStart, keyEnd).toLowerCase());
+    const key = content.slice(keyStart, keyEnd);
+    if (!isFlatTagToken(content, i, key)) {
+      i = keyEnd;
+      continue;
+    }
+
+    normalized.add(key.toLowerCase());
     const end = consumeDisplayTagDelimiter(content, keyEnd);
     ranges.push({ start: i, end });
     i = end;

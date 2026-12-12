@@ -131,6 +131,10 @@ export interface SearchCacheKeyInput {
   dateRange?: EventDateRange;
   /** (17) memory_type 한정 하드 필터 — 미지정 시 undefined(전 후보 통과). */
   memoryType?: MemoryType;
+  /** (23) 저장 종류 한정(단계 E) — 목록 순서 무관(정렬 후 직렬화), 미지정 시 undefined. */
+  inputKinds?: readonly string[];
+  /** (24) 공유 기억 상태 한정(단계 E) — 목록 순서 무관, 미지정 시 undefined. */
+  statuses?: readonly string[];
   /** (18) 장소 칸 소프트 가산 신호 — 미지정 시 undefined(가산 0). */
   placeValue?: string;
   /** (19) 종류 분류 하드 필터 — 미지정 시 undefined(전 후보 통과). */
@@ -229,6 +233,8 @@ export function buildCacheKey(input: SearchCacheKeyInput): string {
     blImg: input.baselineImageVecCosine ?? null,
     dr: input.dateRange ?? null,
     mtype: input.memoryType ?? null,
+    ikinds: input.inputKinds ? [...input.inputKinds].sort() : null,
+    stat: input.statuses ? [...input.statuses].sort() : null,
     place: input.placeValue ?? null,
     kind: input.kind ?? null,
     ff: input.fieldFilters

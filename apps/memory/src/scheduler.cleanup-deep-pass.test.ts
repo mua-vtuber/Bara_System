@@ -462,6 +462,8 @@ describe("게이트 재구성 wiring — spec 5.B-2", () => {
         intervalDays: 7,
         ...gates,
         entityRegisterStageOn: false,
+        conflictResolveStageOn: false,
+        duplicateMergeStageOn: false,
         cleanupModelKeyMissing: null,
       }),
     ).toBe(true);
@@ -510,6 +512,8 @@ describe("게이트 재구성 wiring — spec 5.B-2", () => {
         personLinkStageOn: false,
         lensDraftStageOn: false,
         entityRegisterStageOn: false,
+        conflictResolveStageOn: false,
+        duplicateMergeStageOn: false,
         cleanupModelKeyMissing: null,
       }),
     ).toBe(true);
@@ -532,6 +536,8 @@ describe("게이트 재구성 wiring — spec 5.B-2", () => {
         personLinkStageOn: false,
         lensDraftStageOn: false,
         entityRegisterStageOn: false,
+        conflictResolveStageOn: false,
+        duplicateMergeStageOn: false,
         cleanupModelKeyMissing: null,
       }),
     ).toBe(false);
@@ -556,6 +562,8 @@ describe("게이트 재구성 wiring — spec 5.B-2", () => {
         personLinkStageOn: false,
         lensDraftStageOn: true,
         entityRegisterStageOn: false,
+        conflictResolveStageOn: false,
+        duplicateMergeStageOn: false,
         cleanupModelKeyMissing: null,
       }),
     ).toBe(true);

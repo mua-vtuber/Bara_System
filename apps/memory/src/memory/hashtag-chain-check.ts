@@ -31,7 +31,7 @@ import {
 import { scanClassificationKeys, type ClassificationKeyMatch } from "./parsers/classification-tag.ts";
 import { parseHashtagEntities } from "./parsers/hashtag-entity-parser.ts";
 import { loadReservedKeys, type ReservedKeyMap } from "./parsers/hashtag-reserved-keys.ts";
-import { isHashtagKeyChar, parseTags } from "./tag-extractor.ts";
+import { isConceptTagKey, isHashtagKeyChar, parseTags } from "./tag-extractor.ts";
 
 export const HASHTAG_WARNING_CODES = [
   "BODY_ABSORBED", "HYPHEN_SPLIT", "EMPTY_VALUE", "CHAIN_CYCLE",
@@ -62,10 +62,18 @@ function isHashtagPosition(text: string, index: number): boolean {
   return index === 0 || /[\s,]/u.test(text[index - 1]!);
 }
 
+/** `#82` 처럼 번호 인용으로 읽히는 평면 키인지 — 콜론이 이어지면 콜론 태그라 해당 없다. */
+function isNumberCitation(text: string, hashIndex: number): boolean {
+  let keyEnd = hashIndex + 1;
+  while (isHashtagKeyChar(text[keyEnd])) keyEnd += 1;
+  if (text[keyEnd] === ":") return false;
+  return !isConceptTagKey(text.slice(hashIndex + 1, keyEnd));
+}
+
 /** 해시태그 자리에 `#` + 키 글자가 하나라도 있는지 — 없으면 평범한 메모다. */
 function hasHashtagAtPosition(text: string): boolean {
   for (let i = text.indexOf("#"); i !== -1; i = text.indexOf("#", i + 1)) {
-    if (isHashtagPosition(text, i) && isHashtagKeyChar(text[i + 1])) return true;
+    if (isHashtagPosition(text, i) && isHashtagKeyChar(text[i + 1]) && isNumberCitation(text, i) === false) return true;
   }
   return false;
 }
@@ -107,6 +115,7 @@ function checkHyphenSplit(content: string, colon: ClassificationKeyMatch[], out:
     let keyEnd = i + 1;
     while (isHashtagKeyChar(content[keyEnd])) keyEnd += 1;
     if (keyEnd === i + 1 || content[keyEnd] !== "-" || !isHashtagKeyChar(content[keyEnd + 1])) continue;
+    if (!isConceptTagKey(content.slice(i + 1, keyEnd))) continue;
     const colonMatch = colon.find((match) => match.index === i);
     let end = keyEnd;
     if (colonMatch !== undefined) {

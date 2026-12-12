@@ -7,7 +7,7 @@ import * as sqliteVec from 'sqlite-vec';
 import { CURRENT_SCHEMA_VERSION, openMemoryDatabase, runMigrations } from '../db/migrations.ts';
 import { DEFAULT_EMBEDDING_DIM } from '../db/vec-dimension-guard.ts';
 import { removeTempDir } from '../db/migration-safety.test-helpers.ts';
-import { COLLECTIONS, assertSourceSchema } from './collections.ts';
+import { COLLECTIONS, CURRENT_PORTABLE_FORMAT, assertSourceSchema } from './collections.ts';
 import { exportPortableArchive } from './export.ts';
 import { validatePortableArchive } from './validate.ts';
 const roots: string[] = [];
@@ -59,7 +59,7 @@ test('export is read-only and preserves exact text, null, allocators', async () 
   const before = await readFile(f.dbPath);
   await exportPortableArchive(f);
   const archive = await validatePortableArchive(f.destination);
-  expect(Object.keys(archive.collections)).toHaveLength(41);
+  expect(Object.keys(archive.collections).sort()).toEqual(CURRENT_PORTABLE_FORMAT.collections.map(d => d.name).sort());
   expect(archive.collections.memories![0]!.body).toBe('한국어 body');
   expect(archive.collections.memories![0]!.metadataJson).toBe(' {"unknown":true} ');
   expect(archive.collections.memories![0]!.updatedAt).toBeNull();
@@ -93,7 +93,7 @@ test('verify rejects wrong version, count/hash, paths and malformed records', as
   await exportPortableArchive(f);
   const path = join(f.destination, 'manifest.json');
   const original = JSON.parse(await readFile(path, 'utf8'));
-  for (const mutate of [(m: any) => m.version = 2, (m: any) => m.collections.memories.count++, (m: any) => m.collections.memories.file = '../source.sqlite', (m: any) => m.collections.memories.sha256 = '0'.repeat(64), (m: any) => m.allocators.memories = '-1']) {
+  for (const mutate of [(m: any) => m.version = 3, (m: any) => m.collections.memories.count++, (m: any) => m.collections.memories.file = '../source.sqlite', (m: any) => m.collections.memories.sha256 = '0'.repeat(64), (m: any) => m.allocators.memories = '-1']) {
     const m = structuredClone(original);
     mutate(m);
     await writeFile(path, JSON.stringify(m));
@@ -297,37 +297,43 @@ test('relational validation fails before an exporter creates any staging directo
   expect(after.filter(name => name !== 'source.sqlite-wal' && name !== 'source.sqlite-shm')).toEqual(before);
 });
 
-test('a current source exports and lists the auto-register, server OCR ledger and backfill retry tables as excluded with a reason', async () => {
+test('a current source exports the auto-register tables as 2판 collections and lists the server OCR ledger and backfill retry tables as excluded with a reason', async () => {
   const f = await fixture();
   await exportPortableArchive(f);
   const manifest = JSON.parse(await readFile(join(f.destination, 'manifest.json'), 'utf8'));
   expect(manifest.source.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
+  expect(manifest.version).toBe(2);
+  expect(manifest.collections.entityRegisterRecords).toBeDefined();
+  expect(manifest.collections.entityRegisterIgnores).toBeDefined();
   const byName = new Map<string, string>(manifest.exclusions.map((e: { name: string; reason: string }) => [e.name, e.reason]));
-  expect(byName.get('entity_register_records')).toBeTruthy();
-  expect(byName.get('entity_register_ignores')).toBeTruthy();
+  expect(byName.has('entity_register_records')).toBe(false);
+  expect(byName.has('entity_register_ignores')).toBe(false);
   expect(byName.get('document_ocr_page_results')).toBeTruthy();
   expect(byName.get('document_ocr_daily_usage')).toBeTruthy();
   expect(byName.get('backfill_attempts')).toBeTruthy();
   expect(byName.get('mcp_tool_usage_daily')).toBeTruthy();
   await validatePortableArchive(f.destination);
 });
-test('a v47 source (before the upgrade) still exports without the v48 exclusions', async () => {
+test('a v47 source (before the upgrade) still exports: later exclusions are absent and the v48 register collections are empty', async () => {
   const f = await fixtureV47();
   await exportPortableArchive(f);
   const manifest = JSON.parse(await readFile(join(f.destination, 'manifest.json'), 'utf8'));
   expect(manifest.source.schemaVersion).toBe(47);
   const names = manifest.exclusions.map((e: { name: string }) => e.name);
-  expect(names).not.toContain('entity_register_records');
-  expect(names).not.toContain('entity_register_ignores');
+  expect(names).not.toContain('document_ocr_page_results');
+  expect(names).not.toContain('mcp_tool_usage_daily');
+  expect(manifest.collections.entityRegisterRecords.count).toBe(0);
+  expect(manifest.collections.entityRegisterIgnores.count).toBe(0);
+  expect(manifest.allocators.entityRegisterRecords).toBe('0');
   await validatePortableArchive(f.destination);
 });
-test('a v47 manifest listing v48 exclusions, and a v48 manifest missing them, are rejected', async () => {
+test('a v48 manifest listing v49+ exclusions, and a current manifest missing one, are rejected', async () => {
   const f = await fixture();
   await exportPortableArchive(f);
   const path = join(f.destination, 'manifest.json');
   const manifest = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(path, JSON.stringify({ ...manifest, source: { ...manifest.source, schemaVersion: 47 } }));
+  await writeFile(path, JSON.stringify({ ...manifest, source: { ...manifest.source, schemaVersion: 48 } }));
   await expect(validatePortableArchive(f.destination)).rejects.toThrow('exclusion');
-  await writeFile(path, JSON.stringify({ ...manifest, exclusions: manifest.exclusions.filter((e: { name: string }) => e.name !== 'entity_register_ignores') }));
+  await writeFile(path, JSON.stringify({ ...manifest, exclusions: manifest.exclusions.filter((e: { name: string }) => e.name !== 'mcp_tool_usage_daily') }));
   await expect(validatePortableArchive(f.destination)).rejects.toThrow('exclusions');
 });

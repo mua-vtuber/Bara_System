@@ -17,8 +17,9 @@
 
 import "../../test-setup-dom";
 import { describe, test, expect } from "bun:test";
-import { renderConceptAliasList } from "./concept-alias-panel";
-import type { ConceptAliasCandidate } from "./concept-alias-panel";
+import { renderConceptAliasList, renderConceptAliasMergedList } from "./concept-alias-panel";
+import { CONCEPT_ALIAS_STRINGS } from "./concept-alias-strings";
+import type { ConceptAliasCandidate, ConceptAliasMergeRecord } from "./concept-alias-panel";
 
 function candidate(
   overrides: Partial<ConceptAliasCandidate> = {},
@@ -94,5 +95,50 @@ describe("renderConceptAliasList — 후보 목록 + 합치기/거절 버튼", (
     expect(el.querySelector("[data-alias-empty]")).not.toBeNull();
     const text = el.textContent ?? "";
     expect(text.length).toBeGreaterThan(0);
+  });
+});
+
+function mergeRecord(overrides: Partial<ConceptAliasMergeRecord> = {}): ConceptAliasMergeRecord {
+  return {
+    suggestion_id: "casug_m1",
+    source_concept_name: "automobile",
+    target_concept_name: "자동차",
+    cosine: 0.88,
+    merged_at: "2026-12-11 10:00:00",
+    undoable: true,
+    ...overrides,
+  };
+}
+
+describe("renderConceptAliasMergedList — 합친 기록 + 되돌리기 (F2f)", () => {
+  test("되돌릴 수 있는 기록은 [되돌리기], 이 기능 전 기록은 '되돌릴 수 없음'", () => {
+    const el = renderConceptAliasMergedList(
+      [mergeRecord(), mergeRecord({ suggestion_id: "casug_old", undoable: false, merged_at: null })],
+      () => {},
+    );
+    expect(el.querySelectorAll(".alias-merged-row").length).toBe(2);
+    expect(el.querySelectorAll("button.alias-undo-btn").length).toBe(1);
+    const oldRow = el.querySelector('[data-alias-merged-row="casug_old"]')!;
+    expect(oldRow.querySelector("[data-alias-not-undoable]")!.textContent).toBe(CONCEPT_ALIAS_STRINGS.notUndoable);
+    const text = el.textContent ?? "";
+    expect(text).toContain("자동차");
+    expect(text).toContain("automobile");
+    expect(text).toContain("2026-12-11 10:00:00");
+  });
+
+  test("[되돌리기] 클릭 → onUndo(기록, 버튼)", () => {
+    const calls: string[] = [];
+    const el = renderConceptAliasMergedList([mergeRecord({ suggestion_id: "casug_undo" })], (record, button) => {
+      calls.push(record.suggestion_id);
+      expect(button.classList.contains("alias-undo-btn")).toBe(true);
+    });
+    (el.querySelector("button.alias-undo-btn") as HTMLButtonElement).click();
+    expect(calls).toEqual(["casug_undo"]);
+  });
+
+  test("기록 0건 — 빈 안내만", () => {
+    const el = renderConceptAliasMergedList([], () => {});
+    expect(el.querySelector("[data-alias-merged-empty]")!.textContent).toBe(CONCEPT_ALIAS_STRINGS.mergedEmpty);
+    expect(el.querySelectorAll(".alias-merged-row").length).toBe(0);
   });
 });

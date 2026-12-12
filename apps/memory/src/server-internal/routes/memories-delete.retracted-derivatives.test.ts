@@ -6,11 +6,14 @@
  * 수정 이력 행 id 를 적는다. 메시지 삭제는 그 메시지의 동기 수정 이력 행을 모아, 살아 있는 고친 노드에서 계보 자손을
  * 걸어 그 이력 id 로 철회되고 자기 출처 행이 없는 노드를 explicit/cascade 로 영구 삭제한다(설계 17.3 함수 재사용).
  * 대시보드·AI 의 by-id 편집으로 철회된 자식과 자기 출처 행이 있어 철회되지 않은 자식(설계 5.8)은 남는다.
+ * 2026-12-08 단계 B 설계 3.2·3.3 (B2) 뒤로 직접 저장은 원본에만 흡수되므로, 자기 출처 행을 가진 추출 자식은 B2 앞 자료의
+ * 모양이다. 그 상태는 예전 저장 경로가 부르던 저장소 흡수 함수(absorbInput)로 만든다.
  *
  * Real bun:sqlite(:memory:) + real bge-m3 + 실제 라우트(buildMemoryApi) + 실제 즉시 추출·백필(MemoryExtractor 가 실제
  * OllamaClient 로 테스트 안 Bun.serve 루프백 LLM 을 부른다). mock 0. 모든 메시지 삭제 뒤 계보 불변식 도우미를 부른다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { TEST_EXTRACTION_BACKFILL_RETRY } from "../../test-utils/backfill-retry.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -30,11 +33,13 @@ import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import type { DeleteBySourceResult, EditBySourceResult } from "../../api-client-types.ts";
 import { lineageOrphans } from "../../test-utils/lineage-invariant.ts";
+import { describeInputSource } from "../../memory/node-sources/source-ref.ts";
 import {
   startPromptOllamaChatServer,
   type ExtractionReply,
   type PromptOllamaChatServer,
 } from "../../test-utils/prompt-ollama-chat-server.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const OWNER = "owner";
 const PLATFORM = "discord";
@@ -102,13 +107,14 @@ function makeHarness(): Harness {
     new OllamaClient({ baseUrl: llm.url, model: "test-model" }),
     store,
     embedder,
-    { duplicateSim: SAME_SENTENCE_ONLY, minImportance: 0 },
+    { conflictScan: createTestConflictScan(store, embedder), duplicateSim: SAME_SENTENCE_ONLY, minImportance: 0 },
   );
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   settings.llm.extractor.enabled = true;
   settings.llm.extractor.mode = "immediate";
   settings.extractor.regex.enabled = false;
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
@@ -178,7 +184,7 @@ async function deleteMessage(h: Harness, messageId: string): Promise<DeleteBySou
 }
 
 async function runBackfill(h: Harness): Promise<void> {
-  const handle = startBackfillScheduler(h.extractor, h.store, { intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
+  const handle = startBackfillScheduler(h.extractor, h.store, { aiRecordsDecompose: () => false, intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
   try {
     expect(await handle.tickNow()).toMatchObject({ processed: 1, failures: 0 });
   } finally {
@@ -279,10 +285,10 @@ describe("메시지 삭제가 남는 기억 아래의 철회된 옛 파생을 �
     expect(stateOf(h.db, child)).toMatchObject({ status: "retracted", invalidatedByRevision: byIdRevision.id });
   }, 300_000);
 
-  test("자기 출처 행이 있는 자식은 철회되지 않으므로(설계 5.8) 메시지 삭제의 영향을 받지 않는다", async () => {
+  test("자기 출처 행이 있는 자식(예전 자료)은 철회되지 않으므로(설계 5.8) 메시지 삭제의 영향을 받지 않는다", async () => {
     const h = makeHarness();
     const { origin, child } = await saveDiscordMessage(h, "m-own", OWN_OLD, OWN_OLD_CHILD);
-    expect(await saveDashboard(h, OWN_OLD_CHILD)).toBe(child);
+    await h.store.absorbInput(child, { kind: "source", source: describeInputSource({ source: "dashboard", author: OWNER }) });
 
     expect(await editMessage(h, "m-own", OWN_NEW)).toMatchObject({ editedIds: [origin] });
     const childState = stateOf(h.db, child);

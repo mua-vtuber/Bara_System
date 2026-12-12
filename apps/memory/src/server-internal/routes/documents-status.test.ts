@@ -1,3 +1,4 @@
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Hono } from "hono";
 import type { Database } from "bun:sqlite";
@@ -22,7 +23,7 @@ beforeEach(() => {
   const embedder = new Bgem3Embedder();
   store = new SqliteMemoryStore(db, embedder);
   app = new Hono();
-  registerDocumentRoutes(app, { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  registerDocumentRoutes(app, { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
   db.query("INSERT INTO asset_files (sha256,asset_type,asset_path,byte_size,first_imported_at) VALUES ('a','text','a.md',1,'2026-09-24 12:00:00')").run();
   id = store.createDocument({ assetSha256: "a", title: "회의록", documentType: "free", sourceMetadata: {
     parse: { status: "text_succeeded", method: "tier1", originalAssetSha256: "a" },

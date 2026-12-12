@@ -14,10 +14,10 @@
  * 덮는 5갈래(plan S1):
  *   1. 참여자 추가 — POST /api/projects/:id/participants → 추가 성공/중복 false/없는 사람 404.
  *   2. 양방향 상세 — GET /api/projects/:id(participants)·GET /api/persons/:id(projects).
- *   3. 검색 회상(프로젝트 채널) — 프로젝트 검색이 그 프로젝트 글 + 참여자 글을 끌어온다
- *      (collectProjectChannel).
- *   4. 검색 회상(사람 채널) — 사람 검색이 그 사람 글 + 참여 프로젝트 글을 끌어온다
- *      (collectPersonChannel).
+ *   3. 검색 회상(프로젝트) — 작업 D1d 에서 프로젝트 통로(collectProjectChannel)를 없앴다.
+ *      프로젝트 이름 검색이 그 프로젝트 글·참여자 글을 엔티티 통로로 끌어오지 않음을 기록한다.
+ *   4. 검색 회상(사람 채널) — 사람 검색이 그 사람 글을 끌어오고, 참여 프로젝트 글은
+ *      끌어오지 않는다(D1d 에서 "사람 → 참여 프로젝트 → 아무 글" 갈래를 없앰).
  *   5. 검색 회상(개념 채널 — 검토가 잡은 핵심) — 한 사람이 created_by(작품→사람)와
  *      participated_by(프로젝트→사람) 양쪽으로 잡히는 데이터를 깔고, 작품 검색이
  *      collectConceptChannel 의 1-hop 펼침(getEntitySeedsByConcepts +
@@ -33,6 +33,7 @@
  * 무관해 그대로 통과 = 회귀 0 증명.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -51,7 +52,6 @@ import { HybridRetriever } from "../../memory/retriever.ts";
 import { ContextAssembler } from "../../memory/context-assembler.ts";
 import { buildMemoryApi } from "../../server.ts";
 import {
-  collectProjectChannel,
   collectPersonChannel,
   collectConceptChannel,
 } from "../../memory/retrieve-channels.ts";
@@ -86,7 +86,7 @@ function makeHarness(): Harness {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
   return { app, db, store };
 }
 
@@ -298,9 +298,9 @@ describe("S1 갈래2 — 양방향 상세 (프로젝트→참여자 / 사람→�
   });
 });
 
-// ── 갈래 3 — 검색 회상: 프로젝트 채널 (collectProjectChannel) ─────────────────
+// ── 갈래 3 — 검색 회상: 프로젝트 (작업 D1d 에서 프로젝트 통로 제거) ─────────────
 
-describe("S1 갈래3 — 검색 회상 프로젝트 채널", () => {
+describe("S1 갈래3 — 프로젝트 검색은 엔티티 통로로 글을 끌어오지 않는다(D1d)", () => {
   let h: Harness;
   beforeEach(() => {
     h = makeHarness();
@@ -309,15 +309,15 @@ describe("S1 갈래3 — 검색 회상 프로젝트 채널", () => {
     h.db.close();
   });
 
-  test("프로젝트 검색이 그 프로젝트 글 + 참여자 글을 후보로 끌어온다", async () => {
-    // 프로젝트 표지 + 임베딩 적재(검색 매칭용).
+  test("프로젝트 이름 검색이 그 프로젝트 글·참여자 글을 사람·개념 통로로 끌어오지 않는다", async () => {
+    // 프로젝트 표지 + 임베딩 적재(옛 프로젝트 통로가 매칭하던 대상).
     const created = await postJson(h.app, "/projects", {
       name: "주술회전 위키",
       summary: "주술회전 캐릭터 설정 보관소",
     });
     const projectId = created.body.project.projectId;
 
-    // 프로젝트에 묶인 글 하나(getNodesByProjectId 로 끌려올 대상).
+    // 프로젝트에 묶인 글 하나(옛 getNodesByProjectId 로 끌려오던 대상).
     const projectDocId = await h.store.addNode({
       content: "주술회전 위키 정리 노트",
       sourceType: "auto_capture",
@@ -346,34 +346,16 @@ describe("S1 갈래3 — 검색 회상 프로젝트 채널", () => {
       )
       .run(participantDocId, person.personId);
 
-    // 실제 임베딩으로 프로젝트 채널을 통째로 돌린다.
     const queryText = "주술회전 위키";
     const queryVec = await embedder.embed(queryText);
     const config = resolveRetrieveConfig(queryText, {}, {});
-    const candidates = await collectProjectChannel(
-      h.store,
-      queryText,
-      queryVec,
-      config,
-    );
+    const viaPerson = await collectPersonChannel(h.store, queryText, queryVec, config);
+    const viaConcept = await collectConceptChannel(h.store, queryText, queryVec, config);
 
-    // 프로젝트 글 + 참여자 글 둘 다 후보 pool 에 들어온다.
-    expect(candidates).toContain(projectDocId);
-    expect(candidates).toContain(participantDocId);
-  });
-
-  test("프로젝트가 안 잡히면 후보 0개 (자연 degrade)", async () => {
-    // projects 색인이 빈 DB — 어떤 검색어도 프로젝트를 못 잡아 빈 후보.
-    const queryText = "존재하지 않는 프로젝트 이름 xyz";
-    const queryVec = await embedder.embed(queryText);
-    const config = resolveRetrieveConfig(queryText, {}, {});
-    const candidates = await collectProjectChannel(
-      h.store,
-      queryText,
-      queryVec,
-      config,
-    );
-    expect(candidates).toEqual([]);
+    for (const candidates of [viaPerson, viaConcept]) {
+      expect(candidates).not.toContain(projectDocId);
+      expect(candidates).not.toContain(participantDocId);
+    }
   });
 });
 
@@ -388,7 +370,7 @@ describe("S1 갈래4 — 검색 회상 사람 채널", () => {
     h.db.close();
   });
 
-  test("사람 검색이 그 사람 글 + 참여 프로젝트 글을 후보로 끌어온다", async () => {
+  test("사람 검색이 그 사람 글은 끌어오고 참여 프로젝트 글은 끌어오지 않는다(D1d)", async () => {
     // 사람 + 임베딩 적재(검색 매칭용) + 그 사람 언급 글.
     const personRes = await postJson(h.app, "/persons", {
       name: "고하루치카",
@@ -433,9 +415,9 @@ describe("S1 갈래4 — 검색 회상 사람 채널", () => {
       config,
     );
 
-    // 사람 글 + 참여 프로젝트 글 둘 다 후보에 들어온다.
+    // 사람 글은 들어오고, 사람과 직접 이어지지 않은 참여 프로젝트 글은 안 들어온다.
     expect(candidates).toContain(personDocId);
-    expect(candidates).toContain(projectDocId);
+    expect(candidates).not.toContain(projectDocId);
   });
 
   test("사람이 안 잡히면 후보 0개 (자연 degrade)", async () => {
@@ -648,30 +630,6 @@ describe("S1 갈래5 — 개념 채널 1-hop 펼침 baseline (참여자 누수 �
     expect(candidates).not.toContain(studioNode);
   });
 
-  test("대조 — 만화방 검색은 프로젝트 채널로 그 프로젝트 글을 끌어온다(개념 채널과 통로 분리)", async () => {
-    // 참여 프로젝트 글이 *전혀 도달 불가*가 아님을 대조로 확인한다. 만화방을 직접
-    // 검색하면 프로젝트 채널이 그 글을 끌어온다 — 개념 채널 baseline 에 없는 것은
-    // "통로가 다르다" 이지 "글이 사라졌다" 가 아니다(거짓 baseline 차단).
-    const { studioNode } = seedSharedPersonWorld();
-
-    // 만화방 프로젝트를 검색 색인에 올린다(요약 임베딩).
-    await store.updateProject("prj_studio", { summary: "만화방 작업 공간 운영" });
-    await store.applyProjectEmbedding("prj_studio");
-
-    const queryText = "만화방";
-    const queryVec = await embedder.embed(queryText);
-    const config = resolveRetrieveConfig(queryText, {}, {});
-    const candidates = await collectProjectChannel(
-      store,
-      queryText,
-      queryVec,
-      config,
-    );
-
-    // 프로젝트 채널은 만화방 글을 끌어온다(통로가 살아 있음 — 거짓 baseline 아님).
-    expect(candidates).toContain(studioNode);
-  });
-
   // ── participated_by 합류가 개념 채널을 바꾸는가 (누수 0 동등성 좌표) ──
   //
   // S2·S3·S4 후 participated_by 는 범용 entity_relation_edges 한 곳에 산다. 이 관계가
@@ -743,13 +701,15 @@ describe("S1 role 실사용 판정 — 회상은 role 을 안 가른다(DISTINCT
     await store.addProjectPersonEdge(project.projectId, "psn_dual", "creator", "user_input", null);
     await store.addProjectPersonEdge(project.projectId, "psn_dual", "participant", "user_input", null);
 
-    // 회상 통로(getProjectParticipantPersonIds)는 person_id 1개로 묶는다 — role 무시.
-    const personIds = store.getProjectParticipantPersonIds(project.projectId);
-    expect(personIds).toEqual(["psn_dual"]);
-
-    // 반대 방향(getPersonProjectIds)도 project_id 1개로 묶는다 — role 무시.
-    const projectIds = store.getPersonProjectIds("psn_dual");
-    expect(projectIds).toEqual([project.projectId]);
+    // 엣지 표에는 (프로젝트, 사람) 한 줄만 남는다 — role 무시.
+    const edgeRows = db
+      .prepare(
+        `SELECT target_id FROM entity_relation_edges
+          WHERE source_type = 'project' AND source_id = ?
+            AND target_type = 'person' AND relation = 'participated_by'`,
+      )
+      .all(project.projectId) as Array<{ target_id: string }>;
+    expect(edgeRows.map((r) => r.target_id)).toEqual(["psn_dual"]);
   });
 
   test("상세는 한 줄로 합쳐 보인다(role 통합 — person_id 1개·role 빈 값)", async () => {

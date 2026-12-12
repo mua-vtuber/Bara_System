@@ -1,9 +1,10 @@
-import { connectionAudience, type Feedback } from "../shared/contracts.ts";
+import { connectionAudience, type DuplicateInfo, type Feedback, type SaveResult } from "../shared/contracts.ts";
 import { command, errorMessage, native, onProgress, onQuick, request } from "./bridge.ts";
 import { DRAFT_EVENT, activeSaves, beginSubmission, finishSubmission, readDraft, readSubmissions, writeDraft } from "./drafts.ts";
 import { button, element } from "./dom.ts";
-import { answerFeedback, canShowProgress, errorFeedback, failedClassificationReason, mergeIncomingDraft, quickLengthError, reserveOperation, savedFeedback, storageAccessFailed, storageAccessSucceeded, storageOutboxRead, switchQuickMode, workingFeedback, type OperationState, type QuickMode, type QuickModeState, type StorageAccess, type StorageNotices } from "./feedback-model.ts";
+import { answerFeedback, canShowProgress, DUPLICATE_RECORD_KEY, duplicateFeedback, errorFeedback, failedClassificationReason, FORCE_SAVE_REQUEST_KEY, mergeIncomingDraft, parseDuplicateRecord, parseForceSaveRequest, quickLengthError, reserveOperation, savedFeedback, storageAccessFailed, storageAccessSucceeded, storageOutboxRead, switchQuickMode, workingFeedback, type DuplicateRecord, type ForceSaveRequest, type OperationState, type QuickMode, type QuickModeState, type StorageAccess, type StorageNotices } from "./feedback-model.ts";
 import { labels, messages } from "./messages.ts";
+import { forceSaveParams, takeForceSave } from "./force-save-model.ts";
 import { loadQuickMode, quickSendState } from "./quick-model.ts";
 import { recordAnswer, recordSave } from "./recent-history.ts";
 import { answerEntry, saveEntry } from "./recent-history-model.ts";
@@ -129,25 +130,7 @@ export function renderQuick(host: HTMLElement): () => void {
       await queueFeedback(workingFeedback(operationId, mode, mode === "input" ? messages.quick.saveWorking : messages.quick.answerWorking, mode === "input" ? submittedId : undefined, audience));
       if (mode === "input") {
         const result = await request("memory.save", { content, requestId: submittedId, audience, autoClassify: true }, operationId);
-        if (operation?.id === operationId) { operation.settled = true; operation = null; } // mark settled before final publish
-        finishSubmission(submittedId, result.state === "saved" ? true : result.state === "rejected" ? "rejected" : false);
-        storageWorked("finishSubmission");
-        if (state.requestId === submittedId) {
-          const latest = readDraft(); state = { ...state, content: latest.content, requestId: latest.requestId }; area.value = latest.content;
-        }
-        const entry = saveEntry(content, result, audience, new Date().toISOString());
-        const rememberFailure = entry ? remember(() => recordSave(entry)) : null;
-        if (result.state === "saved") {
-          const classification = result.classification;
-          const captureLabel = classification?.outcome === "applied" && classification.capture ? labels[classification.capture.kind] : undefined;
-          const failureReason = failedClassificationReason(classification);
-          const detail = failureReason ? messages.feedback.classificationFailed(failureReason)
-            : result.memory?.content ?? (result.resultType === "entity_patch" ? messages.feedback.entityPatched : messages.feedback.saved);
-          await queueFeedback(savedFeedback(operationId, detail, submittedId, result.memory?.id, result.audience === audience ? audience : undefined, captureLabel, failureReason, result.resultType));
-        } else {
-          await queueFeedback(errorFeedback(operationId, mode, result.message ?? messages.feedback.unknownDetail, submittedId, audience));
-        }
-        await reportRememberFailure(mode, rememberFailure);
+        await settleSave(result, content, submittedId, operationId, audience);
       } else {
         const answer = await request("assistant.ask", { question: content, audience }, operationId);
         if (operation?.id === operationId) { operation.settled = true; operation = null; }
@@ -159,11 +142,103 @@ export function renderQuick(host: HTMLElement): () => void {
         await reportRememberFailure(mode, rememberFailure);
       }
     } catch (error) {
-      if (operation?.id === operationId) { operation.settled = true; operation = null; }
-      if (started) try { finishSubmission(submittedId, false); storageWorked("finishSubmission"); } catch (storageError) { reportStorageFailure("finishSubmission", storageError); }
-      const failureText = errorMessage(error);
-      await publishOrRecord(errorFeedback(operationId, mode, failureText, mode === "input" ? submittedId : undefined, audience || undefined), failureText);
-    } finally { if (!operation || operation.id === operationId) { busy = false; submittedDraftId = ""; activeMode = null; activeAudience = ""; updateButton(); } }
+      await failOperation(error, mode, operationId, started, submittedId, audience);
+    } finally { endOperation(operationId); }
+  }
+
+  /** A save or a question threw instead of answering: its outbox entry (if any) waits for a receipt and the cause is shown. */
+  async function failOperation(error: unknown, mode: QuickMode, operationId: string, started: boolean, submittedId: string, audience: string) {
+    if (operation?.id === operationId) { operation.settled = true; operation = null; }
+    if (started) try { finishSubmission(submittedId, false); storageWorked("finishSubmission"); } catch (storageError) { reportStorageFailure("finishSubmission", storageError); }
+    const failureText = errorMessage(error);
+    await publishOrRecord(errorFeedback(operationId, mode, failureText, mode === "input" ? submittedId : undefined, audience || undefined), failureText);
+  }
+  function endOperation(operationId: string) {
+    if (!operation || operation.id === operationId) { busy = false; submittedDraftId = ""; activeMode = null; activeAudience = ""; updateButton(); }
+  }
+
+  /** Ends a memo save the service answered: settles its outbox entry and the draft, adds it to the recent saves and
+   * publishes the result. A near duplicate (`duplicate`) keeps the draft like a refusal and offers "그래도 저장". */
+  async function settleSave(result: SaveResult, content: string, submittedId: string, operationId: string, audience: string) {
+    if (operation?.id === operationId) { operation.settled = true; operation = null; } // mark settled before final publish
+    finishSubmission(submittedId, result.state === "saved" ? true : result.state === "rejected" || result.state === "duplicate" ? "rejected" : false);
+    storageWorked("finishSubmission");
+    if (state.requestId === submittedId) {
+      const latest = readDraft(); state = { ...state, content: latest.content, requestId: latest.requestId }; area.value = latest.content;
+    }
+    const entry = saveEntry(content, result, audience, new Date().toISOString());
+    const rememberFailure = entry ? remember(() => recordSave(entry)) : null;
+    if (result.state === "saved") {
+      const classification = result.classification;
+      const captureLabel = classification?.outcome === "applied" && classification.capture ? labels[classification.capture.kind] : undefined;
+      const failureReason = failedClassificationReason(classification);
+      const detail = failureReason ? messages.feedback.classificationFailed(failureReason)
+        : result.memory?.content ?? (result.resultType === "entity_patch" ? messages.feedback.entityPatched : messages.feedback.saved);
+      await queueFeedback(savedFeedback(operationId, detail, submittedId, result.memory?.id, result.audience === audience ? audience : undefined, captureLabel, failureReason, result.resultType));
+    } else if (result.state === "duplicate" && result.duplicate) {
+      await publishDuplicate(result.duplicate, content, submittedId, operationId, audience);
+    } else {
+      await queueFeedback(errorFeedback(operationId, "input", result.message ?? messages.feedback.unknownDetail, submittedId, audience));
+    }
+    await reportRememberFailure("input", rememberFailure);
+  }
+
+  /** Keeps the refused memo under the notice's id, so "그래도 저장" pressed in the bubble or the result screen can find
+   * it, then shows the notice. A memo that cannot be kept gets no button: the failure is shown with its cause instead. */
+  async function publishDuplicate(info: DuplicateInfo, content: string, submittedId: string, operationId: string, audience: string) {
+    const record: DuplicateRecord = { feedbackId: operationId, requestId: submittedId, content, audience };
+    try { localStorage.setItem(DUPLICATE_RECORD_KEY, JSON.stringify(record)); }
+    catch (error) {
+      const text = messages.feedback.duplicateRecordFailed(info.existingId, errorMessage(error));
+      liveStatus.textContent = text;
+      await queueFeedback(errorFeedback(operationId, "input", text, submittedId, audience));
+      return;
+    }
+    await queueFeedback(duplicateFeedback(operationId, info, submittedId, audience));
+  }
+
+  /** A window asked to send a refused memo again ("그래도 저장"). Removing the request is the answer its sender waits
+   * for (`bubble.ts` `requestForceSave`); what happens next is shown in the bubble like any save. */
+  async function takeForceSaveRequest(raw: string) {
+    const refuse = async (text: string) => { liveStatus.textContent = text; await publishOrRecord(errorFeedback(crypto.randomUUID(), "input", text), text); };
+    let forceRequest: ForceSaveRequest | null;
+    try { forceRequest = parseForceSaveRequest(raw); }
+    catch (error) { await refuse(errorMessage(error)); return; }
+    if (!forceRequest) return;
+    let record: DuplicateRecord | null;
+    try { localStorage.removeItem(FORCE_SAVE_REQUEST_KEY); record = parseDuplicateRecord(localStorage.getItem(DUPLICATE_RECORD_KEY)); }
+    catch (error) { await refuse(errorMessage(error)); return; }
+    const { plan } = takeForceSave(record, forceRequest, busy || activeSaves.size > 0 || (!!operation && !operation.settled));
+    if (plan.kind === "missing") { await refuse(messages.feedback.forceSaveMissing); return; }
+    if (plan.kind === "busy") { await refuse(messages.feedback.forceSaveBusy); return; }
+    // The record goes first, so a second press anywhere finds nothing to send instead of saving the memo twice.
+    try { localStorage.removeItem(DUPLICATE_RECORD_KEY); } catch (error) { await refuse(errorMessage(error)); return; }
+    await forceSave(plan.record);
+  }
+
+  /** Sends the refused memo again under a new request id with `force` (the old id is the request the server refused).
+   * A draft that still holds that memo moves to the new id, so a confirmed save clears it like any other save. */
+  async function forceSave(record: DuplicateRecord) {
+    const submittedId = crypto.randomUUID();
+    const operationId = crypto.randomUUID();
+    const reserved = reserveOperation(operation, operationId);
+    if (!reserved) { const text = messages.feedback.forceSaveBusy; liveStatus.textContent = text; await publishOrRecord(errorFeedback(crypto.randomUUID(), "input", text), text); return; }
+    operation = reserved; busy = true; submittedDraftId = submittedId; activeMode = "input"; activeAudience = record.audience; updateButton();
+    let started = false;
+    try {
+      const { params, draft: movedDraft } = forceSaveParams(record, readDraft(), submittedId);
+      if (movedDraft) {
+        writeDraft(movedDraft); storageWorked("writeDraft");
+        state = { ...state, content: movedDraft.content, requestId: submittedId }; area.value = movedDraft.content;
+        document.dispatchEvent(new Event(DRAFT_EVENT));
+      }
+      beginSubmission({ content: record.content, requestId: submittedId }, operationId, record.audience); started = true;
+      await queueFeedback(workingFeedback(operationId, "input", messages.quick.saveWorking, submittedId, record.audience));
+      const result = await request("memory.save", params, operationId);
+      await settleSave(result, record.content, submittedId, operationId, record.audience);
+    } catch (error) {
+      await failOperation(error, "input", operationId, started, submittedId, record.audience);
+    } finally { endOperation(operationId); }
   }
 
   const refreshFromStorage = () => {
@@ -181,7 +256,11 @@ export function renderQuick(host: HTMLElement): () => void {
     } catch (error) { reportStorageFailure(access, error); }
     updateButton();
   };
-  const onStorage = (event: StorageEvent) => { if (event.key?.startsWith("bara.pet.")) refreshFromStorage(); };
+  const onStorage = (event: StorageEvent) => {
+    if (!event.key?.startsWith("bara.pet.")) return;
+    if (live && event.key === FORCE_SAVE_REQUEST_KEY && event.newValue !== null) { void takeForceSaveRequest(event.newValue); return; }
+    refreshFromStorage();
+  };
   const onVisible = () => { if (document.visibilityState === "visible") focusField(); };
   window.addEventListener("storage", onStorage);
   document.addEventListener(DRAFT_EVENT, refreshFromStorage);

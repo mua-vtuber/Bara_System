@@ -16,12 +16,18 @@ import { err } from "../http-helpers.ts";
 import { MCP_ADAPTER_ID_VAR, MCP_TOKEN_SCOPE_VAR } from "../auth-gate.ts";
 import { findServerOwnedMetadataKey, PreparedExtractionMismatchError } from "../save-input.ts";
 import { rechunkEditedOrigin } from "../save-input-plain.ts";
+import { CONFLICT_SCAN_QUEUE_NOT_WIRED } from "../save-input-conflicts.ts";
+import { recheckAfterEdit } from "../../memory/conflict-checker.ts";
+import { conflictCheckFailedWarning } from "../../memory/conflict-scan-queue.ts";
 import { autoLinkMentions } from "../../memory/auto-mention.ts";
 import { normalizeEditableBody } from "../../memory/claim-text.ts";
 import { messageSourceInputProblem, type InputSourceInput } from "../../memory/node-sources/source-ref.ts";
-import { wireHashtagConceptsSafe } from "../../memory/hashtag-wiring.ts";
-import { wireEntityPlacementSafe } from "../../memory/entity-placement-wiring.ts";
-import { wireHashtagEntitiesSafe } from "../../memory/hashtag-entity-wiring.ts";
+import { wireHashtagConcepts, wireHashtagConceptsSafe } from "../../memory/hashtag-wiring.ts";
+import { stripTagsForDisplay } from "../../memory/tag-extractor.ts";
+import { derivedKindOf } from "../../memory/derived-node.ts";
+import { alignDerivedProjectsToOrigin } from "../save-input-project.ts";
+import { wireEntityPlacement, wireEntityPlacementSafe } from "../../memory/entity-placement-wiring.ts";
+import { wireHashtagEntities, wireHashtagEntitiesSafe } from "../../memory/hashtag-entity-wiring.ts";
 
 // 편집 본문 정규화의 단일 출처는 memory/claim-text.ts 다(저장소 계층도 쓴다). 라우트 호출처는
 // 이 모듈에서 가져오던 경로 그대로 쓴다.
@@ -149,16 +155,27 @@ export interface RestAttribution {
  * 연결하지 않는 것과 같다) user_id 를 보내면 403 이다. full·게이트 없는 조립은 기존대로
  * metadata.user_id 를 쓴다.
  */
+export interface RestAttributionOptions extends Pick<RestWriterOptions, "pinToToken"> {
+  /**
+   * 403 문구에 넣을 body 칸 이름. 기본은 POST /memories 의 "author"·"metadata.user_id".
+   * POST /ingest 는 같은 규칙을 "attribution.author"·"attribution.userId" 칸으로 받는다.
+   */
+  fields?: { author: string; userId: string };
+}
+
 export function resolveRestAttribution(
   c: Context,
   claimed: { author: unknown; metadata: Record<string, unknown> },
-  options: Pick<RestWriterOptions, "pinToToken"> = {},
+  options: RestAttributionOptions = {},
 ): RestAttribution | Response {
-  const writer = resolveRestWriter(c, claimed.author, options);
+  const writer = resolveRestWriter(c, claimed.author, {
+    ...(options.pinToToken !== undefined ? { pinToToken: options.pinToToken } : {}),
+    ...(options.fields !== undefined ? { field: options.fields.author } : {}),
+  });
   if (writer instanceof Response) return writer;
   const userId = claimed.metadata.user_id;
   if (writer.restricted) {
-    if (isClaimed(userId)) return forbiddenClaim(c, "metadata.user_id");
+    if (isClaimed(userId)) return forbiddenClaim(c, options.fields?.userId ?? "metadata.user_id");
     return { author: writer.writer, userId: "" };
   }
   return { author: writer.writer, userId: typeof userId === "string" ? userId : "" };
@@ -169,6 +186,84 @@ export function contentWithPreservedTags(content: string, tags: readonly string[
   if (tags.length === 0) return clean;
   if (clean.length === 0) return tags.join(" ");
   return `${clean}\n\n${tags.join(" ")}`;
+}
+
+/**
+ * 2026-12-08 단계 C 설계 7.2 — content 의 해시태그를 떼고 그 자리에 tags 를 붙인 저장 본문. tags 는 호출자가 이미
+ * isHashtagOnlyText 로 확인한 태그 줄이고, 빈 문자열이면 태그를 모두 뗀 본문이다. 태그를 본문 끝에 붙이는 모양은
+ * contentWithPreservedTags 와 같다. tags 는 받은 표기 그대로 둔다(쉼표·줄바꿈이 태그 값의 끝을 정하므로 다시
+ * 이어 붙이지 않는다).
+ */
+export function contentWithReplacedTags(content: string, tags: string): string {
+  const clean = normalizeEditableBody(stripTagsForDisplay(content));
+  const tagLine = normalizeEditableBody(tags);
+  if (tagLine.length === 0) return clean;
+  if (clean.length === 0) return tagLine;
+  return `${clean}\n\n${tagLine}`;
+}
+
+/** 원본의 프로젝트를 따라 옮기지 못한 파생물(판정 R33)을 알리는 경고 문장. */
+export function sharedDerivedNotMovedWarning(ids: readonly number[]): string {
+  return `다른 프로젝트의 글과 함께 쓰이는 파생물 ${ids.length}개는 옮기지 않았다: ${ids.join(", ")}`;
+}
+
+/**
+ * 2026-12-08 단계 C 설계 7.3 — 태그를 바꾼 편집 뒤 이 노드의 해시태그 개념 연결을 지금 태그에 맞춘다.
+ *
+ * 해시태그 배선(wireHashtagConcepts·wireHashtagEntities·wireEntityPlacement)은 더하기만 한다(INSERT OR IGNORE). 그래서
+ * 이 노드가 해시태그로 직접 만든 개념 연결 — node_concept_edges 의 provenance='hashtag' · source_node_id = 이 노드이고
+ * role 이 'tag'(콜론 없는 태그) 또는 'classification'(콜론 태그 `#키:값`, 실제 표에서 확인) 인 줄 — 만 지우고 지금
+ * 본문의 태그로 세 배선을 다시 돌린다. 다른 노드, 다른 출처(LLM 이 붙인 개념 연결 등), 다른 역할(mention 등)의 줄은
+ * 건드리지 않는다.
+ *
+ * 원본의 project_id 는 이 함수보다 먼저 도는 rewireEditedNodeContent(wireHashtagEntities 의 프로젝트 선언 처리)가
+ * REST 편집과 같은 방식으로 다시 정한다. 이 함수는 그 뒤 원본의 파생물 project_id 를 B2 규칙("파생물 프로젝트 =
+ * 원본")대로 alignDerivedProjectsToOrigin 으로 맞춘다. 고친 노드가 파생물이면 맞출 아래 계보의 기준이 아니므로
+ * 부르지 않는다.
+ *
+ * 편집은 이미 커밋된 뒤라 실패는 되돌리지 않고 구체적인 원인을 경고로 돌려준다. 호출자는 편집과 같은 쓰기 잠금
+ * 안에서 부른다.
+ */
+export async function replaceHashtagEdges(
+  store: MemoryApiDeps["store"],
+  deps: MemoryApiDeps,
+  id: number,
+  content: string,
+): Promise<string[]> {
+  const warnings: string[] = [];
+  const trigger = deps.autoCleanupTrigger;
+  const rewiring: Array<[string, () => Promise<unknown>]> = [
+    ["stale hashtag link removal", async () => {
+      const removed = store.getRawDb().query(
+        `DELETE FROM node_concept_edges
+         WHERE node_id = ? AND source_node_id = ? AND provenance = 'hashtag' AND role IN ('tag', 'classification')`,
+      ).run(id, id);
+      if (removed.changes > 0) store.nodeRepo.bumpDbRevision();
+    }],
+    ["hashtag concept rewiring", () => wireHashtagConcepts(store, id, content, { trigger })],
+    ["hashtag entity rewiring", () => wireHashtagEntities(store, id, content, { trigger, now: new Date(), provenance: "hashtag" })],
+    ["entity placement rewiring", () => wireEntityPlacement(store, id, content, { trigger, llm: null, provenance: "hashtag" })],
+  ];
+  for (const [label, wire] of rewiring) {
+    try {
+      await wire();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      warnings.push(`${label} failed: ${msg}`);
+    }
+  }
+  try {
+    const node = await store.getNode(id);
+    if (node === null) throw new Error(`memory ${id} not found after the edit`);
+    if (derivedKindOf(node) === null) {
+      const aligned = await alignDerivedProjectsToOrigin(store, [id]);
+      if (aligned.skippedShared.length > 0) warnings.push(sharedDerivedNotMovedWarning(aligned.skippedShared));
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    warnings.push(`derived project alignment failed: ${msg}`);
+  }
+  return warnings;
 }
 
 export function normalizePlainTagInput(value: unknown): string | null {
@@ -248,50 +343,29 @@ export async function rewireEditedNodeContent(
 }
 
 /**
- * 본문이 바뀐 편집 직후 충돌 재검사 — deps.conflictChecker.recheckAfterEdit 위임.
+ * 본문이 바뀐 편집 직후 충돌 재검사 — 고친 기억을 저장 뒤 충돌 검사 대기열에 넣는다(작업 C-3c, 설계 16.10.3).
  *
- * 저장 경로(extractor)만 충돌을 보던 구멍의 편집 측 보완: 편집으로 새로 충돌 band 에
- * 든 상대가 있으면 contradicts 엣지가 생기고 편집한 기억이 disputed 가 된다. 기존
- * 엣지(contradicts·supersedes)는 편집이 충돌을 풀어도 지우지 않는다. 벡터는
- * editNodeContent 가 이미 계산해 vec_nodes 에 넣은 것을 getVectorById 로 재사용
- * — 재임베딩 0회. 호출자는 본문 무변경 early-return *뒤*에서만 부른다(무변경
- * 편집 = 충돌 작업 0). 태그 추가 라우트(POST /memories/:id/tags)는 부르지
- * 않는다 — 태그는 글의 주장 내용을 바꾸지 않으므로 충돌 관계도 안 바뀐다.
+ * 편집 응답 안에서는 판정도 엣지 쓰기도 하지 않는다. 대기열이 판정해 모순이라 한 쌍만 contradicts 엣지로 남긴다
+ * (기존 엣지는 지우지 않는다). 호출자는 본문 무변경 early-return *뒤*에서만 부른다(무변경 편집 = 충돌 작업 0).
+ * 태그 추가 라우트(POST /memories/:id/tags)는 부르지 않는다 — 태그는 글의 주장 내용을 바꾸지 않는다.
  *
- * deps.conflictChecker 는 호출 시점 동적 lookup(구조분해 금지) — 미주입이면
- * 재검사 없이 빈 배열(extractor 미주입과 같은 옵션 기능 관례). 실패는 편집이
- * 이미 커밋된 뒤라 500 으로 되돌리지 않고 mention wiring 선례대로 응답
- * warnings 에 구체 사유로 노출한다.
+ * 응답 warnings 로 알리는 것: 대기열이 빠졌으면 `conflict check failed: conflict scan queue not wired`(판정 R83),
+ * 판정기가 꺼져 있으면 `conflict check disabled: <사유>`, 대기열이 멈추는 중이거나 넣기가 실패하면
+ * `conflict check failed: <사유>`. 넣었거나(queued) 검사 대상이 아니면(skipped) 경고가 없다. 실패는 편집이 이미
+ * 끝난 뒤라 500 으로 되돌리지 않는다. deps.conflictScan 은 호출 시점에 읽는다(구조분해 금지).
  */
 export async function recheckEditedNodeConflicts(
-  store: MemoryApiDeps["store"],
+  _store: MemoryApiDeps["store"],
   deps: MemoryApiDeps,
   id: number,
 ): Promise<string[]> {
-  const checker = deps.conflictChecker;
-  if (!checker) return [];
-
-  const warnings: string[] = [];
+  const queue = deps.conflictScan;
+  if (!queue) return [conflictCheckFailedWarning(CONFLICT_SCAN_QUEUE_NOT_WIRED)];
   try {
-    const node = await store.getNode(id);
-    if (!node) {
-      throw new Error(`memory ${id} not found after edit`);
-    }
-    const vector = await store.getVectorById(id);
-    if (!vector) {
-      throw new Error(`vec_nodes row missing for memory ${id}`);
-    }
-    await checker.recheckAfterEdit({
-      nodeId: id,
-      content: node.content,
-      author: node.author,
-      memoryType: node.memoryType,
-      newVector: vector,
-      projectId: node.projectId,
-    });
+    const outcome = recheckAfterEdit(queue, id);
+    return outcome.warning === null ? [] : [outcome.warning];
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    warnings.push(`conflict recheck failed: ${msg}`);
+    return [conflictCheckFailedWarning(msg)];
   }
-  return warnings;
 }

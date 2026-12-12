@@ -21,28 +21,35 @@ const FRESH_TIMINGS: RetrieveStageTimings = {
   vectorFtsMs: 120,
   conceptMs: 35,
   imageVecMs: 0,
-  projectMs: 8,
   personMs: 6,
   graphMs: 40,
   scoreMs: 520,
-  touchMs: 12,
+  relevanceMs: 4,
   totalMs: 800,
 };
 
 const SCORED: RerankStats = {
   scored: true,
+  scoredCandidates: 10,
   pairs: 10,
   seqLen: 512,
   tokenizeMs: 15,
   inferMs: 4280,
+  windows: 10,
+  partialCandidates: 0,
+  queryTruncated: false,
 };
 
 const NOT_SCORED: RerankStats = {
   scored: false,
+  scoredCandidates: 0,
   pairs: 0,
   seqLen: null,
   tokenizeMs: null,
   inferMs: null,
+  windows: 0,
+  partialCandidates: 0,
+  queryTruncated: false,
 };
 
 function fullRecord(over: Partial<SearchTimingRecord> = {}): SearchTimingRecord {
@@ -76,7 +83,7 @@ describe("formatSearchTimingLine", () => {
     expect(formatSearchTimingLine(fullRecord())).toBe(
       "[search-timing] total=5512ms mode=full floor=on queryChars=18 results=5 " +
         "retrieval=812ms[strict cache=miss prep=2ms embed=41ms(hit=no) plan=3ms vecfts=120ms " +
-        "concept=35ms image=0ms project=8ms person=6ms graph=40ms score=520ms touch=12ms] " +
+        "concept=35ms image=0ms person=6ms graph=40ms score=520ms relevance=4ms] " +
         "ancillary=3ms rerank=4300ms[scored=yes pairs=10 seqLen=512 tokenize=15ms infer=4280ms] " +
         "floor=0ms enrich=60ms post=210ms entity=-[skipped] assemble=-",
     );
@@ -90,7 +97,7 @@ describe("formatSearchTimingLine", () => {
     );
     expect(line).toContain(
       "retrieval=812ms[strict cache=hit prep=- embed=-(hit=-) plan=- vecfts=- " +
-        "concept=- image=- project=- person=- graph=- score=- touch=-]",
+        "concept=- image=- person=- graph=- score=- relevance=-]",
     );
   });
 
@@ -107,14 +114,14 @@ describe("formatSearchTimingLine", () => {
               embedMs: 0,
               embedCacheHit: true,
               scoreMs: null,
-              touchMs: null,
+              relevanceMs: null,
             },
           },
         ],
       }),
     );
     expect(line).toContain("embed=0ms(hit=yes)");
-    expect(line).toContain("score=- touch=-]");
+    expect(line).toContain("score=- relevance=-]");
   });
 
   test("relaxed 2-pass — pass 마다 대괄호 한 묶음", () => {

@@ -2,7 +2,9 @@ import { apiFetch } from "./api-fetch.js";
 import { isIngestSuccess, type IngestResult } from "../../src/memory/ingest-result.ts";
 
 type Body = Record<string, unknown>;
-type State = "ready" | "pending" | "saved" | "failed" | "unknown";
+type State = "ready" | "pending" | "saved" | "failed" | "unknown" | "duplicate";
+/** The existing memory a near-duplicate refusal names (`POST /ingest` 409, `details` of the body). */
+export interface DuplicateInfo { existingId: number; similarity: number; excerpt: string }
 interface Job {
   label: string;
   text: string;
@@ -14,6 +16,7 @@ interface Job {
   state: State;
   result?: IngestResult;
   detail?: string;
+  duplicate?: DuplicateInfo;
 }
 interface SubmissionContext {
   apiBase: string;
@@ -39,6 +42,31 @@ function requestId(): string {
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** The server's code for a near-duplicate refusal (`write-guard-http.ts` `duplicateRejectionResponse`). */
+const DUPLICATE_CODE = "DUPLICATE";
+
+/** Reads a refused `/ingest` answer. A 409 whose body says `code: "DUPLICATE"` is the near-duplicate refusal and
+ * names the existing memory in `details`; such a body whose `details` cannot be read is reported as `malformed`
+ * instead of being shown as an ordinary failure. Any other answer, including a 409 with another code, is not a
+ * duplicate refusal (`null`) and keeps the ordinary failure handling. */
+export function readDuplicateRefusal(status: number, body: unknown):
+  { kind: "duplicate"; info: DuplicateInfo } | { kind: "malformed" } | null {
+  if (status !== 409 || !body || typeof body !== "object") return null;
+  const record = body as Record<string, unknown>;
+  if (record.code !== DUPLICATE_CODE) return null;
+  const details = record.details && typeof record.details === "object" ? record.details as Record<string, unknown> : null;
+  const existingId = details?.existingId, similarity = details?.similarity, excerpt = details?.excerpt;
+  if (!Number.isSafeInteger(existingId) || (existingId as number) <= 0 || typeof similarity !== "number"
+    || !Number.isFinite(similarity) || typeof excerpt !== "string") return { kind: "malformed" };
+  return { kind: "duplicate", info: { existingId: existingId as number, similarity, excerpt } };
+}
+
+/** The line a duplicate item shows: the existing memory's number, the similarity to two decimals and the
+ * server's own excerpt, unchanged. */
+export function duplicateDetail(info: DuplicateInfo): string {
+  return `비슷한 메모가 있습니다 — #${info.existingId} (유사도 ${info.similarity.toFixed(2)}) ${info.excerpt}`;
 }
 
 /** Keeps each attempted item separate from the editable draft and current attachments. */
@@ -67,6 +95,23 @@ export function createIngestSubmission(ctx: SubmissionContext): () => Promise<vo
         link.href = `/web/dashboard/settings.html?documentId=${encodeURIComponent(job.result.documentId)}#memory`;
         link.textContent = "문서 처리 상태 확인";
         block.append(link);
+      }
+      if (job.state === "duplicate") {
+        // Saving anyway resends the same body with `force: true` under a new request id: the server refused the
+        // old one before writing, and a reused id would point at that refusal's record.
+        const force = document.createElement("button");
+        force.type = "button";
+        force.disabled = busy;
+        force.dataset.ingestForce = "";
+        force.textContent = "그래도 저장";
+        force.addEventListener("click", () => {
+          if (busy || job.state !== "duplicate" || !job.payload) return;
+          job.payload = { ...job.payload, force: true };
+          job.requestId = requestId();
+          job.duplicate = undefined;
+          void run([job]);
+        });
+        block.append(force);
       }
       if (job.state === "failed" || job.state === "unknown") {
         const action = document.createElement("button");
@@ -126,8 +171,17 @@ export function createIngestSubmission(ctx: SubmissionContext): () => Promise<vo
         body: JSON.stringify({ ...job.payload, requestId: job.requestId }),
       });
       const body = await response.json().catch(() => null);
+      const duplicate = response.ok ? null : readDuplicateRefusal(response.status, body);
       if (response.ok && isIngestSuccess(body)) markSaved(job, body);
-      else {
+      else if (duplicate?.kind === "duplicate") {
+        // Refused before anything was written; the payload is kept so "그래도 저장" can resend it.
+        job.state = "duplicate";
+        job.duplicate = duplicate.info;
+        job.detail = duplicateDetail(duplicate.info);
+      } else if (duplicate?.kind === "malformed") {
+        job.state = response.headers.get("X-Ingest-Retryable") === "true" ? "failed" : "unknown";
+        job.detail = "비슷한 메모가 있다는 응답을 받았지만 기존 메모 정보를 읽을 수 없습니다.";
+      } else {
         // Only an explicit pre-write rejection proves a retry cannot repeat side effects.
         job.state = !response.ok && response.headers.get("X-Ingest-Retryable") === "true" ? "failed" : "unknown";
         job.detail = body && typeof body === "object" && "error" in body && typeof body.error === "string"

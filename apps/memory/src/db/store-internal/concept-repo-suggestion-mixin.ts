@@ -144,7 +144,8 @@ export function ConceptSuggestionMixin<
      *              기존 개념을 살리는 이유: 그 개념에 이미 붙은 별칭·역할·엣지가
      *              더 풍부할 가능성이 크다(자연 발생 누적). 흡수로 new 가 삭제되면
      *              그 행을 참조하던 이 suggestion 도 FK CASCADE 로 사라진다 —
-     *              그래서 status 갱신은 삭제 전에 시도하되 행이 사라져도 무해하다.
+     *              합치기 직전 상태(이 제안 행 포함)는 정리 저널에 남는다(F2f,
+     *              memory/concept-alias-undo.ts 가 이 기록으로 되돌린다).
      *   rejected → 합류 없이 status 만 'rejected' + resolved_at 만 갱신.
      *
      * 미존재 id 면 구체 에러 throw — silent fallback 금지.
@@ -174,16 +175,10 @@ export function ConceptSuggestionMixin<
       }
 
       // merged — 기존 개념(candidate)을 target 으로, 신규 개념(new)을 source 로 흡수.
-      // 합류 전에 status 를 먼저 갱신해 둔다(new 가 삭제되면 FK CASCADE 로 이 행이
-      // 사라져도 무해 — pending 으로는 절대 안 남는다).
-      this.db
-        .query(
-          `UPDATE concept_alias_suggestions
-             SET status = 'merged', resolved_at = ?
-           WHERE suggestion_id = ?`,
-        )
-        .run(nowKst(), suggestionId);
-      await this.mergeConceptAlias(row.candidate_concept_id, row.new_concept_id);
+      // 합치기 트랜잭션이 이 제안 행을 포함한 합치기 직전 상태를 정리 저널에 남긴 뒤 new 를 지우므로,
+      // 이 행은 같은 트랜잭션의 외래 키 연쇄 삭제로 사라진다. 합친 기록은 저널(item_key='alias_merge')이
+      // 맡는다. 합치기가 실패하면 트랜잭션 전체가 되돌려져 제안은 pending 그대로 남는다(합치지 않았으므로).
+      await this.mergeConceptAlias(row.candidate_concept_id, row.new_concept_id, { suggestionId });
     }
   };
 }

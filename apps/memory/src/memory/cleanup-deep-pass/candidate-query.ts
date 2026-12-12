@@ -33,6 +33,9 @@ import type { Database } from "bun:sqlite";
 import type { RegexL0Extractor } from "../regex-l0/extractor.ts";
 import type { MemoryType } from "../types.ts";
 import { cleanupEligibleNodeSql } from "./cleanup-eligibility.ts";
+import { collectCandidatesKeyset, type ScanCursor } from "./candidate-scan.ts";
+import { regexFingerprint } from "./stage-fingerprint.ts";
+import { filterCandidatesByLedger } from "./stage-results-ledger.ts";
 
 /**
  * 선호 트랙 배제 값(spec H 후반 / openhuman memory_protocol.rs:81-90 선례) —
@@ -88,15 +91,28 @@ export interface MissedCandidate {
   atomics: string[];
 }
 
+/** 결과 원장 대조 키(대상·지문·단계 버전)까지 붙은 후보 — 원장 거르기를 통과한 것만 나온다. */
+export interface LedgerCheckedMissedCandidate extends MissedCandidate {
+  targetKey: string;
+  inputFingerprint: string;
+  stageVersion: number;
+}
+
 interface RawRow {
   id: number;
   content: string;
+  sortValue: number;
 }
 
 /**
- * 추출기 atomic 이 달린 auto_capture raw 중, 현재 정규식 세트로 0매치인 것만 회신한다.
- * 이미 regex_pattern_add 제안이 있는 노드는 제외(status 무관 멱등 — 거절된 것 재제안
- * 차단). batchSize 로 한 패스 처리량을 제한한다.
+ * 추출기 atomic 이 달린 auto_capture raw 중, 현재 정규식 세트로 0매치이고 결과 원장이 제외하지
+ * 않은 것만 batchSize 개까지 회신한다. 이미 regex_pattern_add 제안이 있는 노드는 제외(status 무관
+ * 멱등 — 거절된 것 재제안 차단).
+ *
+ * 자르기 전에 거른다: SQL 은 정렬 순서대로 쪽 단위(candidate-scan.ts)로 읽고, 쪽마다 정규식 판정과
+ * 원장 거르기를 건다. 앞쪽 raw 가 매번 걸러져도 뒤쪽 raw 가 후보 자리를 얻는다. 정렬 값
+ * (ACCESS_ORDER_EXPR)은 접근 기록으로 바뀔 수 있어, 이 함수는 동기라 훑기 전체가 한 실행 안에서
+ * 끝난다(쪽 사이에 await 없음 — 커서 규칙 2).
  *
  * 정렬(spec 5-5): ACCESS_ORDER_EXPR ASC, kn.id ASC — 이 stage 는 auto_capture raw 전체
  * 모집단이 batchSize 를 쉽게 넘길 수 있어(일상 대화가 계속 쌓임) ordering 이 실제로
@@ -104,23 +120,74 @@ interface RawRow {
  * 후보로 우선 처리한다 — 자주 열어보는 글은 이미 사용자가 검색 등으로 계속 마주치는
  * 글이라 정규식 보강 급함이 낮다고 본다(spec 5-5 기준).
  *
- * @param db        store.getRawDb() 핸들(실 SQLite).
- * @param extractor 실 RegexL0Extractor(0.1초 마감 / LLM·임베딩 호출 0). 정규식 0매치
- *                  판정을 결정적으로 한다.
- * @param batchSize 한 패스 후보 최대 수(설정값 — 하드코딩 0).
+ * @param db           store.getRawDb() 핸들(실 SQLite).
+ * @param extractor    실 RegexL0Extractor(0.1초 마감 / LLM·임베딩 호출 0). 정규식 0매치
+ *                     판정을 결정적으로 한다.
+ * @param batchSize    한 패스 후보 최대 수(설정값 — 하드코딩 0).
+ * @param stageVersion 결과 원장 대조에 쓰는 단계 버전(CLEANUP_STAGE_LLM_LIMITS.regex_strengthen).
  */
 export function findRegexMissedCandidates(
   db: Database,
   extractor: RegexL0Extractor,
   batchSize: number,
-): MissedCandidate[] {
-  // 1차 SQL: auto_capture raw + (llm_extract 자식이 merged_into 로 달림) + (regex_pattern_add
-  // 제안 아직 없음). 엣지 방향은 scheduler.ts addEdge 정합 — child 가 source_id, raw 가
-  // target_id, relation='merged_into'. 멱등 제외는 metadata-infer-cycle.ts queryCandidates
-  // 의 JSON 추출 관용구(CAST(... ->> '$.sourceNodeId' AS INTEGER)) 와 정합.
+  stageVersion: number,
+): LedgerCheckedMissedCandidate[] {
+  return collectCandidatesKeyset({
+    sortKind: "mutable",
+    limit: batchSize,
+    fetchPage: (cursor, pageSize) => queryRegexCandidatePage(db, cursor, pageSize),
+    accept: (rows) => {
+      const missed: MissedCandidate[] = [];
+      for (const r of rows) {
+        // 비싼 판정 — 실 정규식 세트로 0매치인 글만 남긴다.
+        //
+        // 후보에서 뺄 기준 = 정규식이 이 글을 *조금이라도 잡으면*(ignore 레벨 매치 포함)
+        // 제외한다. ignore 매치(점수 ≤2 라 저장 안 됨)는 정규식 양식 *모양*은 이미 있고
+        // 점수만 낮은 글 — 그건 새 양식이 아니라 booster(점수 올리기)로 풀 일이고, booster
+        // 자동 추가는 이 feature 범위 밖(보류, spec §0). 새 양식 제안은 *어떤 양식도
+        // 안 걸리는* 글만 대상으로 한다(걸리는 글에 새 양식을 내면 Task 1 하네스의 중복
+        // 게이트 — 현재 양식이 예문 매치 — 가 거절해 강한 모델 LLM 호출만 낭비한다).
+        //
+        // 그래서 candidates.length(ignore 포함)로 거른다 — decision 별로 가르지 않는다.
+        if (extractor.extract(r.content).candidates.length > 0) continue;
+        missed.push({ id: r.id, content: r.content, atomics: readAtomics(db, r.id) });
+      }
+      // 결과 원장 2차 제외(spec 4.A-3 이중 안전벨트) — fingerprint = 노드 content.
+      return filterCandidatesByLedger(
+        db,
+        "regex_strengthen",
+        missed.map((c) => ({
+          ...c,
+          targetKey: String(c.id),
+          inputFingerprint: regexFingerprint({ content: c.content }),
+          stageVersion,
+        })),
+      );
+    },
+  });
+}
+
+/**
+ * 1차 SQL 한 쪽: auto_capture raw + (llm_extract 자식이 merged_into 로 달림) + (regex_pattern_add
+ * 제안 아직 없음). 엣지 방향은 scheduler.ts addEdge 정합 — child 가 source_id, raw 가
+ * target_id, relation='merged_into'. 멱등 제외는 metadata-infer-cycle.ts queryCandidates
+ * 의 JSON 추출 관용구(CAST(... ->> '$.sourceNodeId' AS INTEGER)) 와 정합. 커서가 있으면 그 (정렬 값,
+ * id) 뒤 행만 읽는다.
+ */
+function queryRegexCandidatePage(
+  db: Database,
+  cursor: ScanCursor | null,
+  pageSize: number,
+): RawRow[] {
+  const cursorFilter =
+    cursor !== null
+      ? `AND (${ACCESS_ORDER_EXPR} > ? OR (${ACCESS_ORDER_EXPR} = ? AND kn.id > ?))`
+      : "";
+  const cursorArgs =
+    cursor !== null ? [Number(cursor.sortValue), Number(cursor.sortValue), cursor.id] : [];
   const rows = db
     .prepare(
-      `SELECT kn.id AS id, kn.content AS content
+      `SELECT kn.id AS id, kn.content AS content, (${ACCESS_ORDER_EXPR}) AS sort_value
        FROM knowledge_nodes kn
        WHERE kn.source_type = 'auto_capture'
          AND ${cleanupEligibleNodeSql("kn.id")}
@@ -137,27 +204,23 @@ export function findRegexMissedCandidates(
            WHERE cp.kind = ?
              AND CAST(cp.payload_json ->> '$.sourceNodeId' AS INTEGER) = kn.id
          )
+         ${cursorFilter}
        ORDER BY ${ACCESS_ORDER_EXPR} ASC, kn.id ASC
        LIMIT ?`,
     )
-    .all(EXCLUDED_MEMORY_TYPE, REGEX_PATTERN_ADD_KIND, batchSize) as RawRow[];
-
-  const out: MissedCandidate[] = [];
-  for (const r of rows) {
-    // 비싼 판정 — 실 정규식 세트로 0매치인 글만 남긴다.
-    //
-    // 후보에서 뺄 기준 = 정규식이 이 글을 *조금이라도 잡으면*(ignore 레벨 매치 포함)
-    // 제외한다. ignore 매치(점수 ≤2 라 저장 안 됨)는 정규식 양식 *모양*은 이미 있고
-    // 점수만 낮은 글 — 그건 새 양식이 아니라 booster(점수 올리기)로 풀 일이고, booster
-    // 자동 추가는 이 feature 범위 밖(보류, spec §0). 새 양식 제안은 *어떤 양식도
-    // 안 걸리는* 글만 대상으로 한다(걸리는 글에 새 양식을 내면 Task 1 하네스의 중복
-    // 게이트 — 현재 양식이 예문 매치 — 가 거절해 강한 모델 LLM 호출만 낭비한다).
-    //
-    // 그래서 candidates.length(ignore 포함)로 거른다 — decision 별로 가르지 않는다.
-    if (extractor.extract(r.content).candidates.length > 0) continue;
-    out.push({ id: r.id, content: r.content, atomics: readAtomics(db, r.id) });
-  }
-  return out;
+    .all(EXCLUDED_MEMORY_TYPE, REGEX_PATTERN_ADD_KIND, ...cursorArgs, pageSize) as Array<{
+    id: number;
+    content: string;
+    sort_value: number | null;
+  }>;
+  return rows.map((r) => {
+    if (r.sort_value === null) {
+      throw new Error(
+        `정규식 강화 후보: knowledge_nodes.id=${r.id} 의 접근 시각(last_accessed_at·created_at)을 읽을 수 없어 정렬 값을 만들 수 없음`,
+      );
+    }
+    return { id: r.id, content: r.content, sortValue: r.sort_value };
+  });
 }
 
 /**

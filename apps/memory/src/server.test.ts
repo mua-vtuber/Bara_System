@@ -6,6 +6,7 @@
  * only loads once.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "./test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -29,6 +30,9 @@ import { APP_VERSION } from "./version.ts";
 import { createAuthGate } from "./server-internal/auth-gate.ts";
 import { SseTokenStore } from "./federation/sse-tokens.ts";
 
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+
 let embedder: Bgem3Embedder;
 
 beforeAll(async () => {
@@ -48,7 +52,7 @@ function makeHarness(assetStore?: AssetStore): Harness {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler, assetStore });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, assetStore, getSettings: () => settings });
   return { app, db, store };
 }
 
@@ -1184,7 +1188,7 @@ describe("static dashboard serving", () => {
     const store = new SqliteMemoryStore(db, embedder);
     const retriever = new HybridRetriever(store, embedder);
     const assembler = new ContextAssembler();
-    const app = buildMemoryApi({ store, retriever, assembler, staticDir: tmpDir });
+    const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, staticDir: tmpDir, getSettings: () => settings });
     return {
       app,
       db,
@@ -1260,7 +1264,7 @@ describe("static dashboard serving", () => {
     const store = new SqliteMemoryStore(db, embedder);
     const retriever = new HybridRetriever(store, embedder);
     const assembler = new ContextAssembler();
-    const app = buildMemoryApi({ store, retriever, assembler }); // no staticDir
+    const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, getSettings: () => settings }); // no staticDir
     const res = await app.request("/");
     expect(res.status).toBe(404);
     db.close();
@@ -1391,6 +1395,7 @@ import { OllamaClient } from "./llm/ollama-client.ts";
 import { Hono as HonoCtor } from "hono";
 import type { MemorySettings } from "./settings/memory-settings.ts";
 import { MEMORY_DEFAULTS } from "./settings/memory-schema.ts";
+import { createTestConflictScan } from "./test-utils/conflict-scan-queue.ts";
 
 /** 한 테스트 안에서 LLM 응답을 갈음할 수 있도록 mutable container 사용. */
 interface FakeOllamaState {
@@ -1462,7 +1467,7 @@ function makeExtractorHarness(opts: {
       baseUrl: `http://127.0.0.1:${ollamaServer.port}`,
       model: "fake-extractor-model",
     });
-    extractor = new MemoryExtractor(llm, store, embedder, {
+    extractor = new MemoryExtractor(llm, store, embedder, { conflictScan: createTestConflictScan(store, embedder),
       // duplicateSim 을 충분히 높게 잡아 raw + atomic 자식 사이 dedup 충돌을
       // 차단 — extract-first 순서 검증이 본 테스트의 주된 목적.
       duplicateSim: 0.999,
@@ -1473,6 +1478,7 @@ function makeExtractorHarness(opts: {
   const settings = buildSettings(opts.mode, opts.enabled ?? true);
 
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

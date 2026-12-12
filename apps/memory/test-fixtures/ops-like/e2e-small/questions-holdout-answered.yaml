@@ -1,0 +1,8 @@
+# 무거운 종단 검사용 작은 확인 문항(단계 H2). 확인 문항 지표가 기존 문항 지표에 섞이지 않는지 보는 데 쓴다.
+questions:
+  - id: eh1
+    query: 빌려 간 등산 스틱을 아직 못 돌려받은 사람
+    categories: [plain]
+    paraphrased: true
+    answers: [[sm-02]]
+    why: 등산 스틱 메모는 sm-02 뿐이다.

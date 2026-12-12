@@ -23,11 +23,24 @@ import { toNfc } from "./nfc.ts";
 export interface ParseTagsResult {
   /** 정규화 + dedup 된 태그 식별자 (# 떼고 본문만 담김). */
   tags: string[];
-  /** `#태그` 토큰을 모두 제거하고 공백 1칸으로 정리한 본문. */
+  /** `#태그` 토큰을 모두 제거한 본문. 줄바꿈은 지키고 한 줄 안 연속 공백만 한 칸으로 접는다. */
   cleanContent: string;
 }
 
 const HASHTAG_KEY_CHAR = /[\p{L}\d_]/u;
+
+/** 평면 태그 키 판정의 숫자 꼬리말. 이 꼬리말만 붙은 숫자 키는 번호 인용이다. */
+export const NUMERIC_COUNTER_SUFFIXES: readonly string[] = [
+  "번", "호", "차", "회", "개", "위", "등", "일", "월", "년", "장", "절", "쪽", "페이지",
+];
+const NUMERIC_ONLY_KEY = /^\d+$/u;
+const NUMERIC_COUNTER_KEY = new RegExp(
+  `^\\d+(?:${NUMERIC_COUNTER_SUFFIXES.join("|")})$`,
+  "u",
+);
+/** `#` 바로 앞에 이 글자가 있으면 번호 인용(`[#82]`, `(#3)`)이라 태그가 아니다. */
+const CITATION_OPENERS: ReadonlySet<string> = new Set(["[", "("]);
+
 interface RemoveRange {
   start: number;
   end: number;
@@ -41,27 +54,21 @@ export function isHashtagKeyChar(ch: string | undefined): boolean {
   return ch !== undefined && HASHTAG_KEY_CHAR.test(ch);
 }
 
-function removeRanges(content: string, ranges: RemoveRange[]): string {
-  const out = removeRangesRaw(content, ranges);
-  return out.replace(/\s+/g, " ").trim();
+/**
+ * 키(앞의 # 없이)가 개념 태그로 쓰일 수 있는가. 숫자만이거나 숫자+세는 말(`3번`, `12월`)이면
+ * 기억 번호·순번 인용이라 태그가 아니다. 글자가 섞인 키(`2024회고`, `3d모델`, `v2`)는 태그다.
+ */
+export function isConceptTagKey(key: string): boolean {
+  return !NUMERIC_ONLY_KEY.test(key) && !NUMERIC_COUNTER_KEY.test(key);
 }
 
-function removeRangesRaw(content: string, ranges: RemoveRange[]): string {
-  let cursor = 0;
-  let out = "";
-  for (const range of ranges) {
-    out += content.slice(cursor, range.start);
-    cursor = range.end;
-  }
-  out += content.slice(cursor);
-  return out;
-}
-
-function consumeTrailingTagDelimiter(content: string, index: number): number {
-  if (content[index] === ",") return index + 1;
-  if (content[index] === "\r" && content[index + 1] === "\n") return index + 2;
-  if (content[index] === "\r" || content[index] === "\n") return index + 1;
-  return index;
+/**
+ * `content[hashIndex]` 의 `#` 로 시작하는 콜론 없는 토큰(키 = `key`)이 평면 태그로 읽히는가.
+ * `[#482]`, `(#3)` 같은 괄호 인용과 번호 키는 태그가 아니다. 대시보드 표시도 이 판정을 쓴다.
+ */
+export function isFlatTagToken(content: string, hashIndex: number, key: string): boolean {
+  const before = hashIndex > 0 ? content[hashIndex - 1]! : "";
+  return !CITATION_OPENERS.has(before) && isConceptTagKey(key);
 }
 
 function consumeDisplayTagDelimiter(content: string, index: number): number {
@@ -76,7 +83,7 @@ function normalizeDisplayLine(line: string): string {
   return line.replace(/[^\S\n]+/g, " ").trim();
 }
 
-function removeRangesForDisplay(content: string, ranges: RemoveRange[]): string {
+function removeRanges(content: string, ranges: RemoveRange[]): string {
   const lines = content.split("\n");
   const normalizedLines: string[] = [];
   let lineStart = 0;
@@ -155,6 +162,12 @@ function scanTagRanges(
       continue;
     }
 
+    if (!isFlatTagToken(content, i, content.slice(keyStart, keyEnd))) {
+      // 번호 인용(`#82`, `[#482]`)은 본문 그대로 둔다. 키 글자만 건너뛰어 다음 `#` 를 본다.
+      i = keyEnd;
+      continue;
+    }
+
     // NFC 정규화 경계(G3-a) — 태그 식별자를 Set 에 넣기 전 NFC 로 통일한다. NFD 로
     // 입력된 같은 한글 태그(예: "노란후드")가 NFC 입력과 다른 바이트라 dedup 되지
     // 않던 문제를 막는다. 영문 소문자화(toLowerCase)는 기존 규칙 그대로 유지.
@@ -184,8 +197,9 @@ function scanTagRanges(
  *   // => { tags: [], cleanContent: "" }
  */
 export function parseTags(content: string): ParseTagsResult {
-  const { tags, ranges } = scanTagRanges(content, consumeTrailingTagDelimiter);
-  const cleanContent = removeRanges(content, ranges);
+  const normalized = normalizeLineBreaks(content);
+  const { tags, ranges } = scanTagRanges(normalized, consumeDisplayTagDelimiter);
+  const cleanContent = removeRanges(normalized, ranges);
 
   return { tags, cleanContent };
 }
@@ -216,11 +230,25 @@ export function hasHashtagSyntax(content: string): boolean {
 }
 
 /**
- * 화면 표시용 해시태그 제거. LLM/regex 입력용 parseTags.cleanContent 는 기존처럼 모든
- * 공백을 한 칸으로 접지만, UI 는 사용자가 입력한 줄바꿈을 보존해야 한다.
+ * 글 전체가 이 파서가 태그로 읽는 토큰과 구분자(쉼표·공백·줄바꿈)만으로 이뤄졌는가.
+ * 빈 글과 공백뿐인 글은 거짓. `parseTags` 와 같은 범위 계산을 쓰므로 "저장 때 태그로 읽히는 것"과
+ * 언제나 같다.
  */
-export function stripTagsForDisplay(content: string): string {
-  const normalized = normalizeLineBreaks(content);
+export function isHashtagOnlyText(text: string): boolean {
+  const normalized = normalizeLineBreaks(text);
   const { ranges } = scanTagRanges(normalized, consumeDisplayTagDelimiter);
-  return removeRangesForDisplay(normalized, ranges);
+  if (ranges.length === 0) return false;
+  let cursor = 0;
+  let rest = "";
+  for (const range of ranges) {
+    rest += normalized.slice(cursor, range.start);
+    cursor = range.end;
+  }
+  rest += normalized.slice(cursor);
+  return /^[\s,]*$/u.test(rest);
+}
+
+/** 화면 표시용 해시태그 제거. `parseTags(content).cleanContent` 와 같은 규칙이다. */
+export function stripTagsForDisplay(content: string): string {
+  return parseTags(content).cleanContent;
 }

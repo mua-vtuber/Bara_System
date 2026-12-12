@@ -1,9 +1,13 @@
 import { el } from "../ui/dom.ts";
 import { displayGraphKindLabel } from "../ui/badges.ts";
-import { actOnCleanupProposal, actOnEntityRegisterProposal, DashboardApiError, getCleanupProposal, getMemoryDetail, getPersonDetail, getProjectDetail } from "./dashboard-api.ts";
+import { actOnCleanupProposal, actOnEntityRegisterProposal, approveConflictMergeProposal, DashboardApiError, getCleanupProposal, getMemoryDetail, getPersonDetail, getProjectDetail, undoCleanupProposal } from "./dashboard-api.ts";
+import {
+  changedNodeIdsOf, conflictMergeMemoryIds, createConflictMergeReview, describeConflictMerge, isConflictMergeKind, undoFailureText,
+} from "./cleanup-proposal-conflict-merge.ts";
+import { CONFLICT_MERGE_STRINGS } from "./conflict-merge-strings.ts";
 import { createEntityRegisterReview, entityRegisterApproveError } from "./cleanup-proposal-entity-register.ts";
 import { ENTITY_REGISTER_STRINGS } from "./entity-register-strings.ts";
-import type { CleanupProposal, CleanupProposalActionResult, CleanupProposalDetail, CleanupProposalItemOutcome, MemorySummary, PersonDetailResponse, ProjectDetailResponse } from "./types.ts";
+import type { CleanupProposal, CleanupProposalActionResult, CleanupProposalDetail, CleanupProposalItemOutcome, ConflictMergeApproveBody, MemorySummary, PersonDetailResponse, ProjectDetailResponse } from "./types.ts";
 
 const TITLES: Record<string, string> = {
   metadata_fill: "기억 정보 보완",
@@ -11,12 +15,14 @@ const TITLES: Record<string, string> = {
   regex_pattern_add: "자동 인식 규칙 추가",
   lens_draft: "정보 정리 제안",
   entity_register: ENTITY_REGISTER_STRINGS.proposalTitle,
+  conflict_resolve: CONFLICT_MERGE_STRINGS.conflictTitle,
+  memory_merge: CONFLICT_MERGE_STRINGS.mergeTitle,
 };
 const GROUPS: Record<string, string> = { columns: "정보", labels: "분류", relations: "연결", metadata: "부가정보" };
 const FIELDS: Record<string, string> = { place: "장소", event_at: "일정", eventAt: "일정", event_until: "종료일", eventUntil: "종료일" };
 const STATUSES: Record<string, string> = {
   pending: "검토 대기", applied: "적용 완료", approved: "적용 완료",
-  partially_applied: "일부 적용", needs_revision: "재검토 필요", rejected: "거절 완료",
+  partially_applied: "일부 적용", needs_revision: "재검토 필요", rejected: "거절 완료", undone: "되돌림",
 };
 const OUTCOMES: Record<string, string> = { applied: "적용 완료", skipped: "미적용", failed: "실패" };
 
@@ -28,6 +34,8 @@ export interface CleanupProposalReviewContext {
   memory?: MemorySummary;
   person?: PersonDetailResponse["person"];
   project?: ProjectDetailResponse["project"];
+  /** 충돌 정리·중복 합치기 — 두 기억(번호별). */
+  memories?: Map<number, MemorySummary>;
   errors?: string[];
 }
 
@@ -77,6 +85,8 @@ export function describeCleanupProposal(proposal: CleanupProposal, context: Clea
       : p.entityName ?? p.entityId;
     target = `${displayGraphKindLabel(valueText(p.typeName))} · ${valueText(name)}`;
     change = "선택한 항목을 적용합니다. 이미 채워진 정보는 제안의 변경 규칙에 따라 보호됩니다.";
+  } else if (isConflictMergeKind(proposal.kind)) {
+    ({ target, change } = describeConflictMerge(proposal));
   } else if (proposal.kind === "entity_register") {
     target = ENTITY_REGISTER_STRINGS.proposalTarget(p.nodeId);
     change = ENTITY_REGISTER_STRINGS.proposalChange(
@@ -92,6 +102,8 @@ function proposalMemoryId(proposal: CleanupProposal): number | undefined {
   const p = record(proposal.payload);
   // 항목별 승인 API가 metadata 대상으로 쓰는 실제 sourceNodeId와 맞춘다.
   const evidence = record(p.fingerprintGuard).evidenceNodeIds;
+  // 충돌 정리·중복 합치기는 두 기억을 나란히 따로 보인다(context.memories) — 한 대상 기억 칸을 쓰지 않는다.
+  if (isConflictMergeKind(proposal.kind)) return undefined;
   const id = proposal.kind === "lens_draft" ? (Array.isArray(evidence) ? evidence[0] : undefined)
     : proposal.kind === "regex_pattern_add" ? p.sourceNodeId : p.nodeId;
   return typeof id === "number" && Number.isInteger(id) ? id : undefined;
@@ -144,6 +156,12 @@ async function loadReviewContext(proposal: CleanupProposal): Promise<CleanupProp
   if (memoryId !== undefined) requests.push({ label: "대상 기억", request: getMemoryDetail(memoryId).then(({ memory }) => { context.memory = memory; }) });
   const personId = proposal.kind === "person_link" ? p.personId : proposal.kind === "lens_draft" && p.typeName === "person" ? p.entityId : undefined;
   if (typeof personId === "string") requests.push({ label: "대상 사람", request: getPersonDetail(personId).then(({ person }) => { context.person = person; }) });
+  if (isConflictMergeKind(proposal.kind)) {
+    context.memories = new Map();
+    for (const id of conflictMergeMemoryIds(proposal)) {
+      requests.push({ label: `기억 #${id}`, request: getMemoryDetail(id).then(({ memory }) => { context.memories!.set(id, memory); }) });
+    }
+  }
   if (proposal.kind === "lens_draft" && p.typeName === "project" && typeof p.entityId === "string") {
     requests.push({ label: "대상 프로젝트", request: getProjectDetail(p.entityId).then(({ project }) => { context.project = project; }) });
   }
@@ -183,7 +201,10 @@ export function proposalOutcomeMessage(result: CleanupProposalActionResult): str
 }
 
 /** API가 제공한 항목·원장을 그대로 검토하는 DOM. 적용된 항목은 다시 선택 해제하지 않는다. */
-export function createCleanupProposalReview(proposal: CleanupProposalDetail, onChange: () => void, context: CleanupProposalReviewContext = {}) {
+export function createCleanupProposalReview(
+  proposal: CleanupProposalDetail, onChange: () => void, context: CleanupProposalReviewContext = {},
+  onDecide?: (body: ConflictMergeApproveBody) => void,
+) {
   const description = describeCleanupProposal(proposal, context);
   const itemized = proposal.kind === "lens_draft";
   const alreadyApplied = new Set(proposal.journal.filter((item) => item.status === "applied").map((item) => item.itemKey));
@@ -228,6 +249,10 @@ export function createCleanupProposalReview(proposal: CleanupProposalDetail, onC
   }
   const er = proposal.kind === "entity_register" ? createEntityRegisterReview(proposal, () => onChange()) : null;
   if (er) root.append(er.root);
+  // 충돌 정리·중복 합치기 — 결정 버튼이 곧 승인이다(공통 승인 버튼은 숨김). 확인 칸을 체크해야 눌린다.
+  const cm = isConflictMergeKind(proposal.kind)
+    ? createConflictMergeReview(proposal, context.memories ?? new Map(), (body) => onDecide?.(body)) : null;
+  if (cm) root.append(cm.root);
   const count = el("p", { className: "proposal-selection-count", "aria-live": "polite" });
   function selectedNewCount(): number {
     return [...checks].filter(([key, input]) => input.checked && !alreadyApplied.has(key)).length;
@@ -245,6 +270,7 @@ export function createCleanupProposalReview(proposal: CleanupProposalDetail, onC
   if (proposal.journal.length) root.append(el("h4", {}, "이전 처리 기록"), renderOutcomes(proposal.journal));
   root.append(el("label", { className: "proposal-confirm-label" }, confirm, "변경 내용과 근거를 확인했습니다."));
   confirm.disabled = disabled;
+  cm?.setDisabled(disabled || !confirm.checked || onDecide === undefined);
   return {
     root,
     canApprove: (): boolean => !disabled && proposal.status === "pending" && Boolean(ownLabel(TITLES, proposal.kind)) && confirm.checked && (!itemized || selectedNewCount() > 0) && (!er || er.hasChoice()),
@@ -255,6 +281,7 @@ export function createCleanupProposalReview(proposal: CleanupProposalDetail, onC
     setDisabled(value: boolean): void {
       disabled = value || proposal.status !== "pending";
       er?.setDisabled(disabled);
+      cm?.setDisabled(disabled || !confirm.checked || onDecide === undefined);
       confirm.disabled = disabled;
       for (const [key, input] of checks) input.disabled = disabled || alreadyApplied.has(key);
     },
@@ -286,11 +313,16 @@ export function renderCleanupProposal(
   const outcomes = el("div", { className: "proposal-result" });
   const refreshRetry = el("button", { type: "button", className: "au-btn au-btn--ghost au-btn--small proposal-refresh-retry" }, "목록 갱신 다시 시도");
   refreshRetry.hidden = true;
+  // 충돌 정리·중복 합치기: 결정 버튼이 승인을 대신하고, 적용된 제안에는 되돌리기 버튼을 보인다(단계 F 설계 4.7).
+  const conflictMerge = isConflictMergeKind(proposal.kind);
+  approve.hidden = conflictMerge;
+  const undo = el("button", { type: "button", className: "au-btn au-btn--ghost au-btn--small proposal-undo" }, CONFLICT_MERGE_STRINGS.undo);
+  undo.hidden = true;
   const root = el("article", { className: "proposal-card", dataset: { proposalId: proposal.id } },
     el("div", { className: "proposal-header" }, title, badge), target,
     proposal.createdAt ? el("p", { className: "proposal-date" }, `제안일: ${proposal.createdAt}`) : null,
     toggle, reviewBody,
-    el("div", { className: "proposal-actions" }, approve, reject), status, outcomes, refreshRetry,
+    el("div", { className: "proposal-actions" }, approve, reject, undo), status, outcomes, refreshRetry,
   );
 
   function updateControls(): void {
@@ -302,6 +334,8 @@ export function renderCleanupProposal(
     refreshRetry.disabled = busy;
     if (contextRetry) contextRetry.disabled = busy;
     approve.textContent = current.kind === "lens_draft" ? "선택한 항목 적용" : "승인하여 적용";
+    undo.hidden = !conflictMerge || (terminalStatus ?? current.status) !== "applied";
+    undo.disabled = busy || needsRecheck;
     badge.textContent = ownLabel(STATUSES, terminalStatus ?? current.status) ?? current.status;
   }
 
@@ -316,10 +350,10 @@ export function renderCleanupProposal(
     }
   }
 
-  async function finish(result: CleanupProposalActionResult): Promise<void> {
+  async function finish(result: CleanupProposalActionResult, note?: string): Promise<void> {
     terminalStatus = result.status ?? (result.rejected ? "rejected" : result.approved ? "approved" : null);
     if (!terminalStatus || terminalStatus === "pending") throw new Error("서버가 최종 처리 상태를 반환하지 않았습니다.");
-    outcomeText = proposalOutcomeMessage(result);
+    outcomeText = note === undefined ? proposalOutcomeMessage(result) : `${proposalOutcomeMessage(result)} · ${note}`;
     status.textContent = outcomeText;
     outcomes.replaceChildren(...(result.items?.length ? [renderOutcomes(result.items)] : []));
     updateControls();
@@ -336,7 +370,7 @@ export function renderCleanupProposal(
       current = detail;
       terminalStatus = detail.status === "pending" ? null : detail.status;
       needsRecheck = false;
-      review = createCleanupProposalReview(detail, updateControls, context);
+      review = createCleanupProposalReview(detail, updateControls, context, (body) => { void act("approve", body); });
       contextRetry = context.errors?.length ? el("button", { type: "button", className: "au-btn au-btn--ghost au-btn--small proposal-context-retry" }, "대상 정보 다시 확인") : null;
       if (contextRetry) {
         contextRetry.addEventListener("click", () => { if (!busy) void loadReview(); });
@@ -376,21 +410,32 @@ export function renderCleanupProposal(
     updateControls();
   });
 
-  async function act(action: "approve" | "reject"): Promise<void> {
+  async function act(action: "approve" | "reject", decisionBody?: ConflictMergeApproveBody): Promise<void> {
     if (busy || terminalStatus || needsRecheck || (action === "approve" && (reviewBody.hidden || !review?.canApprove()))) return;
+    if (action === "approve" && conflictMerge && decisionBody === undefined) return;
     const invalid = action === "approve" ? review?.validationError() : null;
     if (invalid) { status.textContent = invalid; return; }
     busy = true;
-    status.textContent = action === "approve" ? "선택한 변경을 적용하는 중입니다." : "제안을 거절하는 중입니다.";
+    status.textContent = action === "reject" ? "제안을 거절하는 중입니다."
+      : conflictMerge ? CONFLICT_MERGE_STRINGS.applying : "선택한 변경을 적용하는 중입니다.";
     updateControls();
     try {
-      const result = action === "approve" && proposal.kind === "entity_register"
+      const result = action === "approve" && conflictMerge
+        ? await approveConflictMergeProposal(proposal.id, decisionBody!)
+        : action === "approve" && proposal.kind === "entity_register"
         ? await actOnEntityRegisterProposal(proposal.id, review!.choices() ?? {})
         : await actOnCleanupProposal(proposal.id, action, action === "approve" ? review?.itemKeys() : undefined);
-      await finish(result);
+      // 충돌 정리·중복 합치기 적용 — 상태 이름 뒤에 되돌릴 수 있다는 안내를 붙인다.
+      await finish(result, action === "approve" && conflictMerge && result.status === "applied" ? CONFLICT_MERGE_STRINGS.applied : undefined);
     } catch (error) {
       const body = error instanceof DashboardApiError ? record(error.body) : {};
-      if (typeof body.status === "string" && body.status !== "pending") {
+      if (conflictMerge && error instanceof DashboardApiError && error.status === 409) {
+        // 그 사이 바뀜 — 서버가 needs_revision 으로 닫았다. 바뀐 번호를 보이고 "다시 확인"으로 지금 상태를 읽게 한다.
+        await finish({ ...(body as CleanupProposalActionResult), status: typeof body.status === "string" ? body.status : "needs_revision" });
+        status.textContent = `${CONFLICT_MERGE_STRINGS.stale(changedNodeIdsOf(body))} ${outcomeText}`;
+        toggle.textContent = CONFLICT_MERGE_STRINGS.recheck;
+        needsRecheck = true;
+      } else if (typeof body.status === "string" && body.status !== "pending") {
         await finish(body as CleanupProposalActionResult);
       } else if (proposal.kind === "entity_register" && error instanceof DashboardApiError) {
         const known = entityRegisterApproveError(error);
@@ -407,6 +452,25 @@ export function renderCleanupProposal(
       updateControls();
     }
   }
+  async function runUndo(): Promise<void> {
+    if (busy || needsRecheck || (terminalStatus ?? current.status) !== "applied") return;
+    busy = true;
+    status.textContent = CONFLICT_MERGE_STRINGS.undoing;
+    updateControls();
+    try {
+      await undoCleanupProposal(proposal.id);
+      terminalStatus = "undone";
+      outcomeText = CONFLICT_MERGE_STRINGS.undone;
+      status.textContent = outcomeText;
+      await refreshDashboard();
+    } catch (error) {
+      status.textContent = undoFailureText(error);
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  }
+  undo.addEventListener("click", () => { void runUndo(); });
   approve.addEventListener("click", () => { void act("approve"); });
   reject.addEventListener("click", () => { void act("reject"); });
   refreshRetry.addEventListener("click", () => {

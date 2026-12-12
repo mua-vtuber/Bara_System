@@ -202,6 +202,21 @@ export function searchConceptsByVector(
 // ── 프로젝트·사람 엔티티 검색 (1.2 T7 / 분류 단계4 T7'b) ──────────────────
 
 /**
+ * 항목 KNN 하한(cosine) → 허용하는 최대 cosine 거리(작업 D1d). person_vec·entities_vec
+ * 는 distance_metric=cosine 이라 distance = 1 - cosine 이다. 하한 값은 호출처가
+ * embedding/factory.ts 의 entityMatchThresholdOf 로 얻어 넘긴다(이 파일에 숫자 없음).
+ * -1~1 밖이거나 숫자가 아니면 함수 이름을 적은 오류로 멈춘다(조용히 하한 없이 돌지 않는다).
+ */
+function maxDistanceFor(label: string, minCosine: number): number {
+  if (!Number.isFinite(minCosine) || minCosine < -1 || minCosine > 1) {
+    throw new Error(
+      `${label}: minCosine must be a number in [-1, 1], got ${String(minCosine)}`,
+    );
+  }
+  return 1 - minCosine;
+}
+
+/**
  * 검색어 → 프로젝트 글자 매칭. projectId + score(분류 단계4 T7'b).
  * 프로젝트 본체가 전용 projects 에서 범용 entities(type_name='project')로 옮겨져
  * 범용 색인 entities_fts 를 MATCH 하고 entities 와 JOIN 해 type_name='project' 끝점만
@@ -262,65 +277,6 @@ export function searchProjectsByFts(
 }
 
 /**
- * 검색어 → 프로젝트 의미 매칭(entities_vec KNN). projectId + distance(분류 단계4 T7'b).
- * 범용 색인 entities_vec 를 KNN 하고 (1) entities_vec 단독 KNN rowid+distance (2) 그
- * rowid 를 entities 에서 type_name='project' 로 걸러 project_id 풀이. 다른 종류가 KNN
- * 상위를 차지해 프로젝트가 k 밖으로 밀리는 일을 막으려 넉넉한 배수만큼 끌어와 프로젝트만
- * 골라 k 개로 자른다(under-return 방지). 차원은 embedder.dimension 일치해야 한다 —
- * 불일치는 throw(silent fallback 금지). graceful: entities_vec 가 비면 KNN 이 [].
- */
-export function searchProjectsByVector(
-  db: Database,
-  embedder: Embedder,
-  queryVec: Float32Array,
-  k: number,
-): Array<{ projectId: string; distance: number }> {
-  if (k <= 0) return [];
-  if (queryVec.length !== embedder.dimension) {
-    throw new Error(
-      `searchProjectsByVector dim mismatch: got ${queryVec.length}, expected ${embedder.dimension}`,
-    );
-  }
-  // 다른 종류가 KNN 상위를 차지해 프로젝트가 k 밖으로 밀리는 일을 막으려 넉넉히
-  // 끌어온다(프로젝트·전체 엔티티 규모가 작아 비용 무시 가능). 4배 + 32 는 작은
-  // 코퍼스에서 사실상 entities_vec 전체를 덮는 여유.
-  const fetchK = k * 4 + 32;
-  const knn = db
-    .query(
-      `SELECT entity_rowid, distance FROM entities_vec
-          WHERE embedding MATCH ? ORDER BY distance LIMIT ?`,
-    )
-    .all(queryVec, fetchK) as Array<{
-    entity_rowid: number;
-    distance: number;
-  }>;
-  if (knn.length === 0) return [];
-
-  const placeholders = knn.map(() => "?").join(",");
-  const idRows = db
-    // dynamic SQL: placeholder count varies, keep prepare()
-    .prepare(
-      `SELECT rowid, entity_id FROM entities
-          WHERE type_name = ? AND rowid IN (${placeholders})`,
-    )
-    .all(PROJECT_TYPE_NAME, ...knn.map((r) => r.entity_rowid)) as Array<{
-    rowid: number;
-    entity_id: string;
-  }>;
-  const idByRowid = new Map(idRows.map((r) => [r.rowid, r.entity_id]));
-
-  // KNN 거리 순서 보존 — 프로젝트 행만 골라 같은 순서로, k 개까지.
-  const out: Array<{ projectId: string; distance: number }> = [];
-  for (const r of knn) {
-    const projectId = idByRowid.get(r.entity_rowid);
-    if (projectId === undefined) continue; // 비-프로젝트 종류는 정직하게 뺀다.
-    out.push({ projectId, distance: r.distance });
-    if (out.length >= k) break;
-  }
-  return out;
-}
-
-/**
  * 검색어 → 사람 글자 매칭(persons_fts trigram + persons_uni unicode61 RRF). personId + score.
  * unicode61 이 2글자('민수')를, trigram 이 3글자+ 합성어 부분매치를 맡는다(S5).
  */
@@ -341,15 +297,19 @@ export function searchPersonsByFts(
 
 /**
  * 검색어 → 사람 의미 매칭(person_vec KNN). personId + distance.
- * searchProjectsByVector 와 같은 KNN→rowid 풀이 패턴(person_rowid → persons.rowid
+ * KNN→rowid 풀이 패턴(person_rowid → persons.rowid
  * → person_id). graceful: person_vec 가 비면 KNN 이 [](에러 아님).
+ * 작업 D1d: k 개를 읽고 cosine 이 minCosine 미만인 사람은 뺀다 — 하한이 없으면 무관한
+ * 질의에도 가장 가까운 사람이 잡혀 그 사람의 글이 후보로 들어왔다.
  */
 export function searchPersonsByVector(
   db: Database,
   embedder: Embedder,
   queryVec: Float32Array,
   k: number,
+  minCosine: number,
 ): Array<{ personId: string; distance: number }> {
+  const maxDistance = maxDistanceFor("searchPersonsByVector", minCosine);
   return entityKnnByVector(
     db,
     embedder,
@@ -360,5 +320,7 @@ export function searchPersonsByVector(
     "person_id",
     queryVec,
     k,
-  ).map((r) => ({ personId: r.id, distance: r.distance }));
+  )
+    .filter((r) => r.distance <= maxDistance)
+    .map((r) => ({ personId: r.id, distance: r.distance }));
 }

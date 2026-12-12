@@ -5,7 +5,8 @@ import {
   type ProgressCallback,
 } from "@huggingface/transformers";
 import type { Embedder } from "./types";
-import { truncateToBudget } from "../memory/token-counter";
+import { truncateToEmbedBudget } from "../memory/token-counter";
+import type { EmbedderModel } from "./model-id";
 import { BGE_M3_REVISION } from "./model-revisions";
 
 /**
@@ -24,18 +25,27 @@ export interface Bgem3Options {
 const DIMENSION = 1024;
 
 /**
- * bge-m3 native model_max_length(8192). 감사 H2 사전 토큰 절단 한도.
- *
- * transformers.js v4.2.0 의 feature-extraction `_call` 은 `pipe(...)` 에 넘긴
- * max_length 를 받는 자리가 없어 묵음 무시하고, 내부에서 `truncation: true` 로
- * 토크나이즈한다. 그 한도는 `tokenizer.model_max_length`(getter 전용 ·
- * `_tokenizerConfig.model_max_length ?? Infinity`)로 풀리는데, 토크나이저
- * config 가 한도를 안 실어 오면 Infinity 가 돼 전혀 안 잘린다(H2 가 지적한
- * 묵음 비결정). 그래서 embed/embedBatch 가 `pipe` 호출 전에 `truncateToBudget`
- * 로 입력을 8192 token 으로 먼저 자른다 — 토크나이저 config 가 무엇이든 항상
- * 결정론적이고, 라이브러리 사적 필드를 안 건드린다.
+ * 임베딩 모델을 쓸 수 없다 — load() 를 부르지 않았거나(미적재) 모델을 올리다 실패했다(적재 실패).
+ * 저장 뒤 충돌 검사(memory/conflict-scan-failure.ts)가 글자 비교 없이 이 클래스로 "서버 전체 원인"을 가른다.
  */
-const MODEL_MAX_TOKENS = 8192;
+export class EmbedderNotReadyError extends Error {
+  constructor(message: string, options?: { cause: unknown }) {
+    super(message, options);
+    this.name = "EmbedderNotReadyError";
+  }
+}
+
+/**
+ * 이 임베더의 모델 식별자 — 입력 상한·특수 토큰 수·상한 계수를 token-limits.ts 맵(factory.ts 가 다시 내보냄)에서 찾는 열쇠.
+ *
+ * 입력 한도(감사 H2, 단계 F 설계 2.3): transformers.js v4.2.0 의 feature-extraction `_call` 은 `pipe(...)` 에
+ * 넘긴 max_length 를 받는 자리가 없고, 내부에서 `truncation: true` 로 `tokenizer.model_max_length`
+ * (`_tokenizerConfig.model_max_length ?? Infinity`)까지 말없이 자른다. 이 리비전은 8192 로 풀리지만(F0 실측)
+ * 설정이 한도를 안 실어 오면 Infinity 가 된다. 그래서 embed/embedBatch 가 `pipe` 앞에서 truncateToEmbedBudget
+ * 으로 글마다 실제 토큰을 세어 token-limits.ts 의 EMBEDDING_INPUT_MAX_TOKENS − EMBEDDING_SPECIAL_TOKEN_COUNT(8190)
+ * 안으로 자르고, 자른 일은 경고 로그로 남긴다. 라이브러리 안의 말없는 자르기에 닿는 입력은 없다.
+ */
+const EMBEDDER_MODEL: EmbedderModel = "bge-m3";
 
 /**
  * BAAI bge-m3 글/개념 임베더 — 현재 단일 텍스트 임베딩 모델.
@@ -70,24 +80,26 @@ export class Bgem3Embedder implements Embedder {
       })) as FeatureExtractionPipeline;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      throw new Error(
+      throw new EmbedderNotReadyError(
         `모델 ${this.modelId}@${BGE_M3_REVISION} 로드 실패: ${reason}`,
+        { cause: err },
       );
     }
   }
 
   async embed(text: string): Promise<Float32Array> {
     const pipe = this.requirePipe();
-    const truncated = truncateToBudget(text, MODEL_MAX_TOKENS);
-    const output = await pipe(truncated, { pooling: "cls", normalize: true });
+    const fitted = await this.fitToModelInput(pipe, text);
+    const output = await pipe(fitted, { pooling: "cls", normalize: true });
     return new Float32Array(output.data as Float32Array);
   }
 
   async embedBatch(texts: string[]): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
     const pipe = this.requirePipe();
-    const truncated = texts.map((t) => truncateToBudget(t, MODEL_MAX_TOKENS));
-    const output = await pipe(truncated, { pooling: "cls", normalize: true });
+    const fitted: string[] = [];
+    for (const t of texts) fitted.push(await this.fitToModelInput(pipe, t));
+    const output = await pipe(fitted, { pooling: "cls", normalize: true });
     const flat = output.data as Float32Array;
     const dim = this.dimension;
 
@@ -98,9 +110,24 @@ export class Bgem3Embedder implements Embedder {
     return result;
   }
 
+  /**
+   * 이미 올라온 토크나이저로 글 하나의 실제 토큰을 세어 모델 입력 한도 안으로 맞춘다. 잘랐으면 원래·자른 뒤 토큰
+   * 수와 원인만 경고로 남긴다(본문·노드 id 는 남기지 않는다).
+   */
+  private async fitToModelInput(pipe: FeatureExtractionPipeline, text: string): Promise<string> {
+    const result = await truncateToEmbedBudget(text, pipe.tokenizer, EMBEDDER_MODEL);
+    if (result.truncated) {
+      console.warn(
+        `[bge-m3] 임베딩 입력이 모델 한도를 넘어 실제 토큰 경계에서 잘랐습니다 — 원래 ${result.originalTokens} 토큰, ` +
+          `자른 뒤 ${result.keptTokens} 토큰, 원인 ${result.cause}`,
+      );
+    }
+    return result.text;
+  }
+
   private requirePipe(): FeatureExtractionPipeline {
     if (!this.pipe) {
-      throw new Error("Bgem3Embedder.load() must be called before embed/embedBatch");
+      throw new EmbedderNotReadyError("Bgem3Embedder.load() must be called before embed/embedBatch");
     }
     return this.pipe;
   }

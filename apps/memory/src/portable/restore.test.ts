@@ -10,6 +10,7 @@ import { exportPortableArchive } from './export.ts';
 import { restorePortableArchive } from './restore.ts';
 import { verifyPortableIndexes, expectedIndexCounts } from './restore-indexes.ts';
 import { sha256 } from './validate.ts';
+import { CURRENT_PORTABLE_FORMAT } from './collections.ts';
 import { expectRestoreAbort } from './test-fixtures/restore-fixture.ts';
 const roots: string[] = [];
 afterEach(async () => {
@@ -31,7 +32,8 @@ async function fixture() {
 test('empty restore publishes current SQLite, pairing and complete receipt', async () => {
     const f = await fixture();
     const report = await restorePortableArchive(f);
-    expect(Object.keys(report.counts)).toHaveLength(41);
+    expect(Object.keys(report.counts).sort()).toEqual(CURRENT_PORTABLE_FORMAT.collections.map(d => d.name).sort());
+    expect(report.notices).toEqual([]);
     expect(report.indexCounts.vec_nodes).toBe(0);
     const receipt = JSON.parse(await readFile(join(f.destination, 'portable-restore.json'), 'utf8'));
     expect(receipt.status).toBe('complete');

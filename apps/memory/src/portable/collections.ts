@@ -1,8 +1,15 @@
-/** Frozen v1 contract. SQL columns map to domain fields; JSON TEXT remains verbatim text. */
+/** Frozen portable contracts. SQL columns map to domain fields; JSON TEXT remains verbatim text.
+ *
+ * 판마다 담는 모음·제외 표·번호 할당기(allocator) 목록은 이 파일 한 곳에 둔다(PORTABLE_FORMATS). 표나 칸을 바꾸는
+ * 이행을 더하면 여기 판별 목록(모음·제외 칸 목록)을 함께 고친다 — 빠뜨리면 collections-lifecycle.test.ts 가 실제
+ * 스키마에서 표 목록을 읽어 실패한다. 모음 칸이 바뀌어 글 형식 내용이 달라지면 형식 판을 올린다. */
 import type { Database } from 'bun:sqlite';
-import type { CollectionDescriptor, PortableRecord } from './format.ts';
+import type { CollectionDescriptor, PortableFormatVersion, PortableRecord } from './format.ts';
 import { assertPortableScalar } from './format.ts';
+import { BASELINE_VERSION } from '../db/baseline-schema.ts';
+import { CURRENT_SCHEMA_VERSION } from '../db/migrations.ts';
 
+/** 1판 모음(기준 스키마 47 부터 있는 표). 2판은 이 목록 뒤에 V2_ADDED_COLLECTIONS 를 더한다. */
 export const COLLECTIONS: readonly CollectionDescriptor[] = Object.freeze([
   Object.freeze({ name: 'memories', table: 'knowledge_nodes',
     fields: Object.freeze({"id":"id","content":"body","memory_type":"memoryType","source_type":"sourceType","importance":"importance","confidence":"confidence","platform":"platform","author":"author","created_at":"createdAt","updated_at":"updatedAt","last_accessed_at":"lastAccessedAt","access_count":"accessCount","mention_count":"mentionCount","last_mentioned_at":"lastMentionedAt","metadata_json":"metadataJson","embedding_text":"embeddingText","polarity":"polarity","project_id":"projectId","event_at":"eventAt","event_until":"eventUntil","content_hash":"contentHash"}),
@@ -210,24 +217,78 @@ export const COLLECTIONS: readonly CollectionDescriptor[] = Object.freeze([
     primaryKey: Object.freeze(["logId"]),
     references: Object.freeze([]) }),
 ]);
-for (const descriptor of COLLECTIONS) {
+/** 2판에서 더한 모음 — 항목 자동 등록 기록과 무시 기록(v48 이행이 만든 표). 복원은 원래 번호를 그대로 넣는다.
+ * 참조 규칙(references)은 두지 않는다: source_node_id 에 외래 키가 없어 영구 삭제된 노드를 가리키는 기록이 남을 수 있고,
+ * target_id 는 대상 종류(target_type)에 따라 노드 번호·항목 id·사람 id 를 글자로 담는다. 원래 번호를 그대로 옮기므로
+ * 원본과 같은 뜻으로 남는다. */
+const V2_ADDED_COLLECTIONS: readonly CollectionDescriptor[] = Object.freeze([
+  Object.freeze({ name: 'entityRegisterRecords', table: 'entity_register_records',
+    fields: Object.freeze({"id":"id","stage":"stage","run_id":"runId","proposal_id":"proposalId","source_node_id":"sourceNodeId","item_kind":"itemKind","target_type":"targetType","target_id":"targetId","name":"name","decided_by":"decidedBy","status":"status","detail_json":"detailJson","created_at":"createdAt","reverted_at":"revertedAt"}),
+    types: Object.freeze({"id":{"type":"INTEGER","nullable":false},"stage":{"type":"TEXT","nullable":false},"runId":{"type":"TEXT","nullable":true},"proposalId":{"type":"TEXT","nullable":true},"sourceNodeId":{"type":"INTEGER","nullable":false},"itemKind":{"type":"TEXT","nullable":false},"targetType":{"type":"TEXT","nullable":false},"targetId":{"type":"TEXT","nullable":false},"name":{"type":"TEXT","nullable":false},"decidedBy":{"type":"TEXT","nullable":false},"status":{"type":"TEXT","nullable":false},"detailJson":{"type":"TEXT","nullable":false},"createdAt":{"type":"TEXT","nullable":false},"revertedAt":{"type":"TEXT","nullable":true}}),
+    primaryKey: Object.freeze(["id"]),
+    references: Object.freeze([]) }),
+  Object.freeze({ name: 'entityRegisterIgnores', table: 'entity_register_ignores',
+    fields: Object.freeze({"source_node_id":"sourceNodeId","kind":"kind","name_key":"nameKey","reason":"reason","created_at":"createdAt"}),
+    types: Object.freeze({"sourceNodeId":{"type":"INTEGER","nullable":false},"kind":{"type":"TEXT","nullable":false},"nameKey":{"type":"TEXT","nullable":false},"reason":{"type":"TEXT","nullable":false},"createdAt":{"type":"TEXT","nullable":false}}),
+    primaryKey: Object.freeze(["sourceNodeId","kind","nameKey"]),
+    references: Object.freeze([]) }),
+]);
+for (const descriptor of [...COLLECTIONS, ...V2_ADDED_COLLECTIONS]) {
   for (const spec of Object.values(descriptor.types)) Object.freeze(spec);
   for (const reference of descriptor.references) Object.freeze(reference);
 }
-export const COLLECTION_BY_NAME = Object.freeze(Object.fromEntries(COLLECTIONS.map(d => [d.name, d])) as Record<string, CollectionDescriptor>);
+/** 모음 표가 생긴 원본 스키마 버전. 적지 않은 모음은 기준 스키마(BASELINE_VERSION)부터 있다. 그보다 옛 원본에는 표가
+ * 없으므로 내보내기는 그 모음을 빈 목록으로 쓴다(없는 표를 읽지 않는다). */
+const COLLECTION_TABLE_SINCE: Readonly<Record<string, number>> = Object.freeze({ entityRegisterRecords: 48, entityRegisterIgnores: 48 });
+function collectionTableExistsAt(descriptor: CollectionDescriptor, schemaVersion: number): boolean {
+  return (COLLECTION_TABLE_SINCE[descriptor.name] ?? BASELINE_VERSION) <= schemaVersion;
+}
+/** 1판 번호 할당기: 모음 이름 → AUTOINCREMENT 표(sqlite_sequence 를 되돌릴 표). */
 export const ALLOCATORS = Object.freeze({ memories: 'knowledge_nodes', memoryEdges: 'knowledge_edges', revisions: 'memory_revisions', events: 'events', evolutionHistory: 'evolver_activity' });
 export const INDEX_TABLES = Object.freeze(['vec_nodes','concept_vec','person_vec','entities_vec','chunk_summary_vec','relation_summary_vec','concept_siglip_vec','image_vec','knowledge_nodes_fts','knowledge_nodes_trgm','concept_nodes_fts','concept_nodes_uni','persons_fts','persons_uni','entities_fts','entities_uni']);
-/** 이 포터블 형식(v1)이 읽을 수 있는 원본 스키마 버전 — 기준 47 과 그 뒤 마이그레이션. 펫은 업데이트 직전에
- * 새 프로그램으로 옛 DB 를 내보내므로 바로 이전 배포의 버전도 받아야 한다(아래 assertSourceSchema 주석). */
-export const SUPPORTED_SOURCE_SCHEMA_VERSIONS: readonly number[] = Object.freeze([47, 48, 49, 50, 51, 52]);
+/** 내보내기가 읽을 수 있는 원본 스키마 버전 — 기준(BASELINE_VERSION)부터 지금 프로그램의 CURRENT_SCHEMA_VERSION 까지.
+ * 펫은 업데이트 직전에 새 프로그램으로 옛 DB 를 내보내므로 바로 이전 배포의 버전도 받아야 한다(아래 assertSourceSchema 주석).
+ * 위 끝은 이행 목록에서 계산하므로 이행을 더해도 이 줄을 고치지 않는다. 새 표·칸은 assertSourceSchema 가 막는다. */
+export const SUPPORTED_SOURCE_SCHEMA_VERSIONS: readonly number[] = Object.freeze(
+  Array.from({ length: CURRENT_SCHEMA_VERSION - BASELINE_VERSION + 1 }, (_, offset) => BASELINE_VERSION + offset),
+);
 
-/** 포터블 형식 v1 이 담지 않는 표. since 는 그 표가 생긴 스키마 버전이다. */
+/** 글 형식이 담지 않는 표. since 는 그 표가 생긴 스키마 버전이다. */
 export interface ExcludedTable { columns: readonly string[]; since: number; reason: string }
 
+/** 지금 판(2판)이 담지 않는 표. */
 export const EXCLUDED_TABLE_SPECS: Readonly<Record<string, ExcludedTable>> = Object.freeze({
   schema_version: { columns: Object.freeze(['version', 'applied_at']), since: 47, reason: 'Target schema version is created by the restorer' },
   memory_visibility_state: { columns: Object.freeze(['id', 'generation']), since: 47, reason: 'Target visibility generation is recomputed' },
   asset_folder_pairing: { columns: Object.freeze(['id', 'pairing_id', 'created_at']), since: 47, reason: 'Target asset folder receives a new pairing identity' },
+  document_ocr_page_results: {
+    columns: Object.freeze(['document_id', 'page_index', 'page_count', 'input_fingerprint', 'status', 'markdown', 'attempt_count', 'next_retry_at', 'last_error', 'input_tokens', 'output_tokens', 'updated_at']),
+    since: 49, reason: 'Server OCR page work ledger is transient processing state, not part of the portable format',
+  },
+  document_ocr_daily_usage: {
+    columns: Object.freeze(['day', 'page_calls']),
+    since: 49, reason: 'Server OCR daily call counter is transient processing state, not part of the portable format',
+  },
+  backfill_attempts: {
+    columns: Object.freeze(['kind', 'target_key', 'node_id', 'input_fingerprint', 'status', 'attempt_count', 'next_retry_at', 'last_error', 'last_attempt_at']),
+    since: 50, reason: '백필 재시도 기록은 일시 처리 상태라 글 형식에 넣지 않는다',
+  },
+  mcp_tool_usage_daily: {
+    columns: Object.freeze(['day', 'client', 'kind', 'name', 'outcome', 'calls', 'timed_calls', 'duration_ms_sum', 'duration_ms_max', 'result_measured_calls', 'result_rows_sum', 'empty_result_calls']),
+    since: 52, reason: 'MCP 도구 호출 횟수는 운영 기록이지 기억이 아니라 글 형식에 넣지 않는다',
+  },
+  mcp_tool_error_daily: {
+    columns: Object.freeze(['day', 'client', 'name', 'code', 'calls']),
+    since: 54, reason: 'MCP 도구 오류 코드별 횟수는 운영 기록이지 기억이 아니라 글 형식에 넣지 않는다',
+  },
+  conflict_judgments: {
+    columns: Object.freeze(['pair_key', 'judge_model', 'prompt_version', 'verdict', 'judged_at']),
+    since: 53, reason: '다시 만들 수 있는 판정 결과 기록',
+  },
+});
+
+/** 1판만 뺀 표 — 2판이 모음으로 담는다. 1판 묶음의 manifest 를 검사할 때 쓴다(옛 판 계약이라 바꾸지 않는다). */
+const V1_ONLY_EXCLUDED_TABLE_SPECS: Readonly<Record<string, ExcludedTable>> = Object.freeze({
   entity_register_records: {
     columns: Object.freeze(['id', 'stage', 'run_id', 'proposal_id', 'source_node_id', 'item_kind', 'target_type', 'target_id', 'name', 'decided_by', 'status', 'detail_json', 'created_at', 'reverted_at']),
     since: 48, reason: 'Auto-registration undo records are not part of portable format v1',
@@ -236,35 +297,61 @@ export const EXCLUDED_TABLE_SPECS: Readonly<Record<string, ExcludedTable>> = Obj
     columns: Object.freeze(['source_node_id', 'kind', 'name_key', 'reason', 'created_at']),
     since: 48, reason: 'Auto-registration ignore records are not part of portable format v1',
   },
-  document_ocr_page_results: {
-    columns: Object.freeze(['document_id', 'page_index', 'page_count', 'input_fingerprint', 'status', 'markdown', 'attempt_count', 'next_retry_at', 'last_error', 'input_tokens', 'output_tokens', 'updated_at']),
-    since: 49, reason: 'Server OCR page work ledger is transient processing state, not part of portable format v1',
-  },
-  document_ocr_daily_usage: {
-    columns: Object.freeze(['day', 'page_calls']),
-    since: 49, reason: 'Server OCR daily call counter is transient processing state, not part of portable format v1',
-  },
-  backfill_attempts: {
-    columns: Object.freeze(['kind', 'target_key', 'node_id', 'input_fingerprint', 'status', 'attempt_count', 'next_retry_at', 'last_error', 'last_attempt_at']),
-    since: 50, reason: '백필 재시도 기록은 일시 처리 상태라 포터블 형식 v1 에 넣지 않는다',
-  },
-  mcp_tool_usage_daily: {
-    columns: Object.freeze(['day', 'client', 'kind', 'name', 'outcome', 'calls']),
-    since: 52, reason: 'MCP 도구 호출 횟수는 운영 기록이지 기억이 아니라 포터블 형식 v1 에 넣지 않는다',
-  },
 });
 
-export function excludedTablesFor(schemaVersion: number): Record<string, readonly string[]> {
+/** 한 판의 계약: 담는 모음, 번호 할당기, 담지 않는 표, 그 판 묶음을 복원할 때 안내에 적는 줄. */
+export interface PortableFormatSpec {
+  version: PortableFormatVersion;
+  collections: readonly CollectionDescriptor[];
+  allocators: Readonly<Record<string, string>>;
+  excluded: Readonly<Record<string, ExcludedTable>>;
+  restoreNotices: readonly string[];
+}
+
+export const PORTABLE_FORMATS: Readonly<Record<PortableFormatVersion, PortableFormatSpec>> = Object.freeze({
+  1: Object.freeze({
+    version: 1, collections: COLLECTIONS, allocators: ALLOCATORS,
+    excluded: Object.freeze({ ...EXCLUDED_TABLE_SPECS, ...V1_ONLY_EXCLUDED_TABLE_SPECS }),
+    restoreNotices: Object.freeze([
+      '1판 묶음에는 항목 자동 등록 기록(entity_register_records)과 무시 기록(entity_register_ignores)이 없어 두 표를 빈 채로 복원했다',
+    ]),
+  }),
+  2: Object.freeze({
+    version: 2, collections: Object.freeze([...COLLECTIONS, ...V2_ADDED_COLLECTIONS]),
+    allocators: Object.freeze({ ...ALLOCATORS, entityRegisterRecords: 'entity_register_records' }),
+    excluded: EXCLUDED_TABLE_SPECS,
+    restoreNotices: Object.freeze([]),
+  }),
+});
+/** 내보내기가 쓰는 판. 읽기는 PORTABLE_FORMATS 의 모든 판. */
+export const CURRENT_PORTABLE_FORMAT: PortableFormatSpec = PORTABLE_FORMATS[2];
+
+/** manifest 의 형식 판으로 계약을 고른다. 모르는 판(이 프로그램보다 새 판 포함)은 이름 붙은 오류로 거절한다. */
+export function portableFormatOf(version: unknown): PortableFormatSpec {
+  const spec = typeof version === 'number' ? PORTABLE_FORMATS[version as PortableFormatVersion] : undefined;
+  if (!spec) throw new Error('Unsupported archive format/version');
+  return spec;
+}
+
+export function excludedTablesFor(format: PortableFormatSpec, schemaVersion: number): Record<string, readonly string[]> {
   return Object.fromEntries(
-    Object.entries(EXCLUDED_TABLE_SPECS).filter(([, spec]) => spec.since <= schemaVersion).map(([name, spec]) => [name, spec.columns]),
+    Object.entries(format.excluded).filter(([, spec]) => spec.since <= schemaVersion).map(([name, spec]) => [name, spec.columns]),
   );
 }
 
-export function exclusionEntriesFor(schemaVersion: number): Array<{ name: string; reason: string }> {
-  return Object.entries(EXCLUDED_TABLE_SPECS).filter(([, spec]) => spec.since <= schemaVersion).map(([name, spec]) => ({ name, reason: spec.reason }));
+export function exclusionEntriesFor(format: PortableFormatSpec, schemaVersion: number): Array<{ name: string; reason: string }> {
+  return Object.entries(format.excluded).filter(([, spec]) => spec.since <= schemaVersion).map(([name, spec]) => ({ name, reason: spec.reason }));
 }
 
-/** Fail closed on source tables and columns unknown to this frozen mapping.
+/** 검색 색인 표인지: INDEX_TABLES 의 가상 표, 그 그림자 표(`<색인>_…`, PRAGMA table_list 의 type 'shadow'),
+ * sqlite-vec 의 벡터 조각 표(`<벡터 색인>_vector_chunks00`, type 'table'). 색인은 복원 때 다시 계산한다. */
+export function isPortableIndexTable(table: { name: string; type: string }): boolean {
+  if (table.type === 'virtual') return INDEX_TABLES.includes(table.name);
+  if (table.type === 'shadow') return INDEX_TABLES.some(n => table.name.startsWith(n + '_'));
+  return INDEX_TABLES.slice(0, 8).some(n => table.name === n + '_vector_chunks00');
+}
+
+/** Fail closed on source tables and columns unknown to the current frozen mapping.
  *
  * 스키마를 바꿀 때 지킬 것: 바라 펫은 업데이트 직전에 *새* 프로그램의 내보내기로 *옛* DB 를 읽는다(apps/pet
  * `src/service/maintenance/upgrade.ts`, 마이그레이션 전). 그래서 새 스키마(v48+)를 도입해도 이 함수와 매핑은 바로
@@ -281,8 +368,10 @@ export function assertSourceSchema(db: Database): number {
     type: string;
     schema: string;
   }>;
-  const ordinary = tables.filter(t => t.schema === 'main' && t.type === 'table' && !t.name.startsWith('sqlite_') && !INDEX_TABLES.slice(0, 8).some(n => t.name === n + '_vector_chunks00'));
-  const expected = new Map<string, readonly string[]>([...COLLECTIONS.map(d => [d.table, Object.keys(d.fields)] as const), ...Object.entries(excludedTablesFor(sourceVersion))]);
+  const format = CURRENT_PORTABLE_FORMAT;
+  const ordinary = tables.filter(t => t.schema === 'main' && t.type === 'table' && !t.name.startsWith('sqlite_') && !isPortableIndexTable(t));
+  const present = format.collections.filter(d => collectionTableExistsAt(d, sourceVersion));
+  const expected = new Map<string, readonly string[]>([...present.map(d => [d.table, Object.keys(d.fields)] as const), ...Object.entries(excludedTablesFor(format, sourceVersion))]);
   for (const table of ordinary) {
     const columns = expected.get(table.name);
     if (!columns)
@@ -296,7 +385,7 @@ export function assertSourceSchema(db: Database): number {
     }>;
     try{info=statement.all() as typeof info;}finally{statement.finalize();}
     const actual = info.map(c => c.name);
-    const descriptor = COLLECTIONS.find(d => d.table === table.name);
+    const descriptor = present.find(d => d.table === table.name);
     if (descriptor && info.some(c => { const spec = descriptor.types[descriptor.fields[c.name]!]; return !spec || spec.type !== c.type || spec.nullable !== (!Number(c.notnull) && !Number(c.pk)); }))
       throw new Error('Unsupported source field shape: ' + table.name);
     if (actual.length !== columns.length || actual.some(c => !columns.includes(c)))
@@ -310,17 +399,22 @@ export function assertSourceSchema(db: Database): number {
     throw new Error('Unsupported source indexes');
   return sourceVersion;
 }
-/** Integer columns are read as decimal TEXT; source TEXT is decoded strictly from its bytes. */
-export function readPortableCollections(db: Database): Record<string, PortableRecord[]> {
+/** Integer columns are read as decimal TEXT; source TEXT is decoded strictly from its bytes.
+ * `schemaVersion` 은 읽는 DB 의 스키마 버전이다(assertSourceSchema 의 반환값). 그 버전에 아직 없던 표의 모음은 빈 목록이다. */
+export function readPortableCollections(db: Database, format: PortableFormatSpec, schemaVersion: number): Record<string, PortableRecord[]> {
   const collections: Record<string, PortableRecord[]> = {};
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  for (const descriptor of COLLECTIONS) {
+  for (const descriptor of format.collections) {
+    if (!collectionTableExistsAt(descriptor, schemaVersion)) {
+      collections[descriptor.name] = [];
+      continue;
+    }
     const select = Object.entries(descriptor.fields).map(([column, field]) => {
       const type = descriptor.types[field]!.type;
       const expression = type === 'INTEGER' ? 'CAST("' + column + '" AS TEXT)' : type === 'TEXT' ? 'CAST("' + column + '" AS BLOB)' : '"' + column + '"';
       return expression + ' AS "' + column + '", typeof("' + column + '") AS "__storage_' + column + '"';
     }).join(',');
-    // Forty-one scans exceed Bun's cache; finalize before vec/FTS checks and strict close.
+    // Forty-plus scans exceed Bun's cache; finalize before vec/FTS checks and strict close.
     const statement = db.prepare('SELECT ' + select + ' FROM "' + descriptor.table + '"');
     let rows:Array<Record<string,unknown>>;
     try { rows=statement.all() as Array<Record<string,unknown>>; } finally { statement.finalize(); }

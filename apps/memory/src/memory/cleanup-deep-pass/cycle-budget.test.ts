@@ -32,7 +32,7 @@ const EVEN_ALLOC = {
   summary: 0.2,
   personLink: 0.2,
   lensDraft: 0.2,
-  entityRegister: 0.2,
+  entityRegister: 0.2, conflictResolve: 0, duplicateMerge: 0,
 };
 
 /** 넉넉한 기본 예산 config(테스트가 필요한 차원만 좁힌다). */
@@ -75,7 +75,7 @@ test("stageAllocation 합이 1.0 에서 벗어나면 loud fail(도달 수치 명
     summary: 0.3,
     personLink: 0.3,
     lensDraft: 0,
-    entityRegister: 0,
+    entityRegister: 0, conflictResolve: 0, duplicateMerge: 0,
   });
   expect(r.ok).toBe(false);
   // 실제 합(1.1)을 사유에 노출.
@@ -88,7 +88,7 @@ test("stageAllocation 부동소수 오차(합 0.9999999)는 통과(epsilon 허�
     summary: 0.2,
     personLink: 0.1999999,
     lensDraft: 0.2000001,
-    entityRegister: 0.2,
+    entityRegister: 0.2, conflictResolve: 0, duplicateMerge: 0,
   });
   expect(r.ok).toBe(true);
 });
@@ -99,7 +99,7 @@ test("stageAllocation 음수 비율은 loud fail", () => {
     summary: 0.6,
     personLink: 0.5,
     lensDraft: 0,
-    entityRegister: 0,
+    entityRegister: 0, conflictResolve: 0, duplicateMerge: 0,
   });
   expect(r.ok).toBe(false);
 });
@@ -108,7 +108,7 @@ test("stageAllocation 음수 비율은 loud fail", () => {
 
 test("maxCallsPerCycle 도달 → block(dimension=maxCallsPerCycle)", () => {
   const budget = new CycleBudget(
-    budgetConfig({ maxCallsPerCycle: 2, stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0 } }),
+    budgetConfig({ maxCallsPerCycle: 2, stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0, conflictResolve: 0, duplicateMerge: 0 } }),
     () => 0,
   );
   const hook = budget.hookForStage("regexStrengthen");
@@ -126,7 +126,7 @@ test("maxEstimatedInputTokensPerCycle 도달 → block(추정 입력 호출 전 
   const budget = new CycleBudget(
     budgetConfig({
       maxEstimatedInputTokensPerCycle: 100,
-      stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0 },
+      stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0, conflictResolve: 0, duplicateMerge: 0 },
     }),
     () => 0,
   );
@@ -144,7 +144,7 @@ test("maxOutputTokensPerCycle 도달 → block(commit 사후 확정 후 다음 �
   const budget = new CycleBudget(
     budgetConfig({
       maxOutputTokensPerCycle: 100,
-      stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0 },
+      stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0, conflictResolve: 0, duplicateMerge: 0 },
     }),
     () => 0,
   );
@@ -177,7 +177,7 @@ test("단계별 배분 — regexStrengthen 이 자기 슬라이스를 소진해�
   const budget = new CycleBudget(
     budgetConfig({
       maxCallsPerCycle: 10,
-      stageAllocation: { regexStrengthen: 0.5, summary: 0.5, personLink: 0, lensDraft: 0, entityRegister: 0 },
+      stageAllocation: { regexStrengthen: 0.5, summary: 0.5, personLink: 0, lensDraft: 0, entityRegister: 0, conflictResolve: 0, duplicateMerge: 0 },
     }),
     () => 0,
   );
@@ -200,7 +200,7 @@ test("단계 슬라이스 배분 0 인 단계는 즉시 block", () => {
   const budget = new CycleBudget(
     budgetConfig({
       maxCallsPerCycle: 10,
-      stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0 },
+      stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0, conflictResolve: 0, duplicateMerge: 0 },
     }),
     () => 0,
   );
@@ -214,7 +214,7 @@ test("도달한 예산 차원을 누적해 요약에 노출", () => {
   const budget = new CycleBudget(
     budgetConfig({
       maxCallsPerCycle: 1,
-      stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0 },
+      stageAllocation: { regexStrengthen: 1, summary: 0, personLink: 0, lensDraft: 0, entityRegister: 0, conflictResolve: 0, duplicateMerge: 0 },
     }),
     () => 0,
   );

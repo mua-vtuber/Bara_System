@@ -1046,6 +1046,17 @@ describe("settings memory sections — 사용자용 schema 분리", () => {
       "topK_output",
     ]);
     expect(rerankerProps.enabled).toBeUndefined();
+    // topK_input 은 후보 수가 아니라 채점 쌍 수 상한(단계 D 설계 5.4) — 제목과 스키마 설명이 그 뜻으로 보인다.
+    const topKInput = rerankerProps.topK_input as Record<string, unknown>;
+    expect(topKInput.title).toBe("재정렬 채점 쌍 수 상한");
+    expect(String(topKInput.description)).toContain("쌍 수의 상한");
+    expect((topKInput["x-ui"] as Record<string, unknown>).showDescription).toBe(true);
+    const resultFloorProps = (((top.search as Record<string, unknown>).properties as Record<string, unknown>)
+      .resultFloor as Record<string, unknown>).properties as Record<string, unknown>;
+    const rerankerAbsolute = resultFloorProps.rerankerAbsolute as Record<string, unknown>;
+    expect(rerankerAbsolute.title).toBe("리랭커 점수 하한 (모델 연동)");
+    expect(String(rerankerAbsolute.description)).toContain("재시작");
+    expect((rerankerAbsolute["x-ui"] as Record<string, unknown>).showDescription).toBe(true);
 
     const cleanupDeepPass = top.cleanupDeepPass as Record<string, unknown>;
     const cleanupProps = (cleanupDeepPass.properties ?? {}) as Record<string, unknown>;

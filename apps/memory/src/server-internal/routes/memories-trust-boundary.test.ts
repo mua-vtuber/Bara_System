@@ -11,6 +11,7 @@
  * OllamaClient 가 테스트 안 loopback 서버(Ollama /api/chat 응답 형식)를 부른다. mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -32,6 +33,7 @@ import { buildMemoryApi } from "../../server.ts";
 import { createAuthGate, MCP_ADAPTER_ID_VAR } from "../auth-gate.ts";
 import { listMemoryEvidence } from "../shared-memory-write.ts";
 import { resolveRestWriter } from "./memories-shared.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const STANDARD_ID = "ai-standard";
 const FULL_ID = "discord-bot";
@@ -89,9 +91,10 @@ beforeEach(() => {
     new OllamaClient({ baseUrl: `http://127.0.0.1:${llmServer.port}`, model: "trust-boundary-fixture" }),
     store,
     embedder,
-    { minImportance: 0 },
+    { conflictScan: createTestConflictScan(store, embedder), minImportance: 0 },
   );
   inner = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
@@ -187,6 +190,8 @@ const SERVER_OWNED_CASES: ReadonlyArray<readonly [string, unknown]> = [
   ["sharedMemory", { assertionKind: "user_statement", revision: 50 }],
   ["extracted", 1],
   ["extractedTo", [1]],
+  // 2026-12-08 단계 B 설계 2.5 — 저장 종류(inputKind)도 서버가 쓰는 칸이다.
+  ["inputKind", "x"],
 ];
 
 describe("서버 관리 metadata 칸은 세 REST 저장 경로 모두 400", () => {

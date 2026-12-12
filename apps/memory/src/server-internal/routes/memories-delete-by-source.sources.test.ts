@@ -13,6 +13,7 @@
  *    그 원문만 부모로 가졌던 보관 노드도 지워진다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -32,8 +33,10 @@ import type { AssetCleanup } from "../../api-client-types.ts";
 const AUTHOR = "owner";
 const PLATFORM = "discord";
 const DISCORD_SOURCE = "discord-channel";
-/** 실제 builtin regex 양식이 원자를 만드는 문장. */
+/** 실제 builtin regex 양식이 원자를 만드는 문장. 조각은 문장 단위라 이 문장 전체가 원자 본문이 된다. */
 const REGEX_SENTENCE = "배포 알림은 앞으로 운영팀 채널로 보내기로 확정했다.";
+/** 조각을 만들지 않는 앞 문장을 더한 두 문장 메모 — 한 문장짜리 메모는 원문과 같아 조각을 만들지 않는다. */
+const REGEX_MEMO = `회의 메모를 정리했다. ${REGEX_SENTENCE}`;
 
 let embedder: Bgem3Embedder;
 beforeAll(async () => {
@@ -55,7 +58,7 @@ afterEach(() => {
 function makeHarness(): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
-  const app = buildMemoryApi({ store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
   const h = { app, db, store };
   harnesses.push(h);
   return h;
@@ -64,6 +67,7 @@ function makeHarness(): Harness {
 /** Discord 봇이 보내는 모양 그대로(messageId·channelId·source 칸, regex 켬) 저장한다. */
 async function saveDiscord(h: Harness, content: string, messageId: string) {
   const saved = await saveTextInput(h.store, {
+    aiRecordsDecompose: false,
     content, source: PLATFORM, author: AUTHOR, force: true,
     extraMetadata: { messageId, channelId: "channel-1", source: DISCORD_SOURCE },
     regexL0: new RegexL0Extractor({ patternPaths: [], boosterPaths: [], userRepo: undefined, langs: ["ko"] }),
@@ -136,9 +140,9 @@ const ascending = (ids: readonly number[]) => [...ids].sort((a, b) => a - b);
 describe("H1 — 같은 본문을 보낸 두 메시지", () => {
   test("M1 삭제 뒤 노드는 남고 검색되며, M2 삭제 뒤 노드와 regex 원자가 지워지고 검색 0건", async () => {
     const h = makeHarness();
-    const first = await saveDiscord(h, REGEX_SENTENCE, "msg-h1-a");
+    const first = await saveDiscord(h, REGEX_MEMO, "msg-h1-a");
     expect(first.regexAtoms.length).toBeGreaterThan(0);
-    const second = await saveDiscord(h, REGEX_SENTENCE, "msg-h1-b");
+    const second = await saveDiscord(h, REGEX_MEMO, "msg-h1-b");
     expect(second).toMatchObject({ origin: first.origin, reused: true });
     expect(sourceKeys(h.db, first.origin)).toEqual([messageKey("msg-h1-a"), messageKey("msg-h1-b")]);
 
@@ -169,8 +173,8 @@ describe("H1 — 같은 본문을 보낸 두 메시지", () => {
 
   test("두 원문이 공유한 regex 원자도 두 메시지가 모두 지워질 때 지워지고 검색 0건", async () => {
     const h = makeHarness();
-    const a = await saveDiscord(h, REGEX_SENTENCE, "msg-atom-a");
-    const b = await saveDiscord(h, `회의 결론으로 ${REGEX_SENTENCE}`, "msg-atom-b");
+    const a = await saveDiscord(h, REGEX_MEMO, "msg-atom-a");
+    const b = await saveDiscord(h, `회의 결론을 적는다. ${REGEX_SENTENCE}`, "msg-atom-b");
     const shared = a.regexAtoms.filter((id) => b.regexAtoms.includes(id));
     expect(shared.length).toBeGreaterThan(0);
     const sharedContents = (await h.store.getNodesByIds(shared)).map((node) => node.content);
@@ -228,7 +232,7 @@ describe("H1 — 같은 본문을 보낸 두 메시지", () => {
 describe("보관표 정리 (설계 5.5)", () => {
   test("휴지통으로 옮긴 원문의 메시지를 지우면 원문과 archived_lineage 로 이어진 파생까지 영구 삭제된다", async () => {
     const h = makeHarness();
-    const discord = await saveDiscord(h, REGEX_SENTENCE, "msg-archived");
+    const discord = await saveDiscord(h, REGEX_MEMO, "msg-archived");
     expect(await trash(h, discord.origin)).toEqual(ascending(discord.regexAtoms));
     expect(archivedIds(h.db)).toEqual(ascending([discord.origin, ...discord.regexAtoms]));
     // 원문의 메시지 행은 보관 출처 표로 옮겨지고, 행 없는 파생은 그 순간의 계보 부모를 기록한다(설계 5.4).
@@ -267,7 +271,7 @@ describe("보관표 정리 (설계 5.5)", () => {
 
   test("살아 있는 원문이 메시지 삭제로 지워지면, 그 원문만 부모로 두고 휴지통에 있던 파생도 지워진다", async () => {
     const h = makeHarness();
-    const discord = await saveDiscord(h, REGEX_SENTENCE, "msg-live-origin");
+    const discord = await saveDiscord(h, REGEX_MEMO, "msg-live-origin");
     const [trashedAtom, ...liveAtoms] = discord.regexAtoms;
     expect(await trash(h, trashedAtom!)).toEqual([]);
     expect(archivedSourceKeys(h.db, trashedAtom!)).toEqual([archivedLineageKeyOf(discord.origin)]);

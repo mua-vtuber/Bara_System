@@ -3,6 +3,7 @@
  *
  * 실 SQLite(:memory:) + 실 저장소 + 실 Hono 앱. 모델은 부르지 않는다(노드·기록을 SQL/저장소로 직접 준비).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -34,8 +35,8 @@ beforeEach(() => {
   store = new SqliteMemoryStore(db, embedder);
   const eventBus = new EventBus(new EventRepository(db));
   graphChanged = 0;
-  eventBus.subscribe("test", (record) => { if (record.type === EVENT_TYPES.GRAPH_CHANGED) graphChanged += 1; });
-  deps = { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), eventBus };
+  eventBus.subscribe("test", (record) => { if (record.type === EVENT_TYPES.GRAPH_CHANGED) graphChanged += 1; }, () => {});
+  deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), eventBus };
   app = new Hono();
   registerScheduleVisibilityRoutes(app, deps);
   records = new EntityRegisterRecordsRepository(db);

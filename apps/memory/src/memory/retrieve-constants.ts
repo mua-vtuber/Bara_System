@@ -50,13 +50,14 @@ export const DEFAULT_IMAGE_VEC_K = 20;
 // 조각 합집합으로 라우팅) 임계라는 의미 자체가 사라졌으므로 제거했다. 값을 조각 크기
 // 로만 남기면 상수가 두 군데에 생기므로 질의 모듈 쪽 하나로 모은다.
 
-/** 프로젝트·사람 엔티티 검색 채널 후보 한도(글자+의미 각각 / 1.2 T8). */
-export const DEFAULT_PROJECT_FTS_LIMIT = 10;
-export const DEFAULT_PROJECT_VECTOR_K = 10;
+/**
+ * 사람 엔티티 검색 채널 후보 한도(글자+의미 각각 / 1.2 T8). 프로젝트 통로의 한도
+ * 두 개는 작업 D1d 에서 통로와 함께 없앴다.
+ */
 export const DEFAULT_PERSON_FTS_LIMIT = 10;
 export const DEFAULT_PERSON_VECTOR_K = 10;
-/** 한 엔티티(프로젝트·사람) → 연결 자산 글 합류 한도. */
-export const DEFAULT_PROJECT_NODE_LIMIT = 20;
+/** 매칭된 사람들 → 연결 자산 글 합류 한도(작업 D1d 재수정 1 에서 옛 이름 DEFAULT_PROJECT_NODE_LIMIT 를 바꿈 — 프로젝트 통로가 없어져 사람 통로만 쓴다). */
+export const DEFAULT_PERSON_NODE_LIMIT = 20;
 
 /** BFS depth limit for graph expansion. */
 export const DEFAULT_GRAPH_MAX_HOPS = 2;

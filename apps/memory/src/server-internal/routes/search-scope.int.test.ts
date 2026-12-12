@@ -5,6 +5,7 @@
  * MCP search_memory 와 같은 runSearchPipeline 을 쓰므로 해석 결과·오류 code·문구가 같아야
  * 한다. 실제 SQLite + 실제 bge-m3 + 실제 retriever(mock 없음).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -30,7 +31,7 @@ let app: Hono;
 beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: EMBEDDING_DIMENSIONS["bge-m3"] });
   store = new SqliteMemoryStore(db, embedder);
-  const deps: MemoryApiDeps = { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
+  const deps: MemoryApiDeps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
   app = new Hono({ strict: false });
   registerSearchRoutes(app, deps);
 });

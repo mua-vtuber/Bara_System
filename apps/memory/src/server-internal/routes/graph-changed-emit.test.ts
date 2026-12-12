@@ -12,6 +12,7 @@
  * 적재(append) 까지만 본다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -28,6 +29,11 @@ import { AssetStore } from "../../assets/asset-store.ts";
 import { getMemorySettings } from "../../settings/memory-settings.ts";
 import { EventBus, EVENT_TYPES } from "../event-bus.ts";
 import { EventRepository } from "../../db/store-internal/event-repository.ts";
+import { MEMORY_DEFAULTS } from "../../settings/memory-schema.ts";
+import type { MemorySettings } from "../../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 let embedder: Bgem3Embedder;
 
@@ -61,6 +67,7 @@ function makeHarnessWithBus(): Harness {
   const eventRepository = new EventRepository(db);
   const eventBus = new EventBus(eventRepository);
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,
@@ -78,7 +85,7 @@ function makeHarnessNoBus(): { app: Hono; db: Database } {
   const store = new SqliteMemoryStore(db, embedder);
   const retriever = new HybridRetriever(store, embedder);
   const assembler = new ContextAssembler();
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, getSettings: () => settings });
   return { app, db };
 }
 

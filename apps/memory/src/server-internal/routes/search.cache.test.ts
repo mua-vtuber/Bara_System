@@ -13,6 +13,7 @@
  * 카운터로 측정한다(가짜 구현체 아님 — 실제 메서드를 그대로 호출하며 횟수만 센다).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -20,6 +21,7 @@ import {
   beforeEach,
   describe,
   expect,
+  setSystemTime,
   test,
 } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -31,6 +33,17 @@ import { HybridRetriever } from "../../memory/retriever.ts";
 import { ContextAssembler } from "../../memory/context-assembler.ts";
 import { SearchCache } from "../../memory/search-cache.ts";
 import { buildMemoryApi } from "../../server.ts";
+
+/**
+ * 검색 점수 비교 시험의 시계(D2). D2 부터 최근성은 실제 시각으로 계산되고 검색은 돌려준 글의 접근 시각을
+ * 다시 쓰므로, 행의 접근 시각만 고정해서는 두 번째 검색에서 값이 바뀐다. 그래서 두 검색이 같은 점수여야
+ * 하는 시험은 시계를 모든 저장 시각보다 앞선 이 시각에 멈춘다 — 최근성 1, 유효 중요도 감쇠 0 으로
+ * 시각 항이 고정되고, 검색이 다시 쓰는 접근 시각도 이 값이다. 시계는 파일 단위 afterEach 가 되돌린다.
+ */
+const CLOCK_BEFORE_WRITES = new Date("2000-01-01T00:00:00Z");
+afterEach(() => {
+  setSystemTime();
+});
 
 let embedder: Bgem3Embedder;
 
@@ -68,7 +81,7 @@ function makeHarness(): Harness {
   }) as typeof retriever.retrieveWithStats;
   const assembler = new ContextAssembler();
   const searchCache = new SearchCache();
-  const app = buildMemoryApi({ store, retriever, assembler, searchCache });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler, searchCache });
   return { app, db, store, searchCache, retrieveCalls: () => calls };
 }
 
@@ -218,6 +231,7 @@ describe("POST /search — R4 캐시 hit/miss/회귀 (6b T3)", () => {
   });
 
   test("회귀 0 — 캐시 경유 결과가 캐시 없는 직접 retrieve 결과와 동일", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     // touch 가 recency 를 흔드는 것을 막으려고 *별도 store* 에 같은 자산을 적재해
     // 캐시 없는 직접 retrieve 기준선을 만든다(같은 입력 → 같은 RRF 산출 검증).
     const db2 = openMemoryDatabase(":memory:", { embeddingDim: 1024 });

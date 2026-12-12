@@ -32,7 +32,9 @@ export type CleanupStageLlmKey =
   | "summary"
   | "person_link"
   | "lens_draft"
-  | "entity_register";
+  | "entity_register"
+  | "conflict_resolve"
+  | "memory_merge";
 
 /** 단계별 LLM 호출 한도 + 계약 버전. person_link 만 prefilterTopK 를 더 갖는다. */
 export interface CleanupStageLlmLimits {
@@ -138,6 +140,11 @@ export const CLEANUP_STAGE_LLM_LIMITS: Readonly<
   // 여유, 메모당 128 = 실측 76 의 여유분. 생각이 없는 모델에는 쓰지 않은 한도가 과금되지 않는다.
   // 지시문·답 형식을 고치면 stageVersion 을 올린다(전체 메모 1회 재처리 — 의도된 동작).
   entity_register: { maxOutputTokens: THINKING_RESERVE_TOKENS, outputTokensPerItem: 128, maxOutputTokensCap: 6144, stageVersion: 1 },
+  // 충돌 정리·중복 합치기(2026-12-08 단계 F 설계 5.6). 한도는 설계대로 entity_register 항목 값을 그대로 옮겨 적었다
+  // (쌍 하나의 답 = 결정·이유 한두 문장이라 entity_register 메모 하나의 답보다 작다 — 실측으로 따로 재면 이 두 항목만 고친다).
+  // 지시문·답 형식(conflict-merge-prompt.ts)을 고치면 stageVersion 을 올린다.
+  conflict_resolve: { maxOutputTokens: THINKING_RESERVE_TOKENS, outputTokensPerItem: 128, maxOutputTokensCap: 6144, stageVersion: 1 },
+  memory_merge: { maxOutputTokens: THINKING_RESERVE_TOKENS, outputTokensPerItem: 128, maxOutputTokensCap: 6144, stageVersion: 1 },
 };
 
 /**
@@ -159,6 +166,8 @@ const VALID_STAGE_KEYS: readonly CleanupStageLlmKey[] = [
   "person_link",
   "lens_draft",
   "entity_register",
+  "conflict_resolve",
+  "memory_merge",
 ];
 
 /**

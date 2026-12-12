@@ -227,6 +227,14 @@ export function NodeRepoMetaMixin<
       nodeId: number,
       extractedTo: readonly number[],
     ): Promise<void> {
+      this.markNodeExtractedSync(nodeId, extractedTo);
+    }
+
+    /**
+     * markNodeExtracted 의 동기 본체 — 트랜잭션 동기 콜백 안에서 부른다(파생물 다시 만들기가 새 청크를 넣고 그 청크의
+     * 추출 결과를 같은 트랜잭션에 기록한다, 2026-12-08 단계 F 설계 3.4).
+     */
+    markNodeExtractedSync(nodeId: number, extractedTo: readonly number[]): void {
       this.db
         .query(
           `UPDATE knowledge_nodes

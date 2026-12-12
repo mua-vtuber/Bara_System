@@ -14,6 +14,10 @@
 
 import type { Database } from "bun:sqlite";
 import type { MemoryType, Polarity } from "../../memory/types.ts";
+import { originNodeSql } from "../../memory/derived-node.ts";
+import { originIdSql } from "../../memory/derived-origin.ts";
+import { inputKindSql, type InputKind } from "../../memory/input-kind.ts";
+import type { SharedMemoryStatus } from "../../memory/shared-memory-contract.ts";
 
 // ── polarity 한정 query 필터 (D7 / spec 5.5 / 1.1c T3) ────────────────────
 
@@ -346,7 +350,7 @@ export function selectNodeIdsNotPendingReview(db: Database): Set<number> {
   return new Set(rows.map((r) => r.id));
 }
 
-// ── 검색 시간 범위 hard filter (Phase 7 갈래 1 / Task 5) ──────────────────
+// ── 검색 시간 범위 hard filter (Phase 7 갈래 1 / Task 5, 기준 인자 2026-12-08 단계 E 6.1) ──
 
 /** 저장 구간 시작 칼럼 — 사건 시작 우선, 미상이면 등록 시각. */
 const RANGE_START_COLUMN = "COALESCE(event_at, created_at)";
@@ -355,60 +359,94 @@ const RANGE_START_COLUMN = "COALESCE(event_at, created_at)";
 const RANGE_END_COLUMN = "COALESCE(event_until, event_at, created_at)";
 
 /**
- * 후보 node_id 목록에서 저장 구간 [시작, 끝] 이 검색 구간 [since, until]
- * 닫힌 구간(양 끝 포함)과 겹치는 노드만 남긴 Set 을 반환한다.
+ * 날짜 범위가 무엇을 보고 맞는지(단계 E 설계 6.1, 판정 R52). 부르는 쪽이 반드시 고른다(기본값 없음 —
+ * 빠뜨리면 조용히 한쪽 뜻이 되기 때문이다).
+ *   - "event": 사건 범위 [시작, 끝] 이 검색 구간과 겹치면 맞다. 계산(집계) 경로가 쓴다 — 집계에는 관련도
+ *     판정이 없어서 넓히면 "지난주에 적은 3월 지출"이 "지난주 지출 합계"에 들어간다.
+ *   - "event_or_saved": 사건 범위가 겹치거나, 저장 날짜(created_at)가 검색 구간 안이면 맞다. 검색이 쓴다 —
+ *     어제 저장한 "다음 주 화요일 회의 장소" 메모가 "어제 메모해 둔 약속 장소" 에서 빠지지 않게 한다.
+ */
+export type DateMatchBasis = "event" | "event_or_saved";
+
+/** 검색(후보 거름·벡터 통과 집합·응답 appliedFilters)이 쓰는 기준. 세 곳이 이 값 하나를 읽는다. */
+export const SEARCH_DATE_MATCH_BASIS: DateMatchBasis = "event_or_saved";
+
+/** 계산(집계) 경로가 쓰는 기준. */
+export const COMPUTE_DATE_MATCH_BASIS: DateMatchBasis = "event";
+
+/** 사건 범위 겹침(닫힌 구간). 자리표시자 순서: until, since. */
+const EVENT_RANGE_OVERLAP_SQL =
+  `(date(${RANGE_START_COLUMN}) < date(?, '+1 day') AND date(${RANGE_END_COLUMN}) >= date(?))`;
+
+/** 저장 날짜가 검색 구간 안. 자리표시자 순서: until, since(사건 쪽과 같은 순서라 값 배열을 같이 쓴다). */
+const SAVED_DATE_IN_RANGE_SQL =
+  `(date(created_at) < date(?, '+1 day') AND date(created_at) >= date(?))`;
+
+/**
+ * 날짜 범위 맞음 조건 SQL 의 유일한 출처. 돌려준 조각의 자리표시자 값은 dateRangeMatchParams 가 만든다.
  *
- * since·until 은 ISO 날짜(YYYY-MM-DD, eventDateRange 산출). 저장 시작·끝은
- * 시각 포함(YYYY-MM-DDT<HH>:<MM>)일 수 있고 created_at 은 시각까지 담는다.
- * 검색 범위가 날짜 단위라 양쪽을 date() 로 날짜만 절삭해 비교한다(시각은
- * 표시·정렬용으로만 살린다).
+ * 겹침 판정(닫힌 구간): date(시작) < date(until, '+1 day') AND date(끝) >= date(since). until 의 '+1 day' 는
+ * until 당일을 포함하기 위한 상한 보정이다. since·until 은 ISO 날짜(YYYY-MM-DD, eventDateRange 산출)이고,
+ * 저장 값은 시각을 담을 수 있어 양쪽을 date() 로 날짜만 잘라 비교한다. 저장 시각(created_at)은 설정 시간대
+ * 벽시계 글자라 date() 가 곧 설정 시간대 날짜다.
  *
- * 겹침 판정(닫힌 구간):
- *   date(시작) < date(until, '+1 day')   AND   date(끝) >= date(since)
- * until 의 '+1 day' 는 until 당일을 포함하기 위한 상한 보정이다.
- *
- * 순간 일정(event_until NULL): 끝=시작 → [시작,시작] 한 점. 한 점 검색을 쓰던
- * 때와 결과가 같다(회귀 0). 구간 일정만 시작·끝 사이 중간 날짜 검색에 걸린다.
- *
- * NULL 처리: event_at·event_until·created_at 이 모두 비면 COALESCE 가 NULL 이라
- * 비교 false → 자연 제외. 운영상 created_at 은 NOT NULL 이라 정상 노드는 항상
- * 비교 대상이 된다.
+ * 순간 일정(event_until NULL): 끝=시작 → 한 점. event_at·event_until·created_at 이 모두 비면 비교가 false 라
+ * 자연히 빠진다(운영상 created_at 은 NOT NULL).
+ */
+export function dateRangeMatchSql(basis: DateMatchBasis): string {
+  switch (basis) {
+    case "event":
+      return EVENT_RANGE_OVERLAP_SQL;
+    case "event_or_saved":
+      return `(${EVENT_RANGE_OVERLAP_SQL} OR ${SAVED_DATE_IN_RANGE_SQL})`;
+  }
+}
+
+/** dateRangeMatchSql(basis) 의 자리표시자 값(순서대로). */
+function dateRangeMatchParams(basis: DateMatchBasis, since: string, until: string): string[] {
+  switch (basis) {
+    case "event":
+      return [until, since];
+    case "event_or_saved":
+      return [until, since, until, since];
+  }
+}
+
+/**
+ * 후보 node_id 목록에서 날짜 범위에 맞는 노드만 남긴 Set(검색 후보 축소). 맞음 조건은 dateRangeMatchSql(basis).
  *
  * graceful: 후보 중 범위 일치 0개면 빈 Set(에러 아님 — 정직한 빈 상태).
- * 결정적 연산 — LLM 호출 0. 단일 SQL 조회(IN + 구간 겹침 비교).
+ * 결정적 연산 — LLM 호출 0. 단일 SQL 조회(IN + 맞음 조건).
  */
 export function filterNodeIdsByDateRange(
   db: Database,
   nodeIds: readonly number[],
   since: string,
   until: string,
+  basis: DateMatchBasis,
 ): Set<number> {
   if (nodeIds.length === 0) return new Set();
   const placeholders = nodeIds.map(() => "?").join(",");
-  const startCol = RANGE_START_COLUMN;
-  const endCol = RANGE_END_COLUMN;
   const rows = db
     // dynamic SQL: placeholder count varies, keep prepare()
     .prepare(
       `SELECT id FROM knowledge_nodes
          WHERE id IN (${placeholders})
-           AND date(${startCol}) < date(?, '+1 day')
-           AND date(${endCol}) >= date(?)`,
+           AND ${dateRangeMatchSql(basis)}`,
     )
-    .all(...nodeIds, until, since) as Array<{ id: number }>;
+    .all(...nodeIds, ...dateRangeMatchParams(basis, since, until)) as Array<{ id: number }>;
   return new Set(rows.map((r) => r.id));
 }
 
 /**
- * 저장 구간 [시작, 끝] 이 검색 구간 [since, until] 닫힌 구간과 겹치는 글
- * node_id 를 *후보 없이 전 노드에서 직접* 선별해 Set 으로 반환한다(활용 단계5
- * T2 / compute-path D3). filterNodeIdsByDateRange 의 *출발 집합* 짝 — 그
- * 함수가 후보 Set 을 받아 *축소* 한다면, 여기는 칸이 날짜 하나뿐일 때
- * 후보 자체를 만든다(계산 경로 D3 "기간·장소·프로젝트 중 첫 칸이 출발 집합").
+ * 날짜 범위에 맞는 글 node_id 를 *후보 없이 전 노드에서 직접* 선별해 Set 으로 반환한다(활용 단계5
+ * T2 / compute-path D3). filterNodeIdsByDateRange 의 *출발 집합* 짝 — 그 함수가 후보 Set 을 받아
+ * *축소* 한다면, 여기는 칸이 날짜 하나뿐일 때 후보 자체를 만든다(계산 경로 D3 "기간·장소·프로젝트 중
+ * 첫 칸이 출발 집합").
  *
- * 같은 겹침 판정·같은 RANGE 칼럼을 쓰므로 filterNodeIdsByDateRange 와 결과가
- * 일관된다 — 차이는 IN(후보) 절이 없다는 것뿐이다. 집계 폭주 가드로 limit 을
- * 받는다(가장 최근 글부터). limit 0 이하면 빈 Set.
+ * 같은 맞음 조건(dateRangeMatchSql)을 쓰므로 같은 basis 의 filterNodeIdsByDateRange 와 결과가 일관된다 —
+ * 차이는 IN(후보) 절이 없다는 것뿐이다. 집계 폭주 가드로 limit 을 받는다(가장 최근 글부터 — 정렬은 사건
+ * 시작 우선 그대로). limit 0 이하면 빈 Set.
  *
  * graceful: 범위 일치 0개면 빈 Set(에러 아님 — 정직한 빈 상태). 결정적·LLM 0.
  * knowledge_nodes 테이블 누락은 SQLite 구체 에러를 전파(빈 Set 위장 안 함).
@@ -418,26 +456,24 @@ export function selectNodeIdsByDateRange(
   since: string,
   until: string,
   limit: number,
+  basis: DateMatchBasis,
 ): Set<number> {
   if (limit <= 0) return new Set();
-  const startCol = RANGE_START_COLUMN;
-  const endCol = RANGE_END_COLUMN;
   const rows = db
     .query(
       `SELECT id FROM knowledge_nodes
-         WHERE date(${startCol}) < date(?, '+1 day')
-           AND date(${endCol}) >= date(?)
-         ORDER BY ${startCol} DESC, id DESC
+         WHERE ${dateRangeMatchSql(basis)}
+         ORDER BY ${RANGE_START_COLUMN} DESC, id DESC
          LIMIT ?`,
     )
-    .all(until, since, limit) as Array<{ id: number }>;
+    .all(...dateRangeMatchParams(basis, since, until), limit) as Array<{ id: number }>;
   return new Set(rows.map((r) => r.id));
 }
 
 /**
- * 저장 구간이 [since, until] 닫힌 구간과 겹치는 글 node_id 를 후보 없이 전 노드에서
- * *상한 없이* 선별한 Set(T4 벡터 채널 필터 pushdown). filterNodeIdsByDateRange 의
- * 전역 변형 짝 — 겹침 판정·RANGE 칼럼은 글자 그대로 같고 `id IN (후보)` 절만 없다.
+ * 날짜 범위에 맞는 글 node_id 를 후보 없이 전 노드에서 *상한 없이* 선별한 Set(T4 벡터 채널 필터 pushdown).
+ * filterNodeIdsByDateRange 의 전역 변형 짝 — 맞음 조건은 같은 dateRangeMatchSql(basis) 이고 `id IN (후보)`
+ * 절만 없다.
  *
  * 옆에 있는 selectNodeIdsByDateRange 와 다른 점은 **limit 이 없다** 는 것 하나다.
  * 그쪽은 계산 경로(compute-path D3)의 *출발 집합* 이라 "가장 최근 글부터 N개"로
@@ -454,17 +490,45 @@ export function selectAllNodeIdsByDateRange(
   db: Database,
   since: string,
   until: string,
+  basis: DateMatchBasis,
 ): Set<number> {
-  const startCol = RANGE_START_COLUMN;
-  const endCol = RANGE_END_COLUMN;
   const rows = db
     .query(
       `SELECT id FROM knowledge_nodes
-         WHERE date(${startCol}) < date(?, '+1 day')
-           AND date(${endCol}) >= date(?)`,
+         WHERE ${dateRangeMatchSql(basis)}`,
     )
-    .all(until, since) as Array<{ id: number }>;
+    .all(...dateRangeMatchParams(basis, since, until)) as Array<{ id: number }>;
   return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * 주어진 id 가운데 사건 범위는 검색 구간과 안 겹치고 저장 날짜로만 맞은 id(단계 E 설계 6.1). 검색 응답의
+ * appliedFilters.dateRange.savedOnlyIds 가 쓴다 — 넓힌 조건 때문에 든 줄을 호출자가 알아볼 수 있게 한다.
+ * 결과 순서는 받은 id 순서. SQL 한 번(IN + 두 조건).
+ */
+export function selectNodeIdsSavedOnlyInRange(
+  db: Database,
+  nodeIds: readonly number[],
+  since: string,
+  until: string,
+): number[] {
+  if (nodeIds.length === 0) return [];
+  const placeholders = nodeIds.map(() => "?").join(",");
+  const rows = db
+    // dynamic SQL: placeholder count varies, keep prepare()
+    .prepare(
+      `SELECT id FROM knowledge_nodes
+         WHERE id IN (${placeholders})
+           AND ${dateRangeMatchSql("event_or_saved")}
+           AND NOT ${dateRangeMatchSql("event")}`,
+    )
+    .all(
+      ...nodeIds,
+      ...dateRangeMatchParams("event_or_saved", since, until),
+      ...dateRangeMatchParams("event", since, until),
+    ) as Array<{ id: number }>;
+  const matched = new Set(rows.map((r) => r.id));
+  return nodeIds.filter((id) => matched.has(id));
 }
 
 // ── memory_type 한정 query 필터 (1.2 / 1.1c filter 가족 정합) ──────────────
@@ -516,5 +580,45 @@ export function selectNodeIdsByMemoryType(
   const rows = db
     .query("SELECT id FROM knowledge_nodes WHERE memory_type = ?")
     .all(memoryType) as Array<{ id: number }>;
+  return new Set(rows.map((r) => r.id));
+}
+
+// ── 종류(inputKind)·상태(status) 한정 필터 (2026-12-08 단계 E 설계 5.2·5.3) ──
+
+/**
+ * 원본의 inputKind 가 목록에 드는 노드 id 를 전 노드에서 고른다(원본 자신과 그 파생물 전부).
+ *
+ * 파생물(청크·추출 문장·정규식 조각·이미지 설명)은 inputKind 를 물려받지 않으므로(B3) 계보를 걸어
+ * 원본을 찾아(originIdSql) 그 원본의 값으로 판정한다. 원본이 자기 자신이면 걷지 않는다. 값이 없는
+ * 옛 데이터와 원본을 못 찾은 파생물은 어느 종류에도 들지 않는다 — 조용히 general 등으로 보지 않는다.
+ * 결정적 연산·LLM 0. 목록은 json_each 로 묶어 넘겨 SQL 이 종류 수와 무관하게 한 벌이다.
+ */
+const ORIGIN_INPUT_KIND_SQL = `SELECT n.id FROM knowledge_nodes n
+  WHERE (SELECT ${inputKindSql("o")} FROM knowledge_nodes o
+          WHERE o.id = CASE WHEN ${originNodeSql("n")} THEN n.id ELSE ${originIdSql("n")} END)
+        IN (SELECT value FROM json_each(?))`;
+
+export function selectNodeIdsByOriginInputKind(
+  db: Database,
+  kinds: readonly InputKind[],
+): Set<number> {
+  if (kinds.length === 0) return new Set();
+  const rows = db.query(ORIGIN_INPUT_KIND_SQL).all(JSON.stringify(kinds)) as Array<{ id: number }>;
+  return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * 맞은 노드 자신의 공유 기억 상태가 목록에 드는 노드 id. 상태 칸이 없는 행은 active 로 본다
+ * (readSharedMemory 의 기본값과 같은 규칙). 파생물도 자기 값으로 판정한다(원본 값을 빌리지 않는다).
+ */
+const NODE_STATUS_SQL = `SELECT id FROM knowledge_nodes
+  WHERE COALESCE(metadata_json ->> '$.sharedMemory.status', 'active') IN (SELECT value FROM json_each(?))`;
+
+export function selectNodeIdsByStatus(
+  db: Database,
+  statuses: readonly SharedMemoryStatus[],
+): Set<number> {
+  if (statuses.length === 0) return new Set();
+  const rows = db.query(NODE_STATUS_SQL).all(JSON.stringify(statuses)) as Array<{ id: number }>;
   return new Set(rows.map((r) => r.id));
 }

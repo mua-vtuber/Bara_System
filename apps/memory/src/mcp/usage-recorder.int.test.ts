@@ -100,6 +100,25 @@ describe("McpUsageRecorder", () => {
     expect(rows()).toHaveLength(1);
   });
 
+  test("시간·결과 건수는 한 줄에 쌓이고 최댓값은 가장 큰 값이며 건수 없는 호출은 잰 호출 수에 안 든다 (H1)", () => {
+    const base = { client: "claude-code", kind: "tool", name: "search_memory", outcome: "ok" } as const;
+    recorder.record({ ...base, durationMs: 40, resultCount: 0 });
+    recorder.record({ ...base, durationMs: 100, resultCount: 5 });
+    recorder.record({ ...base, durationMs: 10, resultCount: 3 });
+    recorder.record({ ...base }); // 시간도 건수도 안 잼
+    expect(db.query("SELECT calls, timed_calls, duration_ms_sum, duration_ms_max, result_measured_calls, result_rows_sum, empty_result_calls FROM mcp_tool_usage_daily").all())
+      .toEqual([{ calls: 4, timed_calls: 3, duration_ms_sum: 150, duration_ms_max: 100, result_measured_calls: 3, result_rows_sum: 8, empty_result_calls: 1 }]);
+  });
+
+  test("오류 코드는 오류 표에 날짜·클라이언트·도구·코드별로 쌓인다 (H1)", () => {
+    const base = { client: "claude-code", kind: "tool", name: "get_memory", outcome: "error" } as const;
+    recorder.record({ ...base, errorCode: "NOT_FOUND" });
+    recorder.record({ ...base, errorCode: "NOT_FOUND" });
+    recorder.record({ ...base, errorCode: "THROWN" });
+    expect(db.query("SELECT name, code, calls FROM mcp_tool_error_daily ORDER BY code").all())
+      .toEqual([{ name: "get_memory", code: "NOT_FOUND", calls: 2 }, { name: "get_memory", code: "THROWN", calls: 1 }]);
+  });
+
   test("health().since 는 생성 시각 문자열이다", () => {
     expect(recorder.health().since).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
   });

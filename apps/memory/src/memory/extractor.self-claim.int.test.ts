@@ -1,15 +1,17 @@
 /**
  * extractor.self-claim.int.test.ts — 추출 자식이 붙는 곳과 자기 주장 규칙(WP-B1-20T T3, 설계 6.2·3.6.1·5.9).
  *
- * 실제 SQLite(:memory:) + 실제 bge-m3 + 실제 MemoryExtractor·ConflictChecker·OllamaClient. LLM 은 테스트 안
+ * 실제 SQLite(:memory:) + 실제 bge-m3 + 실제 MemoryExtractor·저장 뒤 충돌 검사 대기열(판정은 실제 로컬 Ollama)·OllamaClient.
+ * 추출 LLM 은 테스트 안
  * 루프백 서버(test-utils/prompt-ollama-chat-server.ts)가 원문마다 정해 둔 항목을 돌려준다. 백필은 실제
  * startBackfillScheduler 주기(tickNow)로 돈다.
  *
  *  - storeExtraction 은 lineage 도 childSource 도 없으면(또는 둘 다면) 아무것도 쓰지 않고 멈춘다.
  *  - 여러 항목: 원문과 다른 항목은 자식(계보 엣지 → 원문), 원문과 같은 항목은 자기 주장(자식·엣지·언급·출처
  *    그대로, selfClaimNodeIds). 원문과 거의 같은 항목(유사 흡수 대상이 원문)도 자기 주장이다.
- *  - 자식은 자기 원문과, 자기 주장인 원문은 자기 자식과 충돌 후보로 이어지지 않는다.
- *  - 한 문장 원문의 백필: 자기 엣지 없이 원문이 다른 AI 의 반대 주장과 충돌 후보가 된다(설계 5.9, 9절 위험 3).
+ *  - 자식은 자기 원문과, 자기 주장인 원문은 자기 자식과 충돌 후보로 이어지지 않는다(작업 C-3c 부터 추출기는 새 노드를
+ *    대기열에 넣기만 하고, 대기열 drain() 뒤 엣지를 본다. 계보 제외로 판정에 닿지 않으므로 Ollama 유무와 무관하다).
+ *  - 한 문장 원문의 백필: 자기 엣지가 없고, 자기 주장 경로는 원문을 충돌 검사하지 않는다(단계 C 3.3).
  */
 
 import { TEST_EXTRACTION_BACKFILL_RETRY } from "../test-utils/backfill-retry.ts";
@@ -29,7 +31,9 @@ import {
   type PromptOllamaChatServer,
 } from "../test-utils/prompt-ollama-chat-server.ts";
 import { inputChildSource } from "../test-utils/extraction-placement.ts";
-import { ConflictChecker } from "./conflict-checker.ts";
+import type { ConflictScanQueue } from "./conflict-scan-queue.ts";
+import { createOllamaConflictJudge } from "../test-utils/conflict-judge-ollama.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 import { MemoryExtractor, originExtractionLineage, type ExtractInput } from "./extractor.ts";
 import { describeInputSource } from "./node-sources/source-ref.ts";
 import { listOpenConflicts } from "./open-conflicts.ts";
@@ -70,12 +74,14 @@ interface Harness {
   db: Database;
   store: SqliteMemoryStore;
   llm: PromptOllamaChatServer;
+  conflictScan: ConflictScanQueue;
   extractor: MemoryExtractor;
 }
 
 const harnesses: Harness[] = [];
-afterEach(() => {
+afterEach(async () => {
   for (const h of harnesses.splice(0)) {
+    await h.conflictScan.stop();
     h.llm.stop();
     h.db.close();
   }
@@ -85,11 +91,12 @@ function makeHarness(): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
   const llm = startPromptOllamaChatServer(REPLIES);
+  const conflictScan = createTestConflictScan(store, embedder, { judge: createOllamaConflictJudge() });
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder,
-    { conflictChecker: new ConflictChecker(store, { simLow: BGE_M3.conflictLow, simHigh: BGE_M3.conflictHigh }), duplicateSim: BGE_M3.dedupSim },
+    { conflictScan, duplicateSim: BGE_M3.dedupSim },
   );
-  const h = { db, store, llm, extractor };
+  const h = { db, store, llm, conflictScan, extractor };
   harnesses.push(h);
   return h;
 }
@@ -183,8 +190,10 @@ describe("자기 주장 규칙(설계 3.6.1)", () => {
     expect(sourceKeys(h.db, origin)).toEqual([describeInputSource({ source: "dashboard:manual", author: OWNER }).key]);
     expect(sourceKeys(h.db, child)).toEqual([]);
     // 자식은 자기 원문과, 자기 주장인 원문은 먼저 저장된 자기 자식과 충돌 후보로 이어지지 않는다.
+    // 새 자식 하나가 저장 뒤 충돌 검사 대기열에 들어가고(C-3c), 대기열을 비운 뒤에도 엣지가 없다.
+    expect(result.conflictScanQueued).toBe(1);
+    await h.conflictScan.drain();
     expect(edges(h.db, "contradicts")).toEqual([]);
-    expect(result.conflictsDetected).toBe(0);
     expect(readSharedMemory(JSON.parse(nodeState(h.db, child).metadata_json)).status).toBe("active");
   }, 60_000);
 
@@ -221,20 +230,21 @@ describe("자기 주장 규칙(설계 3.6.1)", () => {
 });
 
 describe("백필(설계 5.9) — 백필과 즉시 추출이 같은 규칙", () => {
-  test("한 문장 원문의 백필: 자기 엣지가 없고, 원문이 다른 AI 의 반대 주장과 충돌 후보가 된다", async () => {
+  test("한 문장 원문의 백필: 자기 엣지가 없고, 자기 주장 경로는 원문을 충돌 검사하지 않는다", async () => {
     const h = makeHarness();
     // Claude 가 남긴 반대 주장(백필 후보 종류가 아니다).
     const opposite = await addOrigin(h, OPPOSITE_CLAIM, "claude-code", "user_explicit");
     // Codex 가 남긴 한 문장 원문 — 아직 추출하지 않은 백필 후보.
     const origin = await addOrigin(h, BACKFILL_ORIGIN, "codex");
     const mentionsBefore = nodeState(h.db, origin).mention_count;
-    const scheduler = startBackfillScheduler(h.extractor, h.store, { intervalMs: 60_000, batchSize: 5, retry: TEST_EXTRACTION_BACKFILL_RETRY });
+    const scheduler = startBackfillScheduler(h.extractor, h.store, { aiRecordsDecompose: () => false, intervalMs: 60_000, batchSize: 5, retry: TEST_EXTRACTION_BACKFILL_RETRY });
     try {
       const summary = await scheduler.tickNow();
       expect(summary).toMatchObject({ candidatesFound: 1, processed: 1, storedNodes: 1, failures: 0 });
     } finally {
       await scheduler.stop();
     }
+    await h.conflictScan.drain();
 
     // 원문과 같은 항목은 자식이 되지 않고 원문에 흡수되지도 않는다 — 자기 엣지·언급 증가 없음.
     expect(llmExtractContents(h.db)).toEqual([BACKFILL_CHILD]);
@@ -244,12 +254,12 @@ describe("백필(설계 5.9) — 백필과 즉시 추출이 같은 규칙", () =
     expect(nodeState(h.db, origin).mention_count).toBe(mentionsBefore);
     expect(JSON.parse(nodeState(h.db, origin).metadata_json)).toMatchObject({ extracted: 1, extractedTo: [child] });
 
-    // 충돌 검사가 원문으로 돌았다 — 원문이 다른 AI 의 주장과 contradicts 로 이어지고 disputed 가 된다.
-    expect(edges(h.db, "contradicts")).toContainEqual({ source_id: origin, target_id: opposite });
-    expect(readSharedMemory(JSON.parse(nodeState(h.db, origin).metadata_json)).status).toBe("disputed");
+    // 단계 C 3.3 — 자기 주장 경로는 원문을 추출 항목 종류로 충돌 검사하지 않는다(원문 검사는 저장 때 원본 자기
+    // 종류로 한다, C-3). 그래서 백필은 원문을 다른 AI 의 반대 주장과 잇지 않고 원문은 active 그대로다.
+    expect(edges(h.db, "contradicts").some((edge) => edge.source_id === origin)).toBe(false);
+    expect(readSharedMemory(JSON.parse(nodeState(h.db, origin).metadata_json)).status).toBe("active");
     expect(readSharedMemory(JSON.parse(nodeState(h.db, opposite).metadata_json)).status).toBe("active");
-    // 원문에 붙은 충돌이 열린 충돌 읽기 경로에 그대로 보인다(설계 9절 위험 3).
-    expect(listOpenConflicts(h.db, [origin]).get(origin)).toContain(opposite);
+    expect(listOpenConflicts(h.db, [origin]).get(origin) ?? []).not.toContain(opposite);
     // 자식은 자기 원문과 충돌 후보로 이어지지 않는다.
     expect(edges(h.db, "contradicts").some((edge) =>
       (edge.source_id === child && edge.target_id === origin) || (edge.source_id === origin && edge.target_id === child)))
@@ -259,12 +269,13 @@ describe("백필(설계 5.9) — 백필과 즉시 추출이 같은 규칙", () =
   test("백필 자식은 자기 원문과 충돌 후보로 이어지지 않는다", async () => {
     const h = makeHarness();
     const origin = await addOrigin(h, MULTI_ORIGIN);
-    const scheduler = startBackfillScheduler(h.extractor, h.store, { intervalMs: 60_000, batchSize: 5, retry: TEST_EXTRACTION_BACKFILL_RETRY });
+    const scheduler = startBackfillScheduler(h.extractor, h.store, { aiRecordsDecompose: () => false, intervalMs: 60_000, batchSize: 5, retry: TEST_EXTRACTION_BACKFILL_RETRY });
     try {
       expect(await scheduler.tickNow()).toMatchObject({ processed: 1, storedNodes: 1, failures: 0 });
     } finally {
       await scheduler.stop();
     }
+    await h.conflictScan.drain();
     const [childContent] = llmExtractContents(h.db);
     expect(childContent).toBe(MULTI_CHILD);
     expect(edges(h.db, "contradicts")).toEqual([]);

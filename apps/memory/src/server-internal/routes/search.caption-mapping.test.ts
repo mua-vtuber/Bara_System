@@ -20,6 +20,7 @@
  * parent_of 엣지는 store.addImageCaption 이 만든다(addImageCaption JSDoc).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -27,6 +28,7 @@ import {
   beforeEach,
   describe,
   expect,
+  setSystemTime,
   test,
 } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -37,6 +39,17 @@ import { SqliteMemoryStore } from "../../db/store.ts";
 import { HybridRetriever } from "../../memory/retriever.ts";
 import { ContextAssembler } from "../../memory/context-assembler.ts";
 import { buildMemoryApi } from "../../server.ts";
+
+/**
+ * 검색 점수 비교 시험의 시계(D2). D2 부터 최근성은 실제 시각으로 계산되고 검색은 돌려준 글의 접근 시각을
+ * 다시 쓰므로, 행의 접근 시각만 고정해서는 두 번째 검색에서 값이 바뀐다. 그래서 두 검색이 같은 점수여야
+ * 하는 시험은 시계를 모든 저장 시각보다 앞선 이 시각에 멈춘다 — 최근성 1, 유효 중요도 감쇠 0 으로
+ * 시각 항이 고정되고, 검색이 다시 쓰는 접근 시각도 이 값이다. 시계는 파일 단위 afterEach 가 되돌린다.
+ */
+const CLOCK_BEFORE_WRITES = new Date("2000-01-01T00:00:00Z");
+afterEach(() => {
+  setSystemTime();
+});
 
 let embedder: Bgem3Embedder;
 
@@ -59,7 +72,7 @@ function makeHarness(): Harness {
   const assembler = new ContextAssembler();
   // reranker 미주입 — 라우트가 리랭커 단계를 건너뛰어 RRF 순서·점수가 그대로다.
   // 이 테스트는 캡션 치환 후처리만 보므로 리랭커 없는 통로가 적합(코어 불변 단언).
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
   return { app, db, store };
 }
 
@@ -175,6 +188,7 @@ describe("POST /search — 11e G2-2 캡션 → 부모 이미지 치환 매핑", 
   });
 
   test("점수 승계 — 두 경로 중 높은 점수를 부모 이미지가 받는다", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     // image_asset content 와 캡션을 둘 다 검색어와 매칭. retriever 가 두 노드에
     // 각각 RRF 점수를 매기고, 치환·dedup 후 부모 이미지는 둘 중 *높은* 점수를 받는다.
     const sha = "c".repeat(64);
@@ -236,6 +250,7 @@ describe("POST /search — 11e G2-2 캡션 → 부모 이미지 치환 매핑", 
   });
 
   test("캡션 0건 일반 글 검색 — 치환 단계 전후 결과 불변(회귀 0)", async () => {
+    setSystemTime(CLOCK_BEFORE_WRITES); // D2: 두 검색의 시각 항을 고정한다(위 CLOCK_BEFORE_WRITES 설명)
     // 이미지·캡션 노드가 전혀 없는 순수 글 코퍼스. 치환 단계는 image_caption·
     // image_asset 항목이 0건이라 모든 항목을 그대로 통과시켜야 한다(byte 동일).
     await h.store.addNode({ content: "오늘 회의록 요약입니다" });

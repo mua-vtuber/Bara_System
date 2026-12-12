@@ -384,7 +384,8 @@ describe("runMetadataInferCycle — 값 출처 검증(본문 짐작 값 차단)"
 
   test("(V2) 시각 — 실제 값이 LLM 입력에 실리고, 날짜 아닌 짐작 값은 버리고 복사 값만 남긴다", async () => {
     const n1 = await addMemo("회의 시작", "alice", "2026-06-01 10:00:00");
-    db.prepare("UPDATE knowledge_nodes SET event_at = ? WHERE id = ?").run(EVENT_AT, n1);
+    // 사람이 직접 넣은 시각(출처 direct)만 근거가 된다(F2d) — 실제 기록 경로로 넣는다.
+    expect(await store.setEventAt(n1, EVENT_AT, "direct")).toBe(true);
     const n2 = await addMemo("저장 후 재시작해야 적용된다", "alice", "2026-06-01 10:10:00");
     const n3 = await addMemo("회의 안건 정리", "alice", "2026-06-01 10:20:00");
 
@@ -465,7 +466,7 @@ describe("runMetadataInferCycle — 값 출처 검증(본문 짐작 값 차단)"
 
   test("(V7) 시각 — 같은 순간이면 표기가 달라도 인정, 세션에 없는 날짜·이미 채워진 대상은 버림", async () => {
     const n1 = await addMemo("콘서트 갔다", "alice", "2026-06-01 10:00:00");
-    db.prepare("UPDATE knowledge_nodes SET event_at = ? WHERE id = ?").run("2026-05-30T19:00:00", n1);
+    expect(await store.setEventAt(n1, "2026-05-30T19:00:00", "direct")).toBe(true);
     const n2 = await addMemo("앵콜 최고", "alice", "2026-06-01 10:10:00");
     const n3 = await addMemo("굿즈 샀다", "alice", "2026-06-01 10:12:00");
 

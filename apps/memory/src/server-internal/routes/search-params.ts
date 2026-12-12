@@ -114,30 +114,58 @@ export function parseImageSearch(raw: unknown): boolean {
 /** ISO 날짜(YYYY-MM-DD) 양식 검사 — 명시 since/until 파라미터 방어용. */
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
+/** 날짜 범위가 어디서 왔는지: 호출 인자(since/until)인지, 질의의 날짜 말을 읽은 것인지. */
+export type DateRangeSource = "arguments" | "query";
+
 /**
  * 검색 시간 범위 해석(Phase 7 갈래 1 / Task 5). 우선순위:
- *   1. 명시 파라미터 body.since/until 이 둘 다 유효 ISO 날짜면 그대로 사용.
- *   2. 아니면 검색어 query 에서 eventDateRange(query, now) 로 닫힌 시간 표현 자동 추출.
- *   3. 둘 다 없으면 undefined — 필터 미적용(전 후보 통과 / 회귀 0).
+ *   1. 명시 파라미터 body.since/until 이 둘 다 유효 ISO 날짜면 그대로 사용(source "arguments").
+ *   2. 아니고 opts.autoDateRange 가 true 면 검색어 query 에서 eventDateRange(query, now) 로 닫힌 시간
+ *      표현 자동 추출(source "query").
+ *   3. 둘 다 없거나 autoDateRange 가 false 면 undefined — 필터 미적용(전 후보 통과 / 회귀 0).
  *
  * 명시 파라미터는 "딱 이 범위" 라는 호출자 의도라 query 자동 추출보다 우선한다.
  * 한쪽만 유효한 절반 입력은 닫힌 구간이 아니므로 명시 통로를 건너뛰고 자동 추출로
  * 넘어간다(에러 아님 — query 에 시간 표현이 있으면 거기서 잡힌다 / 정직한 graceful).
- * now 는 호출 시점 현재 시각(상대 표현 "지난주" 의 기준점).
+ * autoDateRange:false 면 그 자동 추출을 끈다 — 질의의 날짜 말이 검색어이지 거름 조건이 아닐 때
+ * (예: "3월 회의록" 이라는 제목을 찾는데 3월 사건 글로만 좁혀지는 것을 막는다). 명시 since/until 은
+ * 그대로 적용된다. now 는 호출 시점 현재 시각(상대 표현 "지난주" 의 기준점).
  */
 export function resolveDateRange(
   rawSince: unknown,
   rawUntil: unknown,
   query: string,
   now: Date,
-): EventDateRange | undefined {
+  opts: { autoDateRange: boolean },
+): { range: EventDateRange; source: DateRangeSource } | undefined {
   if (
     typeof rawSince === "string" &&
     ISO_DATE.test(rawSince) &&
     typeof rawUntil === "string" &&
     ISO_DATE.test(rawUntil)
   ) {
-    return { since: rawSince, until: rawUntil };
+    return { range: { since: rawSince, until: rawUntil }, source: "arguments" };
   }
-  return eventDateRange(query, now) ?? undefined;
+  if (!opts.autoDateRange) return undefined;
+  const fromQuery = eventDateRange(query, now);
+  return fromQuery === null ? undefined : { range: fromQuery, source: "query" };
+}
+
+/**
+ * 허용 값 목록 인자(inputKind·status) 파싱. 배열이고 원소가 전부 허용 값이며 1개 이상이면 중복을
+ * 뺀 목록, 부재(undefined)면 undefined(필터 미적용), 그 밖(비배열·빈 배열·모르는 값)은 null — 호출자가
+ * 입력 오류로 되돌린다. 오타가 조용히 "필터 미적용"이 되면 호출자가 필터가 걸린 줄 알기 때문이다.
+ */
+export function parseEnumList<T extends string>(
+  raw: unknown,
+  allowed: readonly T[],
+): readonly T[] | undefined | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const out: T[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !(allowed as readonly string[]).includes(item)) return null;
+    if (!out.includes(item as T)) out.push(item as T);
+  }
+  return out;
 }

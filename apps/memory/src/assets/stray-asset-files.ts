@@ -16,18 +16,21 @@
  * 파일도 위 이름 형식이면 지운다. assets/ 는 db/ 를 import 하지 않는다: 행 조회는 인터페이스(StrayAssetRows)로 받는다.
  */
 
-import { ASSET_TMP_SUFFIX_PATTERN, extOfAssetPath, type AssetRemoveOutcome } from "./asset-store.ts";
+import {
+  ASSET_NAME_EXT,
+  ASSET_NAME_SHA256_HEX,
+  ASSET_NAME_SHA256_LENGTH,
+  ASSET_TMP_SUFFIX_PATTERN,
+  extOfAssetPath,
+  STORED_ASSET_NAME_PATTERN,
+  type AssetRemoveOutcome,
+} from "./asset-store.ts";
 import type { ReleasedAssetRows } from "./released-asset-files.ts";
 
-/** sha256 hex 의 글자 수 — 이름의 앞 64자가 sha, 그 뒤 `.` 이 구분자다. */
-const SHA256_HEX_LENGTH = 64;
-const SHA256_HEX = `[0-9a-f]{${SHA256_HEX_LENGTH}}`;
-/** 서버가 쓰는 확장자 모양(소문자·숫자) — ingest 의 안전한 확장자 화이트리스트와 이미지 확장자가 모두 이 모양이다. */
-const EXT = "[a-z0-9]+";
-/** `{sha}.{ext}` — 파일 하나. */
-const STORED_NAME = new RegExp(`^(${SHA256_HEX})\\.(${EXT})$`);
+/** `{sha}.{ext}` — 파일 하나(asset-store.ts 의 이름 모양이 단일 출처). */
+const STORED_NAME = STORED_ASSET_NAME_PATTERN;
 /** `{sha}.{ext}.tmp-<pid>-<ms>` — 쓰다 중단된 임시 조각. */
-const FRAGMENT_NAME = new RegExp(`^(${SHA256_HEX})\\.${EXT}${ASSET_TMP_SUFFIX_PATTERN.source}`);
+const FRAGMENT_NAME = new RegExp(`^(${ASSET_NAME_SHA256_HEX})\\.${ASSET_NAME_EXT}${ASSET_TMP_SUFFIX_PATTERN.source}`);
 
 /** 훑기가 content/ 에서 읽고 지우는 통로 — AssetStore 가 만족한다. */
 export interface StrayAssetFileDir {
@@ -92,7 +95,7 @@ export function sweepStrayAssetFiles(dir: StrayAssetFileDir, rows: StrayAssetRow
 /** 이름 `{sha}.{나머지}` 의 항목을 지운다 — 이미 없으면(ENOENT) 목표 상태라 아무것도 기록하지 않는다. */
 function removeEntry(dir: StrayAssetFileDir, sweep: StrayFileSweep, name: string, sha256: string): void {
   try {
-    if (dir.remove(sha256, name.slice(SHA256_HEX_LENGTH + 1)) === "removed") sweep.removed.push(name);
+    if (dir.remove(sha256, name.slice(ASSET_NAME_SHA256_LENGTH + 1)) === "removed") sweep.removed.push(name);
   } catch (e) {
     sweep.failed.push({ name, error: e instanceof Error ? e.message : String(e) });
   }

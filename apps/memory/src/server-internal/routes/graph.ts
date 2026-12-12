@@ -57,6 +57,7 @@ import {
   entityKey,
 } from "./graph-nodes-shared.ts";
 import { augmentWithEntities } from "./graph-augment.ts";
+import { toGraphTextHitScore } from "./graph-search-score.ts";
 import { drawEntityRelationEdgesFromRefs } from "./graph-augment-relations.ts";
 import { attachStandaloneHierarchyBridges } from "./graph-augment-hierarchy-bridge.ts";
 import { revealSearchRelationEdges } from "./graph-search-relation-reveal.ts";
@@ -649,7 +650,7 @@ export function registerGraphRoutes(app: Hono, deps: MemoryApiDeps): void {
 
     // kind·fieldFilters·filter·dateRange 하드 필터 — RRF 합산 *전* 후보를 *축소* 한다(가중치 무변경).
     // /search 라우트와 같은 파서를 그대로 쓴다(search-params.ts·search.ts 패턴).
-    const dateRange = resolveDateRange(rawBody.since, rawBody.until, query, new Date());
+    const dateRange = resolveDateRange(rawBody.since, rawBody.until, query, new Date(), { autoDateRange: true })?.range;
     const kind = parseKind(rawBody.kind);
     const fieldFilters = parseFieldFilters(rawBody.fieldFilters);
     // filter — 값(개념 이름)을 AND 교집합으로 매칭해 분류 링크가 있는 글만 통과(키 이름은
@@ -672,14 +673,13 @@ export function registerGraphRoutes(app: Hono, deps: MemoryApiDeps): void {
         graph: true,
         concept: true,
         imageVec: imageSearch,
-        project: true,
         person: true,
       },
     });
 
     const hits: GraphSearchHit[] = results.map((r) => ({
       nodeId: nodeKey(r.node.id),
-      score: r.score,
+      score: toGraphTextHitScore(r.score), // 이름 일치 고정 점수와 섞으려고 0~1 로(graph-search-score.ts)
       sources: r.sources as string[],
       components: r.components as Record<string, number>,
     }));
@@ -797,6 +797,8 @@ export function registerGraphRoutes(app: Hono, deps: MemoryApiDeps): void {
       },
     };
 
+    // 응답을 다 만든 뒤 한 번 결과 노드만 접근 기록을 고친다(D1a, 실패하면 응답도 실패).
+    await store.touchNodesBatch(displayedIds);
     return c.json(response);
   });
 }

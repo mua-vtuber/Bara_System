@@ -30,12 +30,8 @@ import {
   externalStageContractOf,
   EXTERNAL_CANDIDATE_STAGES,
 } from "./stage-map.ts";
-import {
-  CleanupExternalDisabledError,
-  CleanupExternalInputError,
-  listExternalCandidates,
-  recomputeExternalFingerprint,
-} from "./candidates.ts";
+import { listExternalCandidates, recomputeExternalFingerprint } from "./candidates.ts";
+import { CleanupExternalDisabledError, CleanupExternalInputError } from "./external-common.ts";
 import { CLEANUP_STAGE_LLM_LIMITS } from "../../memory/cleanup-deep-pass/stage-constants.ts";
 import { regexFingerprint } from "../../memory/cleanup-deep-pass/stage-fingerprint.ts";
 import {

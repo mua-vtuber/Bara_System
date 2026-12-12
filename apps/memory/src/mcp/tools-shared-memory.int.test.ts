@@ -1,3 +1,4 @@
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -17,6 +18,20 @@ import { registerMcpRoutes } from "./server.ts";
 import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
 import { registerMemoriesRoutes } from "../server-internal/routes/memories.ts";
 import { checkMcpConnection } from "../tools/mcp-client-config.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
+import type { MemoryApiDeps } from "../server-internal/types.ts";
+import { ConflictChecker } from "../memory/conflict-checker.ts";
+import { ConflictScanQueue } from "../memory/conflict-scan-queue.ts";
+import {
+  createOllamaConflictJudge,
+  ollamaJudgeAvailable,
+  ollamaJudgeSkipMessage,
+} from "../test-utils/conflict-judge-ollama.ts";
+import { DEFAULT_EMBEDDER_MODEL, EMBEDDING_CONFLICT_THRESHOLDS } from "../embedding/factory.ts";
+import { readConflictDismissals } from "../memory/conflict-dismissal.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 let embedder: Bgem3Embedder;
 let db: Database;
@@ -25,6 +40,7 @@ let dir: string;
 let server: ReturnType<typeof Bun.serve>;
 let clients: Client[];
 let tokenStore: SseTokenStore;
+let deps: MemoryApiDeps;
 
 beforeAll(async () => {
   embedder = new Bgem3Embedder();
@@ -45,7 +61,7 @@ beforeEach(async () => {
       getMcpBodyLimit: () => MEMORY_DEFAULTS.security.maxTextBytes,
     }),
   );
-  const deps = { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() };
+  deps = { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings };
   registerMcpRoutes(app, deps);
   registerMemoriesRoutes(app, deps);
   server = Bun.serve({ port: 0, fetch: app.fetch, idleTimeout: 60 });
@@ -79,26 +95,42 @@ test("AI A의 근거와 주장 종류를 AI B도 읽고, 클라이언트는 사�
   expect(saved.error).toBe(false);
   const read = await call(1, "get_memory", { id: saved.data.id });
   expect(read.data.memory.author).toBe("ai-a");
-  expect(read.data.memory.metadata.sharedMemory).toMatchObject({
+  expect(read.data.memory.sharedMemory).toMatchObject({
     assertionKind: "user_statement", sourceEventId: "conversation-1:message-8", revision: 0, status: "active",
   });
   expect(await store.listPersons({ limit: 10 })).toHaveLength(0);
 });
 
-test("두 AI가 같은 사용자 발언을 재서술해도 독립 선호로 누적하지 않는다", async () => {
+test("두 AI가 같은 사용자 발언을 다시 보내도 독립 선호로 누적하지 않고, 다른 본문은 CONFLICT 로 거절한다", async () => {
   const evidence = { assertionKind: "user_statement", sourceEventId: "message-preference", claimKey: "answer-language" };
   const first = await call(0, "save_preference", { content: "답변은 한국어로 해 주세요", evidence });
   const before = await store.getNode(first.data.id);
-  const second = await call(1, "save_preference", { content: "사용자는 한국어 답변을 선호한다", evidence });
+  const second = await call(1, "save_preference", { content: "답변은 한국어로 해 주세요", evidence });
   expect(second.data.id).toBe(first.data.id);
+  // 2026-12-08 단계 B 설계 5.2 — 같은 사건을 다른 본문으로 다시 보내면 옛 결과를 돌려주지 않고 거절한다.
+  const paraphrased = await call(1, "save_preference", { content: "사용자는 한국어 답변을 선호한다", evidence });
+  expect(paraphrased.error).toBe(true);
+  expect(paraphrased.data).toMatchObject({
+    code: "CONFLICT", details: { nodeId: first.data.id, sourceEventId: "message-preference" },
+  });
+  expect(paraphrased.data.message).toContain("같은 sourceEventId 로 다른 본문을 보냈습니다");
+  expect(db.query("SELECT COUNT(*) AS n FROM knowledge_nodes WHERE content = ?").get("사용자는 한국어 답변을 선호한다"))
+    .toEqual({ n: 0 });
   expect((await store.getNode(first.data.id))!.mentionCount).toBe(before!.mentionCount);
 });
 
 test("공유 기억 정정·대체·철회와 문맥 조회 도구를 제공한다", async () => {
-  const names = (await clients[0]!.listTools()).tools.map((tool) => tool.name);
+  const tools = (await clients[0]!.listTools()).tools;
+  const names = tools.map((tool) => tool.name);
   for (const name of ["update_memory", "supersede_memory", "retract_memory", "recall_context"]) {
     expect(names).toContain(name);
   }
+  // 2026-12-08 단계 C 설계 7.3 — update_memory 입력에 tags·validFrom·validUntil 이 더해지고 content 는 선택이 됐다.
+  const update = tools.find((tool) => tool.name === "update_memory")!.inputSchema as { properties: Record<string, unknown>; required?: string[] };
+  expect(Object.keys(update.properties).sort()).toEqual(
+    ["content", "expectedRevision", "id", "reason", "requestId", "tags", "validFrom", "validUntil"],
+  );
+  expect([...(update.required ?? [])].sort()).toEqual(["expectedRevision", "id", "requestId"]);
 });
 
 test("동시 정정은 오래된 버전을 거부하고 동일 요청 재전송은 한 번만 반영한다", async () => {
@@ -119,6 +151,15 @@ test("동시 정정은 오래된 버전을 거부하고 동일 요청 재전송�
   expect(replay.data.revision).toBe(1);
   const read = await call(1, "get_memory", { id: saved.id });
   expect(read.data.memory.sharedMemory.revision).toBe(1);
+});
+
+test("update_memory 는 번호 인용을 거부하지 않는다", async () => {
+  const { data: saved } = await call(0, "store_memory", { content: "원래 회의는 화요일이다" });
+  const edited = await call(0, "update_memory", {
+    id: saved.id, content: "근거 #482 참고", expectedRevision: 0, requestId: "edit-citation",
+  });
+  expect(edited.error).toBe(false);
+  expect(edited.data.node.content).toContain("근거 #482 참고");
 });
 
 test("프로젝트와 전역 선호를 공유하되 다른 프로젝트와 철회한 선호는 주입하지 않는다", async () => {
@@ -177,7 +218,7 @@ test("읽기 전용 연결의 tools/list — 쓰기 도구는 목록에 아예 �
   ].sort());
   for (const writeTool of [
     "store_memory", "save_decision", "save_idea", "save_question", "save_preference",
-    "update_memory", "supersede_memory", "retract_memory",
+    "update_memory", "supersede_memory", "retract_memory", "dismiss_conflict",
     "cleanup_submit_proposal", "cleanup_report_no_finding",
   ]) {
     expect(names).not.toContain(writeTool);
@@ -214,12 +255,12 @@ test("같은 출처 사건의 동시 저장과 철회 뒤 재전송은 기억을
   const evidence = { sourceEventId: "one-event", assertionKind: "user_statement" };
   const [a, b] = await Promise.all([
     call(0, "save_preference", { content: "짧은 답변을 원한다", evidence }),
-    call(1, "save_preference", { content: "사용자는 간결한 답변을 좋아한다", evidence }),
+    call(1, "save_preference", { content: "짧은 답변을 원한다", evidence }),
   ]);
   expect(a.data.id).toBe(b.data.id);
   const before = await store.getNode(a.data.id);
   await call(0, "retract_memory", { id: a.data.id, expectedRevision: 0, requestId: "withdraw-event" });
-  const replay = await call(1, "save_preference", { content: "사용자는 간결한 답변을 좋아한다", evidence });
+  const replay = await call(1, "save_preference", { content: "짧은 답변을 원한다", evidence });
   expect(replay.data.id).toBe(a.data.id);
   const after = await store.getNode(a.data.id);
   expect(after!.mentionCount).toBe(before!.mentionCount);
@@ -233,7 +274,8 @@ test("AI 추론은 추론으로 표시하며 자유 메타데이터로 상태·�
     metadata: { sharedMemory: { assertionKind: "user_statement", revision: 999, status: "active" } },
   });
   expect(result.error).toBe(false);
-  expect(result.data.node.metadata.sharedMemory).toMatchObject({ assertionKind: "ai_inference", revision: 0 });
+  // store_memory 의 MCP 응답은 본문(node)을 되돌리지 않으므로 저장된 노드를 직접 읽는다.
+  expect((await store.getNode(result.data.id))!.metadata.sharedMemory).toMatchObject({ assertionKind: "ai_inference", revision: 0 });
 });
 
 // Saves two memories through the real bge-m3 embedder and recalls them over MCP: ~5.5 s, above the 5 s default.
@@ -261,11 +303,26 @@ test("REST에서 기록한 근거도 MCP가 같은 원문 사건으로 재사용
   });
   expect(response.status).toBe(201);
   const saved = await response.json() as { id: number };
-  const repeated = await call(1, "store_memory", { content: "데이터는 SQLite로 저장하기로 했다", evidence });
+  const repeated = await call(1, "store_memory", { content: "프로젝트 저장소는 SQLite를 사용한다", evidence });
   expect(repeated.data.id).toBe(saved.id);
   const read = await call(1, "get_memory", { id: saved.id });
   expect(read.data.memory.author).toBe("ai-a");
   expect(read.data.memory.evidence[0]).toMatchObject({ sourceEventId: "rest-to-mcp", producer: "ai-a" });
+  expect(read.data.memory.evidence[0]).not.toHaveProperty("bodyHash");
+  // 2026-12-08 단계 B 설계 5.2 — 같은 사건의 다른 본문은 MCP 에서 CONFLICT, REST 에서 409 다.
+  const mcpParaphrase = await call(1, "store_memory", { content: "데이터는 SQLite로 저장하기로 했다", evidence });
+  expect(mcpParaphrase.error).toBe(true);
+  expect(mcpParaphrase.data).toMatchObject({ code: "CONFLICT", details: { nodeId: saved.id, sourceEventId: "rest-to-mcp" } });
+  const restParaphrase = await fetch(`http://127.0.0.1:${server.port}/memories`, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tokenStore.issueToken("ai-b")}` },
+    body: JSON.stringify({ content: "데이터는 SQLite로 저장하기로 했다", evidence }),
+  });
+  expect(restParaphrase.status).toBe(409);
+  expect(await restParaphrase.json()).toEqual({
+    code: "CONFLICT", error: "같은 sourceEventId 로 다른 본문을 보냈습니다", nodeId: saved.id, sourceEventId: "rest-to-mcp",
+  });
+  expect(db.query("SELECT COUNT(*) AS n FROM knowledge_nodes WHERE content = ?").get("데이터는 SQLite로 저장하기로 했다"))
+    .toEqual({ n: 0 });
 });
 
 test("연결 진단은 도구와 지침을 확인하고 기억을 쓰지 않는다", async () => {
@@ -438,4 +495,102 @@ test("계보 무효화로 철회된 자식은 원문에 '대체된 주장' 표�
 
   const originRead = await call(1, "get_memory", { id: origin });
   expect(originRead.data.memory.originMarks).toBeUndefined();
+});
+
+// 2026-12-08 단계 C 16.9.5·16.10.9 — 저장 직후 충돌 검사 대기열. 대기열은 호출 시점에 읽으므로(구조분해 금지) 이 시험에서만
+// 넣는다. 판정은 실제 로컬 Ollama 로 돌고, 없으면 이유를 적은 경고와 함께 건너뛴다.
+function conflictScanQueue(): ConflictScanQueue {
+  const band = EMBEDDING_CONFLICT_THRESHOLDS[DEFAULT_EMBEDDER_MODEL];
+  const checker = new ConflictChecker(store, {
+    simLow: band.conflictLow, aiRecordsDecompose: () => false,
+  });
+  return new ConflictScanQueue({
+    store, checker, embedder, simLow: band.conflictLow, judge: createOllamaConflictJudge(),
+    conflictJudgeAiRecords: () => "auto", aiRecordsDecompose: () => false,
+    retryPolicy: () => ({ maxAttempts: 2, retryDelayMin: 10, retryMaxDelayMin: 60 }),
+  });
+}
+
+test("save_preference 는 queued, 판정 뒤 엣지가 생기고 같은 글 재입력에 열린 충돌이 실린다", async () => {
+  if (!(await ollamaJudgeAvailable())) {
+    console.warn(ollamaJudgeSkipMessage("save_preference queued"));
+    return;
+  }
+  const queue = conflictScanQueue();
+  deps.conflictScan = queue;
+  const first = await call(0, "save_preference", { content: "답변은 한국어로 해 주세요" });
+  expect(first.data).toMatchObject({ conflictCheck: "queued", conflictCandidates: [], conflictCandidateTotal: 0 });
+  await queue.drain();
+  const second = await call(1, "save_preference", { content: "앞으로 답변은 영어로 받고 싶다" });
+  expect(second.error).toBe(false);
+  // 저장 응답은 판정을 기다리지 않는다 — 새 충돌은 응답에 없다.
+  expect(second.data).toMatchObject({ conflictCheck: "queued", conflictCandidateTotal: 0 });
+  await queue.drain();
+  // 같은 글을 다시 보내면 대기열에 넣지 않고 판정 뒤 열린 충돌을 싣는다.
+  const again = await call(0, "store_memory", { content: "앞으로 답변은 영어로 받고 싶다", memoryType: "preference" });
+  expect(again.data).toMatchObject({ cacheHit: true, conflictCheck: "skipped", conflictCandidateTotal: 1 });
+  expect(again.data.conflictCandidates[0].id).toBe(first.data.id);
+  expect(typeof again.data.conflictCandidates[0].createdAt).toBe("string");
+}, 300_000);
+
+test("대기열이 없는 조립의 저장 응답은 failed 와 경고다(판정 R83)", async () => {
+  const saved = await call(0, "store_memory", { content: "가상 은빛 고개 도서관은 월요일마다 문을 닫는다." });
+  expect(saved.data).toMatchObject({ conflictCheck: "failed", conflictCandidates: [], conflictCandidateTotal: 0 });
+  expect(saved.data.warnings).toContain("conflict check failed: conflict scan queue not wired");
+});
+
+// 2026-12-08 단계 C 6.5·6.6 — dismiss_conflict. 충돌 엣지는 충돌 검사가 남기는 모양 그대로 직접 넣는다. 후보 고르기(1차 거름)는
+// 실제 ConflictChecker + 실제 bge-m3 로 돌려, 풀기 전에는 상대가 후보로 잡히고 푼 뒤에는 잡히지 않음을 본다(LLM 판정은 쓰지 않는다).
+test("dismiss_conflict 로 풀고 다시 저장해도 후보가 안 된다", async () => {
+  const first = await call(0, "save_preference", { content: "답변은 한국어로 해 주세요" });
+  const second = await call(1, "save_preference", { content: "앞으로 답변은 영어로 받고 싶다" });
+  const [olderId, newerId] = [first.data.id as number, second.data.id as number];
+  await store.addEdge({ sourceId: newerId, targetId: olderId, relation: "contradicts", provenance: "system", sourceNodeId: newerId, weight: 0.7 });
+  const band = EMBEDDING_CONFLICT_THRESHOLDS[DEFAULT_EMBEDDER_MODEL];
+  const checker = new ConflictChecker(store, { simLow: band.conflictLow, aiRecordsDecompose: () => false });
+  const pairsOf = async () => {
+    const newer = (await store.getNode(newerId))!;
+    const vector = (await store.getVectorById(newerId))!;
+    return (await checker.findPairs({ newNodeId: newerId, content: newer.content, vector, memoryType: "preference" }))
+      .map((pair) => pair.node.id);
+  };
+  expect(await pairsOf()).toContain(olderId);
+
+  const dismissed = await call(0, "dismiss_conflict", { memoryId: newerId, otherId: olderId, reason: "둘 다 맞는 상황이 다르다" });
+  expect(dismissed.error).toBe(false);
+  expect(dismissed.data).toEqual({ pair: [olderId, newerId], alreadyDismissed: false, reconciledNodeIds: [] });
+  const record = readConflictDismissals((await store.getNode(newerId))!.metadata);
+  expect(record).toEqual([expect.objectContaining({ otherId: olderId, actor: "ai-a", reason: "둘 다 맞는 상황이 다르다" })]);
+
+  const again = await call(1, "save_preference", { content: "앞으로 답변은 영어로 받고 싶다" });
+  expect(again.data.id).toBe(newerId);
+  expect(again.data.conflictCandidates).toEqual([]);
+  expect(again.data.conflictCandidateTotal).toBe(0);
+  expect(await pairsOf()).not.toContain(olderId);
+
+  const none = await call(1, "dismiss_conflict", { memoryId: newerId, otherId: olderId });
+  expect(none.data.alreadyDismissed).toBe(true);
+  const unrelated = await call(1, "store_memory", { content: "가상 은빛 고개 우체국은 토요일에 쉰다." });
+  const missing = await call(1, "dismiss_conflict", { memoryId: olderId, otherId: unrelated.data.id });
+  expect(missing).toMatchObject({ error: true, data: { code: "CONFLICT_NOT_FOUND" } });
+}, 120_000);
+
+test("읽기 전용 연결은 dismiss_conflict 를 볼 수도 부를 수도 없다", async () => {
+  const token = tokenStore.issueToken("reader-dismiss", undefined, undefined, "read-only");
+  const client = new Client({ name: "reader-dismiss", version: "1.0.0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.port}/mcp`), {
+    requestInit: { headers: { authorization: `Bearer ${token}` } },
+  }));
+  clients.push(client);
+  expect((await client.listTools()).tools.map((tool) => tool.name)).not.toContain("dismiss_conflict");
+  await expect(client.callTool({ name: "dismiss_conflict", arguments: { memoryId: 1, otherId: 2 } })).rejects.toMatchObject({ code: 403 });
+});
+
+test("MCP 저장의 metadata.conflictDismissals 는 서버가 받지 않는다", async () => {
+  const forged = await call(0, "store_memory", {
+    content: "가상 달빛 시장은 자정까지 연다.",
+    metadata: { conflictDismissals: [{ otherId: 1, selfClaimHash: "x", otherClaimHash: "y", dismissedAt: "2026-12-08 00:00:00", actor: "forger" }] },
+  });
+  expect(forged).toMatchObject({ error: true, data: { code: "INVALID_INPUT", message: "metadata.conflictDismissals is managed by the server" } });
+  expect(db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get()).toEqual({ n: 0 });
 });

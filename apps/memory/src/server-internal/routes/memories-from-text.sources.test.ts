@@ -11,6 +11,7 @@
  *    같은 본문의 대시보드 저장에 흡수된 자식은 그 저장의 행으로 남는다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -21,7 +22,7 @@ import { openMemoryDatabase } from "../../db/migrations.ts";
 import { SqliteMemoryStore } from "../../db/store.ts";
 import { NodeSourceRepository } from "../../db/store-internal/node-source-repository.ts";
 import { OllamaClient } from "../../llm/ollama-client.ts";
-import { ConflictChecker } from "../../memory/conflict-checker.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 import { ContextAssembler } from "../../memory/context-assembler.ts";
 import { MemoryExtractor } from "../../memory/extractor.ts";
 import { HybridRetriever } from "../../memory/retriever.ts";
@@ -79,9 +80,9 @@ function makeHarness(): Harness {
   const llm = startPromptOllamaChatServer(REPLIES);
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder,
-    { conflictChecker: new ConflictChecker(store, { simLow: BGE_M3.conflictLow, simHigh: BGE_M3.conflictHigh }), duplicateSim: BGE_M3.dedupSim },
+    { conflictScan: createTestConflictScan(store, embedder), duplicateSim: BGE_M3.dedupSim },
   );
-  const app = buildMemoryApi({ store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), extractor });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), extractor });
   const h = { app, db, store, llm };
   harnesses.push(h);
   return h;

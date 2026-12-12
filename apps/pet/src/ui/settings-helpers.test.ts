@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test";
-import type { ConnectionStatus, UpdateStatus } from "../shared/contracts.ts";
+import type { ConnectionStatus, OffsiteCopyStatus, OffsiteErrorCode, UpdateStatus } from "../shared/contracts.ts";
 import { messages } from "./messages.ts";
-import { aiUrlForProvider, confirmConnection, connectionCredential, enrollmentConnected, leaveSetup, readServerUpdate, serverUpdateNotice, serverUpdateReadNotice,
+import { aiUrlForProvider, confirmConnection, offsiteStatusLines, connectionCredential, enrollmentConnected, leaveSetup, readServerUpdate, serverUpdateNotice, serverUpdateReadNotice,
   serverUpdateText, startupServerUpdateNotice, stopSetup, tunnelPortText, updateNoticeText,
   type SetupCancellers } from "./settings-helpers.ts";
+import { localDateTime } from "./restore-model.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { OFFSITE_INTERVAL_MS, OFFSITE_KEEP_COUNT } from "../shared/offsite-policy.ts";
 
 test("choosing a compatible provider after saved no-AI settings supplies a usable default address", () => {
   expect(aiUrlForProvider("openai-compatible", "")).toBe("http://127.0.0.1:1234");
@@ -176,4 +180,58 @@ test("a remote tunnel off its preferred port is told with the reason, the ports 
     .toBe(messages.tunnelPort.reserved(3001, 59785));
   expect(tunnelPortText({ preferredPort: 3001, port: 59785, reason: "bind-failed", owners: [] }))
     .toBe(messages.tunnelPort.bindFailed(3001, 59785));
+});
+
+const OFFSITE_BASE: OffsiteCopyStatus = { state: "idle", lastReceivedAt: "2026-12-01T05:00:00.000Z", lastRound: "round-20261201-040000",
+  nextDueAt: "2026-12-08T05:00:00.000Z", lastError: null, serverBackupFailure: null, serverLatestVerifiedAt: "2026-12-01T04:00:05.000Z" };
+
+test("the server copy lines name the last copy, the next one and the server's newest verified backup", () => {
+  expect(offsiteStatusLines(OFFSITE_BASE)).toEqual([
+    { text: messages.offsite.lastReceived(localDateTime(OFFSITE_BASE.lastReceivedAt!), "round-20261201-040000"), error: false },
+    { text: messages.offsite.nextDue(localDateTime(OFFSITE_BASE.nextDueAt!)), error: false },
+    { text: messages.offsite.serverLatest(localDateTime(OFFSITE_BASE.serverLatestVerifiedAt!)), error: false },
+  ]);
+  expect(offsiteStatusLines(null)).toEqual([]);
+  expect(offsiteStatusLines({ ...OFFSITE_BASE, state: "not-applicable" })).toEqual([{ text: messages.offsite.notApplicable, error: false }]);
+});
+
+test("a due copy with no new server round, a running copy and no copy yet each have their own line", () => {
+  expect(offsiteStatusLines({ ...OFFSITE_BASE, state: "no-new-round" })[1]).toEqual({ text: messages.offsite.noNewRound, error: false });
+  expect(offsiteStatusLines({ ...OFFSITE_BASE, state: "running" })[1]).toEqual({ text: messages.offsite.running, error: false });
+  expect(offsiteStatusLines({ ...OFFSITE_BASE, lastReceivedAt: null, lastRound: null })[0]).toEqual({ text: messages.offsite.none, error: false });
+});
+
+test("the server's failing backups and the last failure are error lines with their causes", () => {
+  const lines = offsiteStatusLines({ ...OFFSITE_BASE, state: "failed",
+    serverBackupFailure: { at: "2026-12-14T04:00:00.000Z", reason: "disk full", stage: "snapshot", consecutiveFailures: 6 },
+    lastError: { code: "OFFSITE_HASH_MISMATCH", at: "2026-12-15T05:00:00.000Z", detail: "memory.db" } });
+  expect(lines.slice(-2)).toEqual([
+    { text: messages.offsite.serverFailure(6, localDateTime("2026-12-14T04:00:00.000Z"), "disk full", "snapshot"), error: true },
+    { text: messages.offsite.lastFailure(localDateTime("2026-12-15T05:00:00.000Z"), messages.offsite.errors.OFFSITE_HASH_MISMATCH("memory.db")), error: true },
+  ]);
+  expect(lines.at(-1)!.text).toContain("memory.db");
+  expect(lines.at(-2)!.text).toContain("snapshot");
+  const noStage = offsiteStatusLines({ ...OFFSITE_BASE, serverBackupFailure: { at: "2026-12-14T04:00:00.000Z", reason: "disk full", stage: null, consecutiveFailures: 2 } });
+  expect(noStage.at(-1)!.text).not.toContain("단계");
+  const unreadable = offsiteStatusLines({ ...OFFSITE_BASE, serverBackupFailure: { at: "2026-12-14T04:00:00.000Z", reason: "health unreadable", stage: null, consecutiveFailures: 0 } });
+  expect(unreadable.at(-1)).toEqual({ text: messages.offsite.serverHealthUnreadable("health unreadable"), error: true });
+});
+
+test("the not-applicable text names the interval and copy count from the constants, not literals", () => {
+  const days = OFFSITE_INTERVAL_MS / (24 * 60 * 60_000);
+  expect(messages.offsite.notApplicable).toContain(`${days}일마다`);
+  expect(messages.offsite.notApplicable).toContain(`${OFFSITE_KEEP_COUNT}개`);
+  const source = readFileSync(join(import.meta.dir, "messages-offsite.ts"), "utf8");
+  expect(source).not.toMatch(/7일|2개/);
+});
+
+test("every server copy failure code has its own text that keeps the detail", () => {
+  const codes: OffsiteErrorCode[] = ["OFFSITE_NO_OWNER_TOKEN", "OFFSITE_SERVER_TOO_OLD", "OFFSITE_NO_VERIFIED_ROUND", "OFFSITE_BACKUP_FOLDER_UNAVAILABLE",
+    "OFFSITE_DISK_LOW", "OFFSITE_HASH_MISMATCH", "OFFSITE_DB_CHECK_FAILED", "OFFSITE_CONTENT_RETRY_EXHAUSTED", "OFFSITE_NETWORK", "OFFSITE_SERVER_ERROR",
+    "OFFSITE_WRITE_FAILED", "OFFSITE_STATE_UNREADABLE", "OFFSITE_SETTINGS_UNREADABLE"];
+  expect(Object.keys(messages.offsite.errors).sort()).toEqual([...codes].sort());
+  const detailed = new Set<OffsiteErrorCode>(["OFFSITE_DISK_LOW", "OFFSITE_HASH_MISMATCH", "OFFSITE_DB_CHECK_FAILED", "OFFSITE_CONTENT_RETRY_EXHAUSTED",
+    "OFFSITE_NETWORK", "OFFSITE_SERVER_ERROR", "OFFSITE_WRITE_FAILED", "OFFSITE_STATE_UNREADABLE", "OFFSITE_SETTINGS_UNREADABLE"]);
+  for (const code of detailed) expect(messages.offsite.errors[code]("authored-detail-7")).toContain("authored-detail-7");
+  expect(messages.offsite.errors.OFFSITE_NO_VERIFIED_ROUND("enabled=false")).not.toBe(messages.offsite.errors.OFFSITE_NO_VERIFIED_ROUND("enabled=true"));
 });

@@ -49,15 +49,19 @@ export const serviceAiMessages = {
     regexUnconfirmed: "정리 AI가 낸 메모 자동 분류 규칙(정규식) 제안이 정해진 형식과 달라 쓰지 않았습니다.",
     entityEnrichUnconfirmed: "정리 AI가 낸 항목 빈칸 채우기 제안이 정해진 형식과 달라 쓰지 않았습니다.",
     proposalKindMismatch: "정리 AI가 요청과 다른 종류의 제안을 보내 쓰지 않았습니다.",
+    conflictResolveUnconfirmed: "정리 AI가 낸 충돌 정리 판정이 정해진 형식과 달라 쓰지 않았습니다.",
+    duplicateMergeUnconfirmed: "정리 AI가 낸 중복 합치기 판정이 정해진 형식이 아니거나 두 기억 중 하나를 고르지 않아 쓰지 않았습니다.",
     entityRegisterUnconfirmed: "정리 AI가 낸 항목·일정 답의 형식이 올바르지 않습니다.",
     /** The server sent the candidates of a stage whose instruction it owns without that instruction (an older server). */
     instructionMissing: {
       entityRegister: "서버가 항목·일정 등록 지시문을 보내지 않았습니다. 서버를 업데이트해 주세요.",
       regexStrengthen: "서버가 메모 자동 분류 규칙(정규식) 제안 지시문을 보내지 않았습니다. 서버를 업데이트해 주세요.",
+      conflictResolve: "서버가 충돌 정리 지시문을 보내지 않았습니다. 서버를 업데이트해 주세요.",
+      duplicateMerge: "서버가 중복 합치기 지시문을 보내지 않았습니다. 서버를 업데이트해 주세요.",
     },
     /** The cleanup server answered a submitted proposal with neither a proposal id nor a quality-check rejection. */
     submitResponseUnreadable: "정리 서버가 제안 등록 결과를 알 수 없는 모양으로 보내 이 제안이 등록됐는지 확인하지 못했습니다.",
-    stageUnsupported: "연결된 기억 서버가 항목·일정 등록 단계를 모르는 이전 버전이라 이 단계는 건너뛰었습니다.",
+    stageUnsupported: "연결된 기억 서버가 이 정리 단계를 모르는 이전 버전이라 이 단계는 건너뛰었습니다.",
     /** A request to the cleanup AI's own server (Ollama or an OpenAI-compatible one) that got no HTTP answer
      * (`cleanupAiFailure`, `cleanup.ts`): said apart from the cleanup server's own failures (`mcp`). */
     aiServer: {

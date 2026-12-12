@@ -41,8 +41,16 @@ import { RERANKER_REVISION } from "../embedding/model-revisions";
 import type { MemorySettings } from "../settings/memory-settings-types.ts";
 import {
   pairTokensExceedModelReason,
+  RERANKER_MAX_WINDOWS_PER_CANDIDATE,
+  RERANKER_WINDOW_SELECTION,
   rerankerMaxPairTokensError,
 } from "./reranker-limits.ts";
+import {
+  measurePairOverhead,
+  planRerankWindows,
+  rerankQueryForBudget,
+  type RerankTokenizer,
+} from "./rerank-windows.ts";
 
 /**
  * `RERANKER_REVISION` 이 실제로 대조를 마친 저장소는 이 상수(운영 default 모델
@@ -71,11 +79,14 @@ export type RerankerDtype = typeof RERANKER_DTYPE;
 export interface RerankerConfig {
   /** HuggingFace ONNX 모델 id(settings.reranker.model). Task 4 확정 default 는 bge-reranker-v2-m3-ONNX. */
   model: string;
-  /** 채점 대상 상위 후보 수(settings.reranker.topK_input). 입력이 많으면 상위 topKInput 만 채점. */
+  /** 검색 한 번에 채점하는 (질의, 창) 쌍 수 상한(settings.reranker.topK_input). 호출자가 RerankLimits.maxPairs 로 넘긴다. */
   topKInput: number;
   /** 회신 후보 수(settings.reranker.topK_output). 재정렬·degrade 둘 다 이 한도를 지킨다. */
   topKOutput: number;
-  /** (질의, 글) 한 쌍의 최대 토큰 수(settings.reranker.maxPairTokens). 넘으면 글 뒷부분을 자른다. */
+  /**
+   * (질의, 글 조각) 한 쌍의 최대 토큰 수(settings.reranker.maxPairTokens). 글을 자르지 않고 이 한도에 맞는
+   * 조각 여러 개로 나눠 채점한다(rerank-windows.ts, 넘는 글은 부분 채점).
+   */
   maxPairTokens: number;
   /** 실행 위치(settings.reranker.host). 현재 "local" 한정 — 작은 로컬 cross-encoder. */
   host: "local";
@@ -93,37 +104,79 @@ export interface RerankerConfig {
  */
 export type RerankedResult = Omit<RetrievalResult, "components"> & {
   components: RetrievalResult["components"] & {
-    /** cross-encoder (query, content) 적합도(0~1). 재정렬한 결과에만 존재. */
+    /** cross-encoder (query, 창) 적합도(0~1) — 채점한 창 점수의 최댓값. 재정렬한 결과에만 존재. */
     rerankerScore?: number;
+    /** 이 후보에서 채점한 창 수(scored)와 글 전체 창 수(total). 재정렬한 결과에만 존재(설계 5.4). */
+    rerankWindows?: { scored: number; total: number };
   };
+  /** 창 일부만 채점했다(scored < total). 재정렬한 결과 중 그런 줄에만 true(설계 5.4). */
+  rerankPartial?: true;
+  /** 채점 구역 안 이미지(image_asset)가 검색기 자리를 지킨 줄. 리랭커가 채점한 응답에서만 true(설계 7.2·7.4). */
+  positionPreserved?: true;
 };
 
 /**
- * 채점 관측값(speed-step1 spec 3.4). null 은 "그 단계가 돌지 않았다" 는 뜻이며 0 으로 채우지 않는다.
+ * 검색 한 번의 채점 한도(설계 7.3).
+ *   - maxPairs: 채점하는 (질의, 창) 쌍 수 상한(reranker.topK_input). index·full 공통.
+ *   - outputLimit: results 와 unscored 를 합쳐 돌려주는 줄 수의 상한. full 은 topK_output(5),
+ *     index 는 접기 앞에서 자르지 않도록 후보 수 전체를 넘긴다(접은 뒤 limit 자르기는 index 조립이 한다).
+ */
+export interface RerankLimits {
+  maxPairs: number;
+  outputLimit: number;
+}
+
+/**
+ * 채점 관측값(speed-step1 spec 3.4, 단계 D 설계 5.4). null 은 "그 단계가 돌지 않았다" 는 뜻이며 0 으로 채우지 않는다.
  */
 export interface RerankStats {
   /** cross-encoder 로 실제 채점했는가. 모델 미가용·글 후보 0건이면 false. */
   scored: boolean;
-  /** 채점한 (질의, 글) 쌍 수. scored=false 면 0. */
+  /** 쌍을 하나 이상 받은 글 후보 수(리랭커를 거친 수 — 하한·outputLimit 자르기 전). scored=false 면 0. */
+  scoredCandidates: number;
+  /** 채점한 (질의, 창) 쌍 수. scored=false 면 0. */
   pairs: number;
-  /** 채움 뒤 쌍 길이(토큰) = input_ids 텐서의 두 번째 차원. scored=false 면 null. */
+  /** 채점한 쌍 가운데 가장 긴 쌍의 길이(토큰, 특수 토큰 포함). 쌍마다 따로 추론하므로 채움이 없다. scored=false 면 null. */
   seqLen: number | null;
-  /** 토크나이저 시간(ms). scored=false 면 null. */
+  /** 쌍마다 토크나이저 시간의 합(ms). scored=false 면 null. */
   tokenizeMs: number | null;
-  /** 모델 추론 시간(ms). scored=false 면 null. */
+  /** 쌍마다 모델 추론 시간의 합(ms). scored=false 면 null. */
   inferMs: number | null;
+  /** 채점한 창 수의 합(쌍 하나 = 창 하나). scored=false 면 0. */
+  windows: number;
+  /** 창 일부만 채점한 후보 수. scored=false 면 0. */
+  partialCandidates: number;
+  /** 질의가 길어 창 자리가 모자라 질의를 잘라 썼는가(설계 5.3). scored=false 면 false. */
+  queryTruncated: boolean;
 }
 
 /** 채점이 돌지 않은 경로의 관측값. 모든 호출자가 같은 객체를 받으므로 얼려 둔다. */
 const NOT_SCORED_STATS: RerankStats = Object.freeze({
   scored: false,
+  scoredCandidates: 0,
   pairs: 0,
   seqLen: null,
   tokenizeMs: null,
   inferMs: null,
+  windows: 0,
+  partialCandidates: 0,
+  queryTruncated: false,
 });
 
-/** settings.reranker → RerankerConfig. server.ts 와 prefetch 스크립트가 같은 매핑을 쓴다. */
+/** 창 계획에 넘기는 토크나이저 모양 — 글은 특수 토큰 없이, 쌍은 특수 토큰을 포함한 전체 길이. */
+export function rerankTokenizerOf(tokenizer: PreTrainedTokenizer): RerankTokenizer {
+  return {
+    encode: (text) => tokenizer.encode(text, { add_special_tokens: false }),
+    decode: (ids) => tokenizer.decode(ids, { skip_special_tokens: true }),
+    pairLength: (q, doc) => tokenizer.encode(q, { text_pair: doc }).length,
+  };
+}
+
+/**
+ * settings.reranker → RerankerConfig. server.ts 와 prefetch 스크립트가 같은 매핑을 쓴다.
+ * topK_input 의 뜻(단계 D 설계 5.4): 검색 한 번에 리랭커가 채점하는 (질의, 창) 쌍 수 상한 — index·full 공통.
+ * 긴 글은 창 여러 개(후보당 최대 RERANKER_MAX_WINDOWS_PER_CANDIDATE)를 쓰므로 채점되는 후보 수는 이 값 이하다.
+ */
 export function rerankerConfigFromSettings(
   r: MemorySettings["reranker"],
 ): RerankerConfig {
@@ -162,6 +215,8 @@ export class Reranker {
    * degrade)·load() 미호출이면 false → rerank 는 RRF 순서로 degrade.
    */
   private loaded = false;
+  /** 쌍 하나에 토크나이저가 더하는 특수 토큰 수. load() 때 토크나이저로 한 번 잰다(설계 5.3). 로드 전·실패면 null. */
+  private pairOverhead: number | null = null;
 
   constructor(config: RerankerConfig) {
     this.model = config.model;
@@ -216,11 +271,13 @@ export class Reranker {
           `[reranker] ${exceedReason} — 재정렬 없이 RRF 순서로 degrade (모델 "${this.model}")`,
         );
         this.tokenizer = null;
+        this.pairOverhead = null;
         this.encoder = null;
         this.loaded = false;
         return;
       }
       this.encoder = await this.loadEncoderWithDtype(progressCallback);
+      this.pairOverhead = measurePairOverhead(rerankTokenizerOf(this.tokenizer));
       this.loaded = true;
     } catch (err) {
       // graceful degrade(spec 11.2): 로드 실패를 가짜 점수로 가리지 않는다.
@@ -230,6 +287,7 @@ export class Reranker {
         `[reranker] 모델 "${this.model}" 로드 실패 — 재정렬 없이 RRF 순서로 degrade (spec 11.2). 사유: ${reason}`,
       );
       this.tokenizer = null;
+      this.pairOverhead = null;
       this.encoder = null;
       this.loaded = false;
     }
@@ -259,122 +317,211 @@ export class Reranker {
    * image_vec(SigLIP) 가 모은 *관련 있는* 이미지를 cross-encoder 가 부당 탈락시키는
    * 옛 고장이다. 그래서 이미지는 image_vec 합류 최종 점수(RRF score) 순위로 보존한다.
    *
-   * 슬롯 보존(DCL-3 — quota 폐기): 억지로 최소 N건을 채우지 않는다. 원래 RRF 순위
-   * 자리를 앞에서부터 순회하며 topKOutput 슬롯을 채우되, 그 자리가 글이면 cross-encoder
-   * 재정렬된 글을, 이미지면 그 이미지를 그대로 넣는다. 이미지가 RRF 상위면 자기 자리에
-   * 살아남고, RRF 하위면 글이 슬롯을 먼저 채워 자연 탈락한다(관련 없으면 안 채움).
+   * 슬롯 보존(DCL-3 — quota 폐기, 단계 D 설계 7.2): 억지로 최소 N건을 채우지 않는다. "채점 구역" 안의
+   * 검색기 순위 자리를 앞에서부터 순회하며, 그 자리가 글이면 cross-encoder 재정렬된 글을, 이미지면
+   * 그 이미지를 그대로 넣는다(positionPreserved). 구역 뒤 후보는 unscored 로 따로 돌려준다.
    *
    * - 캡션 노드(image_caption)는 content 가 한국어 캡션이라 *글* 로 취급돼 글 갈래에서
    *   cross-encoder 채점된다(spec DCL-3 — (A)+(C) 병행). 분리 대상은 image_asset 뿐.
-   * - 이미지 0건이면 모든 슬롯이 글이라 병합 결과 = 옛 `reranked.slice(0, topKOutput)`
-   *   와 수학적 동일(spec §8.3 invariant 2 — 글-only 검색 byte 동일).
-   * - 모델 부재(degrade): RRF score 내림차순 그대로 상위 topKOutput 회신. rerankerScore
-   *   를 붙이지 않는다 — 재정렬 안 했다는 정직한 표시. 이미지 분리도 하지 않는다(옛 경로 보존).
+   * - 모델 부재(degrade)·채점할 글 0건: 검색기 점수 내림차순 그대로 상위 outputLimit 회신.
+   *   rerankerScore 를 붙이지 않는다 — 재정렬 안 했다는 정직한 표시(stats.scored=false).
+   * rerank() 는 rerankWithStats 의 results 만 돌려준다(구역 뒤 후보는 버린다 — full 모드와 같은 쓰임).
    */
   async rerank(
     query: string,
     candidates: RetrievalResult[],
+    limits: RerankLimits,
+    chunkedOrigins: ReadonlySet<number>,
   ): Promise<RerankedResult[]> {
-    return (await this.rerankWithStats(query, candidates)).results;
+    return (await this.rerankWithStats(query, candidates, limits, chunkedOrigins)).results;
   }
 
   /**
    * rerank() 와 같은 재정렬에 채점 관측값(RerankStats)을 더해 돌려준다.
    * rerank() 는 이 함수의 results 만 돌려주는 얇은 함수다.
+   *
+   * 채점 흐름(단계 D 설계 5.3·5.4): 질의 예산 → 글 후보마다 창 계획 → 쌍 수 상한(limits.maxPairs) 배정 →
+   * 쌍마다 따로 추론 → 후보 점수 = 채점한 창 점수의 최댓값.
+   *   - 배정: 글 후보를 검색기 순서(byRrf)로 돌며 후보마다 min(창 계획 수, 남은 칸) 개 창을 준다. 멈추지 않는다 —
+   *     칸이 모자란 후보는 같은 고르는 규칙으로 남은 칸만큼 채점(부분 채점)하고, 칸이 0 이 된 뒤의 후보만 상한 밖이다.
+   *   - chunkedOrigins: 활성 청크(휴지통에 가지 않은 document_chunk 자식)가 있는 원본 노드 id. 그 원본은 첫 창만 채점한다.
+   *   - 쌍마다 따로 추론하므로 한 쌍의 점수는 함께 채점되는 다른 쌍과 무관하다(판정 R47).
+   *
+   * 돌려주는 순서(단계 D 설계 7.2 한 규칙):
+   *   - 채점 구역 = 검색기 순서에서 쌍을 못 받은(상한 밖) 첫 글 후보 앞까지의 자리. 모든 글이 쌍을 받았으면 전체다.
+   *   - results: ① 채점한 글을 리랭커 점수 내림차순(같으면 노드 번호)으로, ② 구역 안 이미지는 구역 안 검색기 자리
+   *     번호를 지켜 그 사이에 끼운다(positionPreserved). 합쳐서 앞 outputLimit 줄.
+   *   - unscored: ③ 구역 뒤 후보(글·이미지)를 검색기 순서로, results 와 합쳐 outputLimit 을 넘지 않게.
+   *     full 은 이것을 쓰지 않고(상한 밖으로 채우지 않음), index 는 results 뒤에 붙여 rerankScored:false 로 표시한다.
+   *   - 모델 부재(degrade)·채점할 글 0건: results = 검색기 순서 앞 outputLimit 줄, unscored 는 빈 배열, stats.scored=false.
    */
   async rerankWithStats(
     query: string,
     candidates: RetrievalResult[],
-  ): Promise<{ results: RerankedResult[]; stats: RerankStats }> {
+    limits: RerankLimits,
+    chunkedOrigins: ReadonlySet<number>,
+  ): Promise<{ results: RerankedResult[]; unscored: RetrievalResult[]; stats: RerankStats }> {
+    if (!Number.isInteger(limits.maxPairs) || limits.maxPairs < 1) {
+      throw new Error(`리랭커 쌍 수 상한(reranker.topK_input) 은 1 이상 정수여야 함 (받은 값 ${String(limits.maxPairs)})`);
+    }
+    if (!Number.isInteger(limits.outputLimit) || limits.outputLimit < 0) {
+      throw new Error(`리랭커가 돌려줄 줄 수(outputLimit) 는 0 이상 정수여야 함 (받은 값 ${String(limits.outputLimit)})`);
+    }
     if (candidates.length === 0) {
-      return { results: [], stats: NOT_SCORED_STATS };
+      return { results: [], unscored: [], stats: NOT_SCORED_STATS };
     }
 
-    // 입력 RRF score 내림차순 정렬(audit score 기준). 동점은 입력 순서 유지.
+    // 입력 RRF score 내림차순 정렬(audit score 기준). 동점은 노드 번호 오름차순.
     // 이 byRrf 순서가 retriever 가 매긴 진실의 순위 = 슬롯 보존의 기준이다.
-    const byRrf = [...candidates].sort((a, b) => b.score - a.score);
+    const byRrf = [...candidates].sort((a, b) => b.score - a.score || a.node.id - b.node.id);
 
-    if (!this.loaded || !this.tokenizer || !this.encoder) {
-      // graceful degrade: RRF 순서 그대로 상위 topKOutput. rerankerScore 없음.
+    // 분리(spec DCL-3): image_asset 은 cross-encoder 채점에서 제외해 RRF 순위 보존.
+    // texts 는 그 외 전부(캡션 노드 image_caption 포함 — content 가 글이라 채점 가능).
+    const texts = byRrf.filter((r) => r.node.sourceType !== "image_asset");
+
+    // graceful degrade(모델 미가용) 또는 이미지뿐이라 채점할 글이 없음: 빈 입력으로 모델을 부르지 않고
+    // 검색기 순서 그대로 상위 outputLimit 을 돌려준다. rerankerScore 를 만들지 않는다(No-fallback).
+    if (!this.loaded || !this.tokenizer || !this.encoder || this.pairOverhead === null || texts.length === 0) {
       return {
-        results: byRrf.slice(0, this.topKOutput) as RerankedResult[],
+        results: byRrf.slice(0, limits.outputLimit) as RerankedResult[],
+        unscored: [],
         stats: NOT_SCORED_STATS,
       };
     }
 
-    // 분리(spec DCL-3): image_asset 은 cross-encoder 채점에서 제외해 RRF 순위 보존.
-    // texts 는 그 외 전부(캡션 노드 image_caption 포함 — content 가 글이라 채점 가능).
-    // 둘 다 byRrf 순서를 유지한다(텍스트 채점 전, 이미지 슬롯 모두 RRF 순위 기준).
-    const texts = byRrf.filter((r) => r.node.sourceType !== "image_asset");
+    const scoredRun = await this.scoreWindows(query, texts, limits.maxPairs, chunkedOrigins);
+    const scoredIds = new Set(scoredRun.results.map((r) => r.node.id));
+    // 정렬 키만 rerankerScore — RRF finalScore(score)는 audit 용으로 보존.
+    const textReranked = [...scoredRun.results].sort(
+      (a, b) => b.components.rerankerScore! - a.components.rerankerScore! || a.node.id - b.node.id,
+    );
 
-    // 글만 cross-encoder 로 재정렬. 상위 topKInput 만 채점 대상(spec 11.1).
-    const textScored = texts.slice(0, this.topKInput);
+    // 채점 구역의 끝: 쌍을 못 받은 첫 글 후보의 자리. 배정은 검색기 순서로 앞에서부터 하므로 구역 안 글은 전부 채점됐다.
+    const firstUnscoredText = byRrf.findIndex(
+      (r) => r.node.sourceType !== "image_asset" && !scoredIds.has(r.node.id),
+    );
+    const zoneEnd = firstUnscoredText === -1 ? byRrf.length : firstUnscoredText;
 
-    // 빈 가드: 검색 결과가 이미지(image_asset)만이면 글 후보가 0건이라 채점할 글이
-    // 없다. 이때 cross-encoder(토크나이저·encoder)를 호출하면 빈 입력 배열에
-    // transformers 가 "text array must be non-empty" 를 던져 POST /search 가 500 을
-    // 낸다(spec §4.6 이미지 보관소에서 그림만 검색하는 정상 흐름). 호출 자체를
-    // 건너뛰고 textReranked 를 빈 배열로 둔다 — 가짜 점수를 만들지 않는다(No-fallback).
-    // 모든 슬롯이 image_asset 이라 아래 병합 루프가 byRrf(RRF score) 순위를 그대로
-    // 보존한다(DCL-3 — "이미지만이면 image_vec 순위 그대로").
-    let textReranked: RerankedResult[] = [];
-    let stats: RerankStats = NOT_SCORED_STATS;
-    if (textScored.length > 0) {
-      const docs = textScored.map((r) => r.node.content);
+    // 병합(슬롯 보존): 구역 안 자리를 앞에서부터 순회한다. 이미지 자리는 그 이미지를, 글 자리는 재정렬된 글을 차례로.
+    // 구역 안 글 자리 수와 채점된 글 수는 같아야 한다 — 어긋나면 빈 자리(undefined)를 넣지 않고 멈춘다.
+    const ordered: RerankedResult[] = [];
+    let ti = 0;
+    for (const slot of byRrf.slice(0, zoneEnd)) {
+      if (slot.node.sourceType === "image_asset") {
+        // 이미지 = 원래 검색기 순위 자리 그대로. 가짜 rerankerScore 안 붙인다(정직한 "재정렬 안 함").
+        ordered.push({ ...slot, positionPreserved: true });
+        continue;
+      }
+      const next = textReranked[ti];
+      if (next === undefined) {
+        throw new Error(
+          `리랭커 병합 계약 위반 — 채점 구역 안 글 자리(노드 ${slot.node.id})에 넣을 채점된 글이 없음 (채점된 글 ${textReranked.length}개)`,
+        );
+      }
+      ordered.push(next);
+      ti++;
+    }
+    if (ti !== textReranked.length) {
+      throw new Error(`리랭커 병합 계약 위반 — 채점된 글 ${textReranked.length}개 중 ${ti}개만 구역 안에 놓임`);
+    }
 
-      // batch: query 를 글 후보 수만큼 반복해 각 doc 과 pair 로 채점.
-      const tokenizeStart = performance.now();
-      const inputs = this.tokenizer(new Array(docs.length).fill(query), {
-        text_pair: docs,
-        padding: true,
-        truncation: true,
-        max_length: this.maxPairTokens,
+    const results = ordered.slice(0, limits.outputLimit);
+    const unscored = byRrf.slice(zoneEnd, zoneEnd + Math.max(0, limits.outputLimit - results.length));
+    return { results, unscored, stats: scoredRun.stats };
+  }
+
+  /** 글 후보(검색기 순서)에 쌍을 배정하고 쌍마다 따로 추론해 후보별 최댓값을 붙인다. */
+  private async scoreWindows(
+    rawQuery: string,
+    texts: RetrievalResult[],
+    maxPairs: number,
+    chunkedOrigins: ReadonlySet<number>,
+  ): Promise<{ results: RerankedResult[]; stats: RerankStats }> {
+    const tok = rerankTokenizerOf(this.tokenizer!);
+    const pairOverhead = this.pairOverhead!;
+    const budget = rerankQueryForBudget(rawQuery, tok, pairOverhead, this.maxPairTokens);
+    const query = budget.query;
+
+    const results: RerankedResult[] = [];
+    let remaining = maxPairs;
+    let pairs = 0;
+    let partialCandidates = 0;
+    let seqLen = 0;
+    let tokenizeMs = 0;
+    let inferMs = 0;
+    for (const candidate of texts) {
+      if (remaining === 0) break;
+      const plan = planRerankWindows(
+        candidate.node.content,
+        candidate.node.id,
+        query,
+        tok,
+        pairOverhead,
+        this.maxPairTokens,
+        chunkedOrigins.has(candidate.node.id),
+        RERANKER_WINDOW_SELECTION,
+        Math.min(RERANKER_MAX_WINDOWS_PER_CANDIDATE, remaining),
+      );
+      remaining -= plan.windows.length;
+      let best = -Infinity;
+      for (const window of plan.windows) {
+        const scored = await this.scorePair(query, window, candidate.node.id);
+        best = Math.max(best, scored.score);
+        seqLen = Math.max(seqLen, scored.seqLen);
+        tokenizeMs += scored.tokenizeMs;
+        inferMs += scored.inferMs;
+        pairs++;
+      }
+      const partial = plan.windows.length < plan.totalWindows;
+      if (partial) partialCandidates++;
+      results.push({
+        ...candidate,
+        components: {
+          ...candidate.components,
+          rerankerScore: best,
+          rerankWindows: { scored: plan.windows.length, total: plan.totalWindows },
+        },
+        ...(partial ? { rerankPartial: true as const } : {}),
       });
-      const tokenizeMs = performance.now() - tokenizeStart;
-      const inferStart = performance.now();
-      const output = (await this.encoder(inputs)) as {
-        logits: { tolist(): number[][] };
-      };
-      const inferMs = performance.now() - inferStart;
-      stats = {
+    }
+    return {
+      results,
+      stats: {
         scored: true,
-        pairs: docs.length,
-        seqLen: (inputs.input_ids as { dims: number[] }).dims[1]!,
+        scoredCandidates: results.length,
+        pairs,
+        seqLen,
         tokenizeMs,
         inferMs,
-      };
-      const rows = output.logits.tolist();
-      // bge-reranker = single-logit relevance → sigmoid 로 0~1 적합도.
-      const rerankerScores = rows.map((row) => sigmoid(row[0]!));
+        windows: pairs,
+        partialCandidates,
+        queryTruncated: budget.truncated,
+      },
+    };
+  }
 
-      // rerankerScore 를 components 에 더한다(audit score·다른 component 는 보존).
-      textReranked = textScored.map((r, i) => ({
-        ...r,
-        components: { ...r.components, rerankerScore: rerankerScores[i]! },
-      }));
-      // 정렬 키만 rerankerScore — RRF finalScore(score)는 audit 용으로 보존.
-      textReranked.sort(
-        (a, b) => b.components.rerankerScore! - a.components.rerankerScore!,
+  /**
+   * (질의, 창) 쌍 하나를 따로 추론한다(묶음 크기 1, 판정 R47). 창 계획이 쌍 길이를 maxPairTokens 안에 맞췄으므로
+   * 토크나이저에 잘라내기를 맡기지 않는다 — 넘으면 조용히 잘리게 두지 않고 노드 id 를 적은 오류로 멈춘다.
+   */
+  private async scorePair(
+    query: string,
+    window: string,
+    nodeId: number,
+  ): Promise<{ score: number; seqLen: number; tokenizeMs: number; inferMs: number }> {
+    const tokenizeStart = performance.now();
+    const inputs = this.tokenizer!(query, { text_pair: window, padding: false, truncation: false });
+    const tokenizeMs = performance.now() - tokenizeStart;
+    const seqLen = (inputs.input_ids as { dims: number[] }).dims[1]!;
+    if (seqLen > this.maxPairTokens) {
+      throw new Error(
+        `노드 ${nodeId} 의 리랭커 쌍이 ${seqLen}토큰 — reranker.maxPairTokens(${this.maxPairTokens}) 초과(창 계획이 맞추지 못함)`,
       );
     }
-
-    // 병합(슬롯 보존): 원래 byRrf 순서를 앞에서부터 순회하며 topKOutput 슬롯을 채운다.
-    //  - 이미지 슬롯이면 그 이미지를 RRF 순위 자리 그대로(rerankerScore 안 붙음 = undefined).
-    //  - 글 슬롯이면 cross-encoder 재정렬된 글을 순서대로 채운다.
-    // textReranked.length = min(글 수, topKInput). 글 슬롯은 result 가 topKOutput 에서
-    // 멈추므로 최대 topKOutput 개 — topKInput >= topKOutput 가정상 ti 가 범위를 안 넘는다.
-    const result: RerankedResult[] = [];
-    let ti = 0;
-    for (const slot of byRrf) {
-      if (result.length >= this.topKOutput) break;
-      if (slot.node.sourceType === "image_asset") {
-        // 이미지 = 원래 RRF 순위 자리 그대로. 가짜 rerankerScore 안 붙인다(정직한 "재정렬 안 함").
-        result.push(slot as RerankedResult);
-      } else {
-        result.push(textReranked[ti]!);
-        ti++;
-      }
-    }
-    return { results: result, stats };
+    const inferStart = performance.now();
+    const output = (await this.encoder!(inputs)) as { logits: { tolist(): number[][] } };
+    const inferMs = performance.now() - inferStart;
+    // bge-reranker = single-logit relevance → sigmoid 로 0~1 적합도.
+    return { score: sigmoid(output.logits.tolist()[0]![0]!), seqLen, tokenizeMs, inferMs };
   }
 }

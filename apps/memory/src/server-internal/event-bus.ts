@@ -7,7 +7,8 @@
  * 역할: 메모리 안에서 누군가 emit(type, payload) 를 부르면 (1) events 큐(Task 1
  * EventRepository)에 영구 적재하고 (2) 그 순간 열려 있는 모든 SSE 연결(구독자)에게
  * fan-out 한다. SSE 라우트(events.ts)가 subscribe 로 자기 송출 콜백을 등록하고,
- * 연결이 끊기면 unsubscribe 로 뺀다.
+ * 연결이 끊기면 unsubscribe 로 뺀다. 서버가 종료할 때는 closeAll 이 구독마다 받아 둔 닫기 함수를
+ * 불러 SSE 스트림을 서버 쪽에서 먼저 닫는다(단계 G 설계 5장 — 열린 SSE 가 종료를 막지 않게).
  *
  * 핵심 불변 — "알림 유실 0":
  *   - append 를 *먼저* 한다. fan-out 이 한 건도 못 가도 events 큐에는 남으므로,
@@ -46,11 +47,15 @@ export interface Subscription {
   readonly adapterId: string;
   /** 송출 콜백 — fan-out 시 호출. */
   readonly send: EventSubscriber;
+  /** 이 연결을 서버 쪽에서 닫는 함수 — 서버 종료 때 closeAll 이 부른다. */
+  readonly close: () => void;
 }
 
 export class EventBus implements EventPublisher {
   /** 현재 열린 SSE 연결들의 구독 set. emit 시 이 전부에 fan-out. */
   private readonly subscribers = new Set<Subscription>();
+  /** closeAll 이 한 번 불린 뒤(서버 종료 중)면 true. 그 뒤 붙는 구독은 바로 닫는다. */
+  private closing = false;
 
   constructor(private readonly events: EventRepository) {}
 
@@ -86,12 +91,21 @@ export class EventBus implements EventPublisher {
 
   /**
    * 한 SSE 연결을 구독에 추가한다. send 콜백은 이후 emit 마다 호출된다.
-   * adapterId 는 격리 로그 식별자(토큰 값 아님).
+   * adapterId 는 격리 로그 식별자(토큰 값 아님). close 는 그 연결을 서버 쪽에서 닫는 함수로,
+   * 서버 종료 때 closeAll 이 부른다(필수 — 닫을 방법이 없는 구독은 종료를 막는다).
+   * closeAll 뒤에 붙는 구독(종료 게이트는 지났지만 아직 구독 전이던 연결)은 목록에 넣지 않고
+   * 다음 microtask 에서 바로 닫는다 — 호출부가 돌려받은 핸들을 변수에 담은 뒤에 닫기가 불리게.
    *
    * @returns unsubscribe 에 넘길 Subscription 핸들.
    */
-  subscribe(adapterId: string, send: EventSubscriber): Subscription {
-    const sub: Subscription = { adapterId, send };
+  subscribe(adapterId: string, send: EventSubscriber, close: () => void): Subscription {
+    const sub: Subscription = { adapterId, send, close };
+    if (this.closing) {
+      queueMicrotask(() => {
+        closeSubscription(sub);
+      });
+      return sub;
+    }
     this.subscribers.add(sub);
     return sub;
   }
@@ -102,6 +116,23 @@ export class EventBus implements EventPublisher {
    */
   unsubscribe(sub: Subscription): void {
     this.subscribers.delete(sub);
+  }
+
+  /**
+   * 서버 종료 때 모든 구독을 떼고 각 연결의 닫기 함수를 부른다. 한 연결의 닫기가 throw 해도
+   * 나머지는 계속 닫는다 — 실패는 식별자(adapterId)만 console.warn 으로 남긴다.
+   *
+   * @returns 닫기 함수가 오류 없이 끝난 구독 수.
+   */
+  closeAll(): number {
+    this.closing = true;
+    const subs = [...this.subscribers];
+    this.subscribers.clear();
+    let closed = 0;
+    for (const sub of subs) {
+      if (closeSubscription(sub)) closed += 1;
+    }
+    return closed;
   }
 
   /** 현재 열린 구독 수(진단·테스트용). */
@@ -126,5 +157,16 @@ export class EventBus implements EventPublisher {
         );
       }
     }
+  }
+}
+
+/** 구독 하나의 닫기 함수를 부른다. throw 하면 식별자(adapterId)만 console.warn 으로 남기고 false. */
+function closeSubscription(sub: Subscription): boolean {
+  try {
+    sub.close();
+    return true;
+  } catch (err) {
+    console.warn(`[event-bus] 구독 닫기 실패 — adapterId=${sub.adapterId}: ${(err as Error).message}`);
+    return false;
   }
 }

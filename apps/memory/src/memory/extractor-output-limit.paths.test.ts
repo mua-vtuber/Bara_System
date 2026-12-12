@@ -94,6 +94,7 @@ describe("세 추출 경로가 같은 출력 한도 설정을 쓴다", () => {
     expect(chatRequests().length).toBe(0);
 
     const handle = startBackfillScheduler(api.extractor!, api.store, {
+      aiRecordsDecompose: () => false,
       intervalMs: 60_000,
       batchSize: 5,
       logPrefix: LOG_PREFIX,

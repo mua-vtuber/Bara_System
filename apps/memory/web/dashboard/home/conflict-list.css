@@ -1,0 +1,121 @@
+/* home/conflict-list.css — "충돌 확인" 화면. 색·간격·글자 크기는 ui/tokens.css 변수만 쓴다. */
+
+.conflict-list__count {
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  margin: 0 0 var(--sp-3);
+}
+
+.conflict-list__cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+
+.conflict-list__status {
+  margin: var(--sp-3) 0 0;
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+}
+
+.conflict-list__status:empty {
+  display: none;
+}
+
+.conflict-list__status[data-state="error"] {
+  color: var(--danger);
+}
+
+.conflict-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: var(--sp-4);
+  align-items: stretch;
+  background: var(--glass-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--sp-4);
+  box-shadow: var(--panel-glow);
+}
+
+.conflict-pair[aria-busy="true"] {
+  opacity: 0.7;
+}
+
+.conflict-pair__side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--sp-4);
+}
+
+.conflict-pair__excerpt {
+  margin: 0;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.conflict-pair__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+}
+
+.conflict-pair__badge {
+  color: var(--text-on-accent);
+  background: var(--accent);
+}
+
+.conflict-pair__badge[data-status="disputed"] {
+  background: var(--warn);
+}
+
+.conflict-pair__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: auto;
+}
+
+.conflict-pair__middle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  text-align: center;
+}
+
+.conflict-pair__feedback {
+  grid-column: 1 / -1;
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-soft);
+}
+
+.conflict-pair__feedback:empty {
+  display: none;
+}
+
+.conflict-pair__feedback[data-state="error"] {
+  color: var(--danger);
+}
+
+/* 좁은 폭에서는 두 글이 위아래로 쌓인다(dashboard.css 의 좁은 폭 기준과 같은 840px). */
+@media (max-width: 840px) {
+  .conflict-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

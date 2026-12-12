@@ -30,6 +30,7 @@ import { AnthropicClient } from "../llm/anthropic-client.ts";
 import type { ObservableLlmClient } from "../llm/types.ts";
 import { inputChildSource } from "../test-utils/extraction-placement.ts";
 import { MemoryExtractor } from "./extractor.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 const PROVIDER = process.env.BARA_TEST_LLM as
   | "ollama"
@@ -76,7 +77,7 @@ beforeAll(async () => {
   await embedder.load();
   db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   store = new SqliteMemoryStore(db, embedder);
-  extractor = new MemoryExtractor(client, store, embedder);
+  extractor = new MemoryExtractor(client, store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
 });
 
 afterAll(() => {

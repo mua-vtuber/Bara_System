@@ -12,6 +12,14 @@
 
 import { EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT } from "../memory/extractor-output-limit.ts";
 import { METADATA_INFER_MAX_OUTPUT_TOKENS_DEFAULT } from "../memory/metadata-infer-output-limit.ts";
+import { CONFLICT_MODES } from "./memory-settings-types.ts";
+import { CONFLICT_JUDGE_AI_RECORDS_MODES } from "./memory-settings-slots.ts";
+
+/**
+ * 정리 회차 단계 하나의 기본 예산 몫 — 일곱 단계 균등(2026-12-08 단계 F 설계 6.3, 판정 R61, 사용자 최종 확인 항목).
+ * 기본 배분(아래 stageAllocation)과 저장된 설정 이관(migrate-conflict-merge-keys.ts)이 이 값 하나를 읽는다.
+ */
+export const CLEANUP_STAGE_ALLOCATION_SHARE = 1 / 7;
 
 export const MEMORY_DEFAULTS = {
   db: {
@@ -55,6 +63,8 @@ export const MEMORY_DEFAULTS = {
       // 재측정되지 않았다 (근거 미재확인). timeoutMs=900000 (15분) = A1 CPU 추출이
       // 옛 120초를 넘겨 끊기던 흠을 푼다.
       forceJsonFormat: false,
+      // 충돌 판정의 AI 기록 보내기 — auto(외부 공급자이고 재분해가 꺼져 있으면 보내지 않음, 설계 16.10.6).
+      conflictJudgeAiRecords: CONFLICT_JUDGE_AI_RECORDS_MODES[0],
       timeoutMs: 900000,
       maxOutputTokens: EXTRACTOR_MAX_OUTPUT_TOKENS_DEFAULT,
       backfill: {
@@ -134,6 +144,10 @@ export const MEMORY_DEFAULTS = {
       userPatternsEnabled: true,
       userBoostersEnabled: true,
     },
+    // 2026-12-08 단계 B 설계 2.4(계획서 P1) — AI 가 쓴 기록은 기본으로 다시 쪼개지 않는다.
+    aiRecords: {
+      decompose: false,
+    },
   },
   metadataInfer: {
     enabled: true,
@@ -178,6 +192,11 @@ export const MEMORY_DEFAULTS = {
     // 항목·일정 자동 등록(2026-10-10 spec). default OFF — 대시보드 정리 AI 스위치가 함께 켠다.
     //   autoApply true = 확실한 것(코드 검사 통과)만 바로 반영. batchSize 10 은 잠정(평가로 확정).
     entityRegister: { enabled: false, autoApply: true, batchSize: 10 },
+    // 충돌 정리·중복 합치기(2026-12-08 단계 F 설계 5.2, 판정 R61). 기본 켬 — 켜짐은 후보 조회와 제안 넣기만 뜻한다.
+    //   적용은 대시보드에서 사람이 승인할 때뿐이다. 서버 자체 회차는 llm.cleanup.enabled(기본 끔) 아래에서만 돈다.
+    //   스키마(memory-schema-groups-conflict-merge.ts)는 이 값을 가져다 쓴다.
+    conflictResolve: { enabled: true, batchSize: 10 },
+    duplicateMerge: { enabled: true, batchSize: 10 },
     // 데이터 정리 AI 효율 가동 spec 5.B-2 — 관계 발굴 자동 반영 게이트. autoApply default
     //   false (신규 설치는 자동 그래프 엣지 반영이 opt-in). 기존 설치는 migrate-legacy-keys
     //   가 true 로 채운다. relation_summaries 행 저장은 이 값과 무관하게 유지.
@@ -203,12 +222,14 @@ export const MEMORY_DEFAULTS = {
       maxDurationMsPerCycle: 1800000,
       maxEstimatedInputTokensPerCall: 30000,
       stageAllocation: {
-        // 2026-10-10 사용자 결정 — 다섯 단계 균등.
-        regexStrengthen: 0.2,
-        summary: 0.2,
-        personLink: 0.2,
-        lensDraft: 0.2,
-        entityRegister: 0.2,
+        // 2026-12-08 단계 F 설계 6.3(판정 R61) — 일곱 단계 균등(옛 2026-10-10 다섯 단계 균등에 두 단계 합류).
+        regexStrengthen: CLEANUP_STAGE_ALLOCATION_SHARE,
+        summary: CLEANUP_STAGE_ALLOCATION_SHARE,
+        personLink: CLEANUP_STAGE_ALLOCATION_SHARE,
+        lensDraft: CLEANUP_STAGE_ALLOCATION_SHARE,
+        entityRegister: CLEANUP_STAGE_ALLOCATION_SHARE,
+        conflictResolve: CLEANUP_STAGE_ALLOCATION_SHARE,
+        duplicateMerge: CLEANUP_STAGE_ALLOCATION_SHARE,
       },
     },
   },
@@ -229,6 +250,8 @@ export const MEMORY_DEFAULTS = {
     enabled: true,
     cronTime: "04:00",
     retentionDays: 7,
+    // 검증 회차 최신 3개는 보존일이 지나도 남긴다 — 서버가 오래 실패해도 회차가 0개가 되지 않게(설계 Q1).
+    minKeepCount: 3,
     dir: "data/backups",
   },
   // P3 G3-c — events 큐 보존일. default 90 은 SSE 재연결 이어받기 윈도우보다 넉넉히
@@ -239,13 +262,15 @@ export const MEMORY_DEFAULTS = {
   search: {
     // C1/M5 (2026-06-18) — 충돌·중복 임계 default 를 -1 sentinel 로 바꿔 "모델
     // 연동" 의미로 만든다(baselineVectorCosine 과 같은 규칙). server.ts 가
-    // resolveModelSentinel 로 음수면 모델값(bge-m3 0.55/0.85/0.85)을 쓰고,
+    // resolveModelSentinel 로 음수면 모델값(factory.ts EMBEDDING_CONFLICT_THRESHOLDS 의
+    // conflictLow/conflictHigh/dedupSim)을 쓰고,
     // 사용자가 0..1 로 명시 저장하면 그 값을 보존한다.
     // 옛 고정 default(0.786/0.99)는 bge-m3 운영에서 닿지 못해 supersede·dedup 을
     // 조용히 끄던 흠이라 sentinel 로 교체한다.
     mergeSimThreshold: -1,
     conflictCheckMin: -1,
     conflictSameMax: -1,
+    conflictMode: CONFLICT_MODES[0],
     mentionBoost: 0.05,
     precisionStrengthWeight: 0.2,
     baselineFloorMode: "gate",
@@ -262,6 +287,9 @@ export const MEMORY_DEFAULTS = {
       mode: "absolute",
       absolute: -1,
       margin: -1,
+      // 단계 D 설계 6.5 — AI 경로 리랭커 점수 하한. -1 = 리랭커 모델 연동(factory RERANKER_RESULT_FLOORS),
+      // 0~1 = 사용자 지정. 서버 시작 때 한 번 정한다.
+      rerankerAbsolute: -1,
     },
     // T21(spec C) — index 회신 건수 상한. spec C 가 준 30~50 구간의 가운데 40.
     // 하드 최대 100 은 스키마·파싱이 함께 막는다(search-index-mode 토큰 산법).
@@ -276,7 +304,6 @@ export const MEMORY_DEFAULTS = {
     host: "local",
   },
   valueDecay: {
-    importanceDecay: 0.7,
     recencyHalfLifeDays: 30,
     importanceHalfLifeDays: 90,
   },

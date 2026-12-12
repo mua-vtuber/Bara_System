@@ -17,6 +17,7 @@
  */
 
 import type { LlmChatResult } from "../../llm/types.ts";
+import type { ConflictJudgeOffNotice } from "../conflict-judge-off.ts";
 import type {
   BudgetDecision,
   BudgetHook,
@@ -35,15 +36,22 @@ export type CycleStage =
   | "summary"
   | "personLink"
   | "lensDraft"
-  | "entityRegister";
+  | "entityRegister"
+  | "conflictResolve"
+  | "duplicateMerge";
 
-/** 예산 배분·집계·검증이 도는 전 단계 목록(단일 출처 — 새 단계 합류 시 여기 더한다). */
-const CYCLE_STAGES: readonly CycleStage[] = [
+/**
+ * 예산 배분·집계·검증이 도는 전 단계 목록(단일 출처 — 새 단계 합류 시 여기 더한다). 충돌 정리·중복 합치기는
+ * 2026-12-08 단계 F 설계 6.2 로 기존 다섯 뒤에 합류했다.
+ */
+export const CYCLE_STAGES: readonly CycleStage[] = [
   "regexStrengthen",
   "summary",
   "personLink",
   "lensDraft",
   "entityRegister",
+  "conflictResolve",
+  "duplicateMerge",
 ];
 
 /** 단계별 배분 비율(각 차원을 이 비율로 나눈다 — 합 1.0). */
@@ -151,13 +159,9 @@ export class CycleBudget {
     this.config = config;
     this.now = now;
     this.startedAt = now();
-    this.tallies = {
-      regexStrengthen: emptyTally(),
-      summary: emptyTally(),
-      personLink: emptyTally(),
-      lensDraft: emptyTally(),
-      entityRegister: emptyTally(),
-    };
+    this.tallies = Object.fromEntries(
+      CYCLE_STAGES.map((stage) => [stage, emptyTally()]),
+    ) as Record<CycleStage, StageTally>;
   }
 
   /** 한 단계의 예산 뷰(BudgetHook) 를 만든다 — executor 에 주입. */
@@ -334,6 +338,8 @@ export interface StageCycleRecord {
   memosResentAlone?: number;
   /** 처리 불가·실패 사유(최대 ENTITY_REGISTER_LIMITS.failureReasonsKept 개). */
   failureReasons?: string[];
+  /** conflictResolve·duplicateMerge 만 — 판정 AI 가 꺼져 후보를 만들지 못한다는 알림(R110). 판정기가 켜져 있으면 없다. */
+  conflictJudgeOff?: ConflictJudgeOffNotice;
 }
 
 /** 요약 로그 산출 입력(단계 기록 + usage + 도달 차원 + 소요 시간). */
@@ -359,6 +365,7 @@ export function formatCycleSummary(input: CycleSummaryInput): string {
         : "") +
       (r.alreadyProcessed !== undefined ? `, 이미 처리됨 ${r.alreadyProcessed}` : "") +
       (r.batchesSplit !== undefined ? `, 하나씩 다시 보낸 묶음 ${r.batchesSplit}(메모 ${r.memosResentAlone ?? 0})` : "") +
+      (r.conflictJudgeOff !== undefined ? `, ${r.conflictJudgeOff.message}` : "") +
       ")",
   );
   const stageBlock = stageParts.length > 0 ? stageParts.join(" | ") : "단계 처리 없음";

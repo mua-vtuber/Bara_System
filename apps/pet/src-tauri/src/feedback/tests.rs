@@ -266,3 +266,60 @@ fn old_timer_cannot_hide_new_feedback() {
     assert!(!store.should_hide(newest));
     assert_eq!(store.last_answer.as_ref().unwrap().id, "two");
 }
+
+/// A `duplicate` must carry the similar memory it names, and no other kind may carry one.
+#[test]
+fn duplicate_requires_its_duplicate_field_and_other_kinds_are_refused_one() {
+    let info = json!({"existingId":7,"similarity":0.9871,"excerpt":"가상 등대 마을의 수요 장터는 오후 네 시에 열린다."});
+    let valid = json!({"id":"d_1","kind":"duplicate","mode":"input","summary":"비슷한 메모가 이미 있어요",
+        "detail":"x","requestId":"r_1","duplicate":info});
+    let parsed = parse_feedback(valid.clone()).unwrap();
+    let duplicate = parsed.duplicate.as_ref().unwrap();
+    assert_eq!(duplicate.existing_id, 7);
+    assert!((duplicate.similarity - 0.9871).abs() < f64::EPSILON);
+    assert_eq!(duplicate.excerpt, "가상 등대 마을의 수요 장터는 오후 네 시에 열린다.");
+    assert!(matches!(parsed.kind, Kind::Duplicate));
+    assert_eq!(duration(Kind::Duplicate), duration(Kind::Error));
+
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("duplicate");
+    assert!(parse_feedback(missing).is_err(), "duplicate without its field");
+
+    let mut question = valid.clone();
+    question["mode"] = json!("question");
+    assert!(parse_feedback(question).is_err(), "duplicate from a question");
+
+    for (field, value) in [
+        ("existingId", json!(0)),
+        ("similarity", json!(1.5)),
+        ("similarity", json!(-0.1)),
+        ("excerpt", json!("가".repeat(700))),
+        ("extra", json!(true)),
+    ] {
+        let mut broken = valid.clone();
+        broken["duplicate"][field] = value;
+        assert!(parse_feedback(broken).is_err(), "duplicate.{field}");
+    }
+
+    for (kind, mode) in [
+        ("working", "input"),
+        ("saved", "input"),
+        ("error", "input"),
+        ("error", "question"),
+    ] {
+        let mut value = json!({"id":"a_1","kind":kind,"mode":mode,"summary":"x","detail":"x"});
+        value["duplicate"] = info.clone();
+        assert!(parse_feedback(value).is_err(), "{kind}/{mode} with duplicate");
+    }
+    let mut answer = json!({"id":"a_1","kind":"answer","mode":"question","summary":"x","detail":"x","answerOutcome":"found"});
+    answer["duplicate"] = info;
+    assert!(parse_feedback(answer).is_err(), "answer with duplicate");
+}
+
+#[test]
+fn duplicate_excerpt_is_masked_like_other_content() {
+    let parsed = parse_feedback(json!({"id":"d_1","kind":"duplicate","mode":"input","summary":"x","detail":"x",
+        "duplicate":{"existingId":3,"similarity":0.95,"excerpt":"연결 메모 Bearer abcdef"}}))
+    .unwrap();
+    assert!(parsed.duplicate.unwrap().excerpt.contains("[인증정보 생략]"));
+}

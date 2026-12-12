@@ -9,75 +9,51 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { conflictThresholdsOf } from "../embedding/factory.ts";
 import {
-  CONFLICT_SIM_HIGH,
-  CONFLICT_SIM_LOW,
-  IMPORTANCE_DECAY,
   OWNER_CONFLICT_SUBJECT,
   conflictSubjectKey,
-  decayedImportance,
   highSimilarityRoute,
   isConflictPair,
-  isConflictSimilarity,
+  isOriginConflictCheckable,
   shouldCheckConflict,
 } from "./conflict-checker.ts";
 
-describe("isConflictSimilarity", () => {
-  // bge-m3 단일 모델 기준 conflict band. 입력값은 절대값 대신 상수 기반으로 잡아
-  // 차후 조정에도 회귀 가드가 살아 있게.
-  test("below lower bound → false", () => {
-    expect(isConflictSimilarity(0.0)).toBe(false);
-    expect(isConflictSimilarity(CONFLICT_SIM_LOW - 0.001)).toBe(false);
-  });
-
-  test("at lower bound → true (inclusive)", () => {
-    expect(isConflictSimilarity(CONFLICT_SIM_LOW)).toBe(true);
-  });
-
-  test("in the band → true", () => {
-    const midband = (CONFLICT_SIM_LOW + CONFLICT_SIM_HIGH) / 2;
-    expect(isConflictSimilarity(midband)).toBe(true);
-  });
-
-  test("at upper bound → false (exclusive)", () => {
-    expect(isConflictSimilarity(CONFLICT_SIM_HIGH)).toBe(false);
-  });
-
-  test("above upper bound → false (duplicates handled elsewhere)", () => {
-    expect(isConflictSimilarity(CONFLICT_SIM_HIGH + 0.005)).toBe(false);
-    expect(isConflictSimilarity(1.0)).toBe(false);
-  });
-});
-
-describe("decayedImportance", () => {
-  test("multiplies by IMPORTANCE_DECAY", () => {
-    expect(decayedImportance(1.0)).toBeCloseTo(IMPORTANCE_DECAY, 5);
-    expect(decayedImportance(0.5)).toBeCloseTo(0.5 * IMPORTANCE_DECAY, 5);
-  });
-
-  test("never goes below 0", () => {
-    expect(decayedImportance(0)).toBe(0);
-    expect(decayedImportance(-1)).toBe(0);
-  });
-});
+/** 충돌 1차 거름 하한 — embedding/factory.ts 맵이 단일 출처(단계 H2). */
+const CONFLICT_SIM_LOW = conflictThresholdsOf("bge-m3").conflictLow;
 
 describe("shouldCheckConflict", () => {
-  test("fact + non-empty author → true", () => {
-    expect(shouldCheckConflict("fact", "alice")).toBe(true);
+  test("fact → true (저장 종류 기록이 없는 옛 글 포함)", () => {
+    expect(shouldCheckConflict("fact", null)).toBe(true);
+    expect(shouldCheckConflict("fact", "general")).toBe(true);
   });
 
-  test("preference + author → true", () => {
-    expect(shouldCheckConflict("preference", "bob")).toBe(true);
+  test("preference → true", () => {
+    expect(shouldCheckConflict("preference", "memo")).toBe(true);
   });
 
   test("triple/insight/episode → false (only fact/preference processed)", () => {
-    expect(shouldCheckConflict("triple", "alice")).toBe(false);
-    expect(shouldCheckConflict("insight", "alice")).toBe(false);
-    expect(shouldCheckConflict("episode", "alice")).toBe(false);
+    expect(shouldCheckConflict("triple", null)).toBe(false);
+    expect(shouldCheckConflict("insight", null)).toBe(false);
+    expect(shouldCheckConflict("episode", null)).toBe(false);
   });
 
-  test("empty author → false", () => {
-    expect(shouldCheckConflict("fact", "")).toBe(false);
+  // 단계 C 3.4 — 작성자 조건이 없어졌다. 작성자는 인자도 아니다(빈 작성자 글도 같은 판정).
+  test("질문·아이디어로 저장된 글은 검사하지 않는다(단계 C 3.3)", () => {
+    expect(shouldCheckConflict("fact", "question")).toBe(false);
+    expect(shouldCheckConflict("fact", "idea")).toBe(false);
+    expect(shouldCheckConflict("fact", "decision")).toBe(true);
+  });
+});
+
+describe("isOriginConflictCheckable (단계 C 16.1)", () => {
+  test("선호는 길이와 무관하게 참", () => {
+    expect(isOriginConflictCheckable("preference", "답변은 짧게. 코드 주석은 한국어로.")).toBe(true);
+  });
+  test("사실은 한 문장일 때만 참", () => {
+    expect(isOriginConflictCheckable("fact", "#회의, 배포는 금요일에 한다.")).toBe(true);
+    expect(isOriginConflictCheckable("fact", "배포는 금요일에 한다. 롤백은 운영팀이 맡는다.")).toBe(false);
+    expect(isOriginConflictCheckable("fact", "배포는 금요일에 한다\n롤백은 운영팀이 맡는다")).toBe(false);
   });
 });
 
@@ -115,33 +91,28 @@ describe("highSimilarityRoute", () => {
 });
 
 describe("isConflictPair", () => {
-  const pair = (similarity: number, newAuthor: string, existingAuthor: string,
+  // 작업 C-3c — 위쪽 갈래(충돌 상한·작성 AI 비교)를 지웠다. 하한 이상이고 본문이 다르면 판정기로 넘길 후보다.
+  const pair = (similarity: number,
     newContent = "답변은 영어로 해 주세요", existingContent = "답변은 한국어로 해 주세요") => isConflictPair({
-    similarity, simLow: CONFLICT_SIM_LOW, simHigh: CONFLICT_SIM_HIGH,
-    newAuthor, newContent, existingAuthor, existingContent,
+    similarity, simLow: CONFLICT_SIM_LOW, newContent, existingContent,
   });
 
-  test("충돌 하한 미만은 작성 AI 와 무관하게 후보가 아니다", () => {
-    expect(pair(CONFLICT_SIM_LOW - 0.001, "codex", "claude-code")).toBe(false);
+  test("충돌 하한 미만은 후보가 아니다", () => {
+    expect(pair(0)).toBe(false);
+    expect(pair(CONFLICT_SIM_LOW - 0.001)).toBe(false);
   });
 
-  test("중간 구간은 작성 AI 와 무관하게 후보다", () => {
-    expect(pair(CONFLICT_SIM_LOW, "claude-code", "claude-code")).toBe(true);
-    expect(pair(CONFLICT_SIM_HIGH - 0.001, "codex", "claude-code")).toBe(true);
+  test("하한 이상은 유사도가 아무리 높아도 후보다(같은 작성 AI 인지는 보지 않는다)", () => {
+    expect(pair(CONFLICT_SIM_LOW)).toBe(true);
+    expect(pair(0.99)).toBe(true);
+    expect(pair(1)).toBe(true);
   });
 
-  test("충돌 상한 이상은 작성 AI 가 다를 때만 후보다", () => {
-    expect(pair(CONFLICT_SIM_HIGH, "codex", "claude-code")).toBe(true);
-    expect(pair(0.99, "codex", "claude-code")).toBe(true);
-    expect(pair(CONFLICT_SIM_HIGH, "claude-code", "claude-code")).toBe(false);
-    expect(pair(0.99, "", "claude-code")).toBe(false);
-  });
-
-  test("정규화(NFC + 앞뒤 공백) 후 같은 본문은 작성 AI 가 달라도 후보가 아니다", () => {
+  test("정규화(NFC + 앞뒤 공백) 후 같은 본문은 후보가 아니다", () => {
     const text = "답변은 한국어로 해 주세요";
-    expect(pair(1, "codex", "claude-code", `  ${text.normalize("NFD")}
+    expect(pair(1, `  ${text.normalize("NFD")}
 `, text)).toBe(false);
     // 내부 공백은 정규화하지 않는다(contentHash 규칙) — 다른 본문이다.
-    expect(pair(0.99, "codex", "claude-code", "답변은  한국어로 해 주세요", text)).toBe(true);
+    expect(pair(0.99, "답변은  한국어로 해 주세요", text)).toBe(true);
   });
 });

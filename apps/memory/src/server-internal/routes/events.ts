@@ -58,9 +58,10 @@ const FALLBACK_MAX_LIMIT = 500;
 
 /**
  * SSE 스트림 경로. 라우트 등록과 권한 재확인(canUseScopedHttp)이 같은 값을 쓴다 —
- * token-scope.ts 의 SCOPED_HTTP_ROUTES 항목과 일치해야 한다.
+ * token-scope.ts 의 SCOPED_HTTP_ROUTES 항목과 일치해야 한다. 종료 게이트(shutdown-gate.ts)도
+ * 이 값으로 알림 스트림 요청을 가린다(index.ts 가 넘긴다).
  */
-const EVENTS_STREAM_PATH = "/events/stream";
+export const EVENTS_STREAM_PATH = "/events/stream";
 const EVENTS_STREAM_METHOD = "GET";
 
 /**
@@ -162,16 +163,36 @@ export function registerEventsRoutes(app: Hono, deps: EventsRoutesDeps): void {
         }
       };
 
-      // event-bus 구독 등록 — emit 마다 이 콜백이 record 를 큐에 넣고 루프를 깨운다.
-      // 콜백 자체는 동기·가벼움(배열 push + resolver 호출)이라 fan-out 격리에 안전.
-      const sub: Subscription = deps.eventBus.subscribe(adapterId, (record) => {
-        pending.push(record);
+      // 서버 종료 때 이벤트 버스 closeAll 이 부르는 닫기 함수. 구독·ping 을 떼고 대기 루프를
+      // 깨워 끝낸다 — 콜백이 끝나면 streamSSE 가 스트림을 닫고, 클라이언트는 기존 재연결로
+      // 다시 붙는다. 쌓인 pending 이벤트는 events 큐에 이미 있어 Last-Event-ID 로 이어받는다.
+      const closeForServerShutdown = (): void => {
+        if (aborted) return;
+        aborted = true;
+        clearPing();
+        deps.eventBus.unsubscribe(sub);
         if (wake) {
           const w = wake;
           wake = null;
           w();
         }
-      });
+        console.warn(`[events] SSE 연결 종료(서버 종료) — adapterId=${adapterId}`);
+      };
+
+      // event-bus 구독 등록 — emit 마다 이 콜백이 record 를 큐에 넣고 루프를 깨운다.
+      // 콜백 자체는 동기·가벼움(배열 push + resolver 호출)이라 fan-out 격리에 안전.
+      const sub: Subscription = deps.eventBus.subscribe(
+        adapterId,
+        (record) => {
+          pending.push(record);
+          if (wake) {
+            const w = wake;
+            wake = null;
+            w();
+          }
+        },
+        closeForServerShutdown,
+      );
 
       // 토큰 회수·교체·권한 변경 즉시 반영(SA-6). 판정이 실패하면 구독·ping 을 떼고 루프를
       // 끝낸다 — 콜백이 끝나면 streamSSE 가 스트림을 닫는다. 이미 쌓인 pending 이벤트도

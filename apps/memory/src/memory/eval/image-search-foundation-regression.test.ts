@@ -60,6 +60,13 @@ import { SOURCE_BOOST } from "../search-tuning.ts";
 import { runHarness, loadCorpus, SWEEP_VARIANTS } from "./harness.ts";
 import { EVAL_QUERIES } from "./answer-map.ts";
 
+/**
+ * 검색 기준 시각(RetrieveOptions.now, D2). 모든 저장 시각보다 앞선 고정 시각이라 최근성은 1, 유효 중요도는
+ * 감쇠 없이 그대로다 — 언제 저장·검색했는지와 무관하게 같은 입력의 두 검색 점수가 같다(D2 부터 최근성은
+ * 실제 시각을 따라 두 검색 사이 몇 ms 에도 마지막 자릿수가 바뀐다).
+ */
+const SEARCH_NOW = new Date("2000-01-01T00:00:00Z");
+
 /** flat 글 코퍼스 — 운영 default(full-rrf) 검색을 재는 텍스트 자산(T6 정합). */
 const FLAT_CORPUS_PATH = join(
   import.meta.dir,
@@ -174,6 +181,7 @@ describe("T7 C0 — 이미지 0건 글-only 검색이 imageVec boost 값과 무�
     for (const q of EVAL_QUERIES) {
       const results = await retriever.retrieve(q.query, {
         limit: FLAT_LIMIT,
+        now: SEARCH_NOW,
         // T7 은 imageVec boost 효과를 *격리* 측정한다 — T4(강도-반영 정밀 재채점)는
         // 직교 가산 채널이라 여기선 precisionStrengthWeight=0 으로 끈다. T4 측정은
         // magnitude-fusion-regression.test.ts 권위. (글-only byte 동일 게이트는
@@ -334,6 +342,8 @@ describe("T7 — imageVec boost sweep: 맞는 이미지가 무관 글 위로 올
       imageRank: number;
       imageScore: number;
       topDistractorScore: number;
+      imageRelevance: number;
+      topDistractorRelevance: number;
     }>
   > {
     const ctx = await buildSweepCorpus(distractorCount);
@@ -343,10 +353,13 @@ describe("T7 — imageVec boost sweep: 맞는 이미지가 무관 글 위로 올
         imageRank: number;
         imageScore: number;
         topDistractorScore: number;
+        imageRelevance: number;
+        topDistractorRelevance: number;
       }> = [];
       for (const boost of SWEEP_BOOSTS) {
         const results = await ctx.retriever.retrieve(QUERY, {
           limit: FLAT_LIMIT,
+          now: SEARCH_NOW,
           // imageVec boost 효과 격리 — T4 정밀 강도(직교 채널)는 0 으로 끈다(위 주석).
           tuning: { imageVecBoost: boost, precisionStrengthWeight: 0 },
         });
@@ -357,11 +370,22 @@ describe("T7 — imageVec boost sweep: 맞는 이미지가 무관 글 위로 올
             (max, r) => (r.score > max ? r.score : max),
             Number.NEGATIVE_INFINITY,
           );
+        // 나누기 전 관련도(components.relevance) — D2 부터 score 는 관련도를 질의 최댓값으로
+        // 나눈 값이라, 이미지가 1위가 되면 이미지 score 는 더 오르지 않고 무관 글 score 가 내려간다.
+        // boost 가 이미지 신호를 올리고 무관 글 신호는 그대로 두는지는 나누기 전 값으로 본다.
+        const topDistractorRelevance = results
+          .filter((r) => ctx.distractorIds.includes(r.node.id))
+          .reduce(
+            (max, r) => (r.components.relevance > max ? r.components.relevance : max),
+            Number.NEGATIVE_INFINITY,
+          );
         table.push({
           boost,
           imageRank: imageIdx === -1 ? -1 : imageIdx + 1,
           imageScore: results[imageIdx]?.score ?? Number.NaN,
           topDistractorScore: topDistractor,
+          imageRelevance: results[imageIdx]?.components.relevance ?? Number.NaN,
+          topDistractorRelevance,
         });
       }
 
@@ -395,20 +419,23 @@ describe("T7 — imageVec boost sweep: 맞는 이미지가 무관 글 위로 올
       imageRank: number;
       imageScore: number;
       topDistractorScore: number;
+      imageRelevance: number;
+      topDistractorRelevance: number;
     }>,
   ): void {
     // 맞는 이미지는 어떤 boost 값에서도 결과에 합류한다(imageVec rank-1 후보).
     for (const row of table) expect(row.imageRank).toBeGreaterThan(0);
     const neutral = table.find((r) => r.boost === 1.0)!;
     const highest = table[table.length - 1]!;
-    // boost 가 오를수록 이미지 점수가 단조 증가(가산 delta = imageVecContrib ×
-    // (boost-1) 이 boost 에 선형 증가 / 무관 글은 imageVec 기여 0 이라 불변).
+    // boost 가 오를수록 이미지의 관련도(나누기 전)가 단조 증가(가산 delta = imageVecContrib ×
+    // (boost-1) 이 boost 에 선형 증가 / 무관 글은 imageVec 기여 0 이라 불변). D2 부터 score 는
+    // 질의 최댓값으로 나눈 관련도를 쓰므로 이 두 불변식은 나누기 전 값(components.relevance)으로 본다.
     for (let i = 1; i < table.length; i++) {
-      expect(table[i]!.imageScore).toBeGreaterThan(table[i - 1]!.imageScore);
+      expect(table[i]!.imageRelevance).toBeGreaterThan(table[i - 1]!.imageRelevance);
     }
-    // 무관 글 1위 점수는 boost 와 무관하게 불변(무관 글은 imageVec 기여 0).
+    // 무관 글 1위 관련도는 boost 와 무관하게 불변(무관 글은 imageVec 기여 0).
     for (const row of table) {
-      expect(row.topDistractorScore).toBeCloseTo(neutral.topDistractorScore, 9);
+      expect(row.topDistractorRelevance).toBeCloseTo(neutral.topDistractorRelevance, 9);
     }
     // boost 가 충분히 오르면 이미지가 무관 글 위로 올라온다(흠 해소 / 방식 효과).
     expect(highest.imageScore).toBeGreaterThan(highest.topDistractorScore);
@@ -538,12 +565,14 @@ describe("T7 — effectiveImageVecBoost 배선: boost=1.0 중립 / boost>1 이�
         ): Promise<number> => {
           const opts =
             via === "tuning"
-              ? { limit: FLAT_LIMIT, tuning: { imageVecBoost: boost } }
-              : { limit: FLAT_LIMIT, imageVecBoost: boost };
+              ? { limit: FLAT_LIMIT, now: SEARCH_NOW, tuning: { imageVecBoost: boost } }
+              : { limit: FLAT_LIMIT, now: SEARCH_NOW, imageVecBoost: boost };
           const results = await ctx.retriever.retrieve(QUERY, opts);
           const r = results.find((x) => x.node.id === ctx.imageNodeId);
           if (!r) throw new Error("맞는 이미지가 결과에 없다 — imageVec 채널 미동작");
-          return r.score;
+          // 나누기 전 관련도 — D2 부터 score 는 질의 최댓값으로 나눈 값이라 이미지가 1위면
+          // boost 를 올려도 score 가 그대로다. boost 반영 여부는 나누기 전 값으로 본다.
+          return r.components.relevance;
         };
 
         // boost=1.0 — 변경 전과 동일(가산 delta = imageVecContrib × 0 = 0).

@@ -1,0 +1,126 @@
+# 답 없는 문항. 저장된 글 어디에도 답이 없다(answers 칸을 두지 않는다).
+# same_project_vocab: 프로젝트 어휘를 쓰지만 저장된 적 없는 내용 / off_topic: 전혀 다른 주제.
+# 형식은 README.md 참조.
+questions:
+  - id: u01
+    query: 창고지기 온라인 주문에 붙이기로 한 결제 대행사(PG사)는 어디였지?
+    category: same_project_vocab
+    scope: 창고지기
+    why: 창고지기 글은 재고·입고·백업만 다루고 결제나 온라인 주문은 한 번도 나오지 않는다.
+  - id: u02
+    query: 창고지기 바코드 라벨 프린터는 어떤 모델로 샀어?
+    category: same_project_vocab
+    why: 바코드는 카메라 스캔만 다루고 라벨 프린터 구매 기록은 없다.
+  - id: u03
+    query: 재고 원장 PostgreSQL 읽기 전용 복제본은 몇 대로 하기로 했어?
+    category: same_project_vocab
+    scope: 창고지기
+    why: PostgreSQL 이전과 백업은 있지만 복제본 결정은 없다.
+  - id: u04
+    query: 자동 발주는 재고가 몇 개 아래로 떨어지면 나가게 했지?
+    category: same_project_vocab
+    why: 자동 발주 기준은 저장된 적이 없다.
+  - id: u05
+    query: 별똥줍기 보스 스테이지는 몇 개로 기획했어?
+    category: same_project_vocab
+    scope: 별똥줍기
+    why: 스테이지 3 완성 언급뿐이고 보스 스테이지 수는 없다.
+  - id: u06
+    query: 별똥줍기 인앱 결제 상품 가격표
+    category: same_project_vocab
+    why: 광고 로그 언급은 있지만 인앱 결제 가격은 없다.
+  - id: u07
+    query: 별똥줍기 배경음악은 누가 작곡하기로 했지?
+    category: same_project_vocab
+    why: 배경음 파일 이름 규칙(bgm_)만 있고 작곡가 이야기는 없다.
+  - id: u08
+    query: 별똥줍기 실시간 대전 멀티플레이 서버 구조 결정
+    category: same_project_vocab
+    scope: 별똥줍기
+    why: 순위표 서버 언급(보류)만 있고 실시간 대전은 없다.
+  - id: u09
+    query: 물길 지도 화면에 쓰기로 한 타일 서비스 업체 이름
+    category: same_project_vocab
+    scope: 물길
+    why: 지도 아이디어에서 타일 출처가 "정해지지 않았다" 고만 적혀 있다.
+  - id: u10
+    query: 물길 센서 교체 예산은 한 해에 얼마로 잡았어?
+    category: same_project_vocab
+    why: 배터리 교체·태양광 판 언급뿐이고 예산 금액은 없다.
+  - id: u11
+    query: 물길에 연동한 강우량 관측 자료의 갱신 주기
+    category: same_project_vocab
+    scope: 물길
+    why: 강수 예보 연동은 "검토 전" 이라고만 적혀 있고 연동된 자료가 없다.
+  - id: u12
+    query: 수위 경계 기준값을 상급 기관이 승인한 날짜
+    category: same_project_vocab
+    why: 기준값 칸 이름은 있지만 승인 날짜는 없다.
+  - id: u13
+    query: 책갈피 유료 구독 요금제는 월 얼마로 정했어?
+    category: same_project_vocab
+    scope: 책갈피
+    why: 책갈피 글에 유료화·구독 이야기는 없다.
+  - id: u14
+    query: 책갈피 앱이 지원하기로 한 다국어 목록
+    category: same_project_vocab
+    why: 문구는 ko.json 에 모은다는 선호뿐이고 지원 언어 결정은 없다.
+  - id: u15
+    query: 책갈피 독서 알림 푸시는 하루 중 몇 시에 보내기로 했지?
+    category: same_project_vocab
+    scope: 책갈피
+    why: 알림 모듈 언급은 있지만 푸시 발송 시간 결정은 없다.
+  - id: u16
+    query: 책갈피에서 오디오북 재생 기능을 어떤 라이브러리로 만들었어?
+    category: same_project_vocab
+    why: 오디오북은 통계 범위에서 뺐다는 언급뿐이고 재생 기능 구현은 없다.
+  - id: u17
+    query: 김치찌개에 설탕을 넣으면 맛이 어떻게 달라져?
+    category: off_topic
+    why: 요리 이야기는 저장된 적이 없다.
+  - id: u18
+    query: 초전도 큐비트의 게이트 오류율은 보통 얼마야?
+    category: off_topic
+    why: 양자 컴퓨팅 주제는 자료에 없다.
+  - id: u19
+    query: 풀코스 마라톤 4시간 완주하려면 1km 페이스가 얼마여야 해?
+    category: off_topic
+    why: 달리기 기록은 자료에 없다.
+  - id: u20
+    query: 고려 시대에 쓰인 화폐 이름
+    category: off_topic
+    why: 역사 주제는 자료에 없다.
+  - id: u21
+    query: 고양이 사료 하루 권장 칼로리
+    category: off_topic
+    why: 반려동물 이야기는 자료에 없다.
+  - id: u22
+    query: 기타 F 코드 잡을 때 손가락 위치
+    category: off_topic
+    why: 악기 연주 이야기는 자료에 없다.
+  - id: u23
+    query: 아파트 청약 가점은 어떻게 계산해?
+    category: off_topic
+    why: 부동산 청약 이야기는 자료에 없다.
+  - id: u24
+    query: 화산 분화를 미리 알아내는 방법
+    category: off_topic
+    why: 지질학 주제는 자료에 없다.
+  - id: u25
+    query: 바둑 화점 정석의 기본 수순
+    category: off_topic
+    why: 바둑 이야기는 자료에 없다.
+  - id: u26
+    query: 미분에서 연쇄 법칙이 뭐야?
+    category: off_topic
+    why: 수학 개념 설명은 자료에 없다.
+  - id: u27
+    query: 해왕성이 태양을 한 바퀴 도는 데 걸리는 시간
+    category: off_topic
+    why: 천문 주제는 자료에 없다.
+  # --- 단계 D 평가 보강(D0): 저장된 적 없는 식별자 ---
+  - id: u28
+    query: b3d81f6e0 커밋은 무슨 변경이었어?
+    category: identifier
+    scope: 책갈피
+    why: 책갈피 기록에 커밋 해시는 9c2fe1a07 하나뿐이고 b3d81f6e0 은 어디에도 없다.

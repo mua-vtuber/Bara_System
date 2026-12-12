@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { CleanupResult } from "../shared/contracts.ts";
+import { CONFLICT_JUDGE_SETTING_KEY, type CleanupResult } from "../shared/contracts.ts";
 import { messages } from "./messages.ts";
 import { cleanupAvailability, cleanupFailureReason, cleanupRejectionReason, cleanupResultText, cleanupRunNotice } from "./cleanup.ts";
 
@@ -166,4 +166,77 @@ test("rejections and skips together: an error notice with both counts, the parag
     messages.cleanup.resultRejected(1, messages.cleanup.rejectionReasons.self_match),
     messages.cleanup.resultSkipped(1, messages.cleanup.failureReasons.FORBIDDEN),
   ].join(" "));
+});
+
+// 2026-12-08 결점 수정 R111 Jx2-7: when the cleanup server's conflict judge is off, the conflictResolve and
+// duplicateMerge stages make no candidates; the run's zero carries that reason, with the fix that matches the
+// server's own cause (only a setting that is off is told to be turned on).
+// R112 Jx4-1: that zero is not a success. The notice is a "확인 필요" (warning) one that names the cause, and every
+// cause the screen shows is the Pet's own sentence for the server's cause kind -- never the server's reason text --
+// with the setting's name taken from the Pet's constant.
+const SERVER_REASON = "llm.extractor.enabled 가 false (server sentence)";
+const settingOff: CleanupResult = { submitted: 0, noFinding: 0, skipped: 0, judgeOff: [
+  { stage: "conflictResolve", cause: "setting_off", settingKey: CONFLICT_JUDGE_SETTING_KEY, reason: SERVER_REASON, pendingMemories: 3 },
+  { stage: "duplicateMerge", cause: "setting_off", settingKey: CONFLICT_JUDGE_SETTING_KEY, reason: SERVER_REASON, pendingMemories: 3, pendingPairs: 2 },
+] };
+
+test("a judge-off notice from the server explains the zero, once, with the cause and fix of its kind", () => {
+  const cause = messages.cleanup.judgeOff.cause.setting_off(CONFLICT_JUDGE_SETTING_KEY);
+  expect(cleanupResultText(settingOff)).toBe([
+    messages.cleanup.resultCounts(0, 0),
+    messages.cleanup.judgeOff.summary(3, 2),
+    messages.cleanup.judgeOff.causeLine(cause),
+    messages.cleanup.judgeOff.fix.setting_off(CONFLICT_JUDGE_SETTING_KEY),
+  ].join(" "));
+  expect(cleanupResultText(settingOff)).not.toContain("server sentence");
+});
+
+test("a run whose zero comes from a judge that is off shows a warning notice with the cause, not a success", () => {
+  const cause = messages.cleanup.judgeOff.cause.setting_off(CONFLICT_JUDGE_SETTING_KEY);
+  expect(cleanupRunNotice(settingOff)).toEqual({ text: messages.cleanup.judgeOff.notice(0, cause), kind: "warning" });
+  expect(cleanupRunNotice(settingOff).text).toContain(CONFLICT_JUDGE_SETTING_KEY);
+  expect(cleanupRunNotice(settingOff).text).not.toContain("server sentence");
+  // Proposals from the other stages are counted in the same warning.
+  expect(cleanupRunNotice({ ...settingOff, submitted: 2 })).toEqual({ text: messages.cleanup.judgeOff.notice(2, cause), kind: "warning" });
+  // A run that also skipped candidates for a recorded failure stays an error: the more serious notice wins.
+  const failed: CleanupResult = { ...settingOff, skipped: 1, failures: [{ stage: "personLink", code: "FORBIDDEN", message: "not allowed" }] };
+  expect(cleanupRunNotice(failed).kind).toBe("error");
+});
+
+test("a judge that could not be built names that cause without telling a setting to be turned on", () => {
+  const keyMissing: CleanupResult = { submitted: 0, noFinding: 0, skipped: 0, judgeOff: [
+    { stage: "conflictResolve", cause: "client_unavailable", reason: "anthropic: llm.extractor.anthropicApiKey 이 비어 있음", pendingMemories: 1 },
+  ] };
+  const text = cleanupResultText(keyMissing);
+  expect(text).toContain(messages.cleanup.judgeOff.cause.client_unavailable);
+  expect(text).toContain(messages.cleanup.judgeOff.fix.client_unavailable);
+  expect(text).not.toContain("anthropicApiKey");
+  expect(text).not.toContain("켜고");
+  expect(cleanupRunNotice(keyMissing)).toEqual({ text: messages.cleanup.judgeOff.notice(0, messages.cleanup.judgeOff.cause.client_unavailable), kind: "warning" });
+  const providerNone: CleanupResult = { submitted: 0, noFinding: 0, skipped: 0, judgeOff: [
+    { stage: "conflictResolve", cause: "provider_none", reason: "none", pendingMemories: 0 },
+  ] };
+  expect(cleanupResultText(providerNone)).toContain(messages.cleanup.judgeOff.fix.provider_none);
+});
+
+test("a judge-off cause the Pet does not know is named as unknown, without the server's reason or a guessed fix", () => {
+  const result: CleanupResult = { submitted: 0, noFinding: 0, skipped: 0, judgeOff: [
+    { stage: "duplicateMerge", cause: "future_cause", reason: "새 사유", pendingMemories: 0, pendingPairs: 0 },
+  ] };
+  const cause = messages.cleanup.judgeOff.cause.unknown("future_cause");
+  expect(cleanupResultText(result)).toBe([
+    messages.cleanup.resultCounts(0, 0), messages.cleanup.judgeOff.summary(0, 0), messages.cleanup.judgeOff.causeLine(cause),
+  ].join(" "));
+  expect(cleanupResultText(result)).not.toContain("새 사유");
+  expect(cleanupRunNotice(result)).toEqual({ text: messages.cleanup.judgeOff.notice(0, cause), kind: "warning" });
+});
+
+test("a setting_off notice naming a setting the Pet does not know is not told to turn on the Pet's setting", () => {
+  const result: CleanupResult = { submitted: 0, noFinding: 0, skipped: 0, judgeOff: [
+    { stage: "conflictResolve", cause: "setting_off", settingKey: "llm.judge.enabled", reason: "off", pendingMemories: 1 },
+  ] };
+  const text = cleanupResultText(result);
+  expect(text).toContain(messages.cleanup.judgeOff.cause.unknown("setting_off"));
+  expect(text).not.toContain(CONFLICT_JUDGE_SETTING_KEY);
+  expect(text).not.toContain("llm.judge.enabled");
 });

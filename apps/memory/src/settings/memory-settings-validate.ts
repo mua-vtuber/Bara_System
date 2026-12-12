@@ -11,6 +11,7 @@ import {
   MEMORY_SCHEMA,
   type MemoryGroupKey,
 } from "./memory-schema";
+import { CONFLICT_MODES } from "./memory-settings-types";
 
 /** 설정 검증 결과 — ok=false 면 errors 에 사람이 읽는 사유 목록. */
 export interface ValidationResult {
@@ -37,7 +38,40 @@ export function validateMemorySettings(value: unknown): ValidationResult {
     validateGroup(groupKey, group as Record<string, unknown>, errors);
   }
   errors.push(...backfillRetryDelayErrors(root));
+  const rerankerFloorProblem = rerankerAbsoluteErrorOf(root);
+  if (rerankerFloorProblem !== null) errors.push(rerankerFloorProblem);
   return { ok: errors.length === 0, errors };
+}
+
+/** 리랭커 점수 하한 칸에서 "모델 연동"을 뜻하는 값(단계 D 설계 6.5). */
+export const RERANKER_ABSOLUTE_MODEL_SENTINEL = -1;
+
+/**
+ * search.resultFloor.rerankerAbsolute 는 -1(모델 연동) 또는 0~1(사용자 지정)만 받는다(설계 6.5).
+ * 스키마의 minimum/maximum(-1~1)만으로는 -0.5 같은 사이 값을 막지 못해 따로 본다. 맞으면 null.
+ */
+export function rerankerAbsoluteError(value: unknown): string | null {
+  if (typeof value !== "number") return null; // 형 검사는 스키마 칸 검사가 이미 알린다.
+  if (value === RERANKER_ABSOLUTE_MODEL_SENTINEL || (value >= 0 && value <= 1)) return null;
+  return `search.resultFloor.rerankerAbsolute: ${RERANKER_ABSOLUTE_MODEL_SENTINEL}(모델 연동) 또는 0~1 만 허용, 받은 값 ${value}`;
+}
+
+function rerankerAbsoluteErrorOf(root: Record<string, unknown>): string | null {
+  const search = root.search;
+  if (typeof search !== "object" || search === null) return null;
+  const floor = (search as Record<string, unknown>).resultFloor;
+  if (typeof floor !== "object" || floor === null) return null;
+  return rerankerAbsoluteError((floor as Record<string, unknown>).rerankerAbsolute);
+}
+
+/**
+ * search.conflictMode 가 허용 값(CONFLICT_MODES)인지 본다. 아니면 칸 이름과 받은 값을 적은 사유를, 맞으면 null 을 돌려준다.
+ * 저장 검증(validateField 의 enum)과 같은 문구다. 읽기 경로는 전체 스키마 검증을 돌리지 않아, 손으로 고친 파일의
+ * 모르는 값이 조용히 통과해 충돌 처리가 엉뚱하게 도는 것을 막으려고 getMemorySettings 가 이 함수를 따로 부른다.
+ */
+export function conflictModeError(value: unknown): string | null {
+  if ((CONFLICT_MODES as readonly unknown[]).includes(value)) return null;
+  return `search.conflictMode: enum 미일치 (${CONFLICT_MODES.join("|")}), 받은 값 ${JSON.stringify(value)}`;
 }
 
 /** 재시도 두 칸 관계를 보는 슬롯 — 추출(extractor)과 캡션(vision) 백필 둘 다 본다. */
@@ -261,7 +295,7 @@ function validateField(
   }
   // enum
   if (schema.enum && !schema.enum.includes(value as string)) {
-    errors.push(`${path}: enum 미일치 (${schema.enum.join("|")})`);
+    errors.push(`${path}: enum 미일치 (${schema.enum.join("|")}), 받은 값 ${JSON.stringify(value)}`);
     return;
   }
   // format: uri — 빈 문자열은 "미설정" 의미로 허용 (Phase 5.6 W5 두 슬롯 정합).

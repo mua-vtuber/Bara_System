@@ -20,6 +20,7 @@
  *      경로엔 무영향 — 회귀 0).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterAll,
   afterEach,
@@ -69,6 +70,7 @@ beforeEach(() => {
   const assetStore = new AssetStore(dir);
   const settings = getMemorySettings("/nonexistent-default-plaintext-kind-scope-test", "/nonexistent-default-plaintext-kind-scope-test.secrets.json");
   app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

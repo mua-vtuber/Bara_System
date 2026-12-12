@@ -50,6 +50,7 @@ export const ENTITY_REGISTER_STRINGS = {
     similar: "비슷한 기존 이름이 있습니다.",
     honorific: "이름 끝에 호칭이 붙었을 수 있습니다.",
     auto_apply_off: "바로 반영이 꺼져 있어 확인을 받습니다.",
+    auto_check_failed: "이름이 낱말 안쪽에서만 맞았거나, 이름이 너무 짧거나, 분류 단어이거나, AI 가 쓴 기록이라 바로 반영하지 않고 확인을 받습니다.",
   } as Record<string, string>,
   scheduleReasonLabels: {
     relative: "날짜가 상대 표현이라 확인이 필요합니다.",

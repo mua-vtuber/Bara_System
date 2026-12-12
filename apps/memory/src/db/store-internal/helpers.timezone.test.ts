@@ -15,6 +15,7 @@ import {
   nowKst,
   pastCutoffInZone,
   setTimeZone,
+  zonedTimestampToDate,
 } from "./helpers.ts";
 
 const DEFAULT_ZONE = "Asia/Seoul";
@@ -85,5 +86,73 @@ describe("설정 시간대 인프라 (P3 G3-b)", () => {
     expect(getConfiguredTimeZone()).toBe("UTC");
     expect(() => setTimeZone("America/New_York")).not.toThrow();
     expect(getConfiguredTimeZone()).toBe("America/New_York");
+  });
+});
+
+describe("zonedTimestampToDate — 저장 시각 글자 해석(D2 / 설계 10.3)", () => {
+  test("시간대 표기 없는 글자는 Asia/Seoul 벽시계로 읽는다", () => {
+    expect(zonedTimestampToDate("2026-12-08 09:00:00", "Asia/Seoul")?.toISOString()).toBe(
+      "2026-12-08T00:00:00.000Z",
+    );
+  });
+
+  test("zone 을 안 주면 설정 시간대를 따른다", () => {
+    expect(zonedTimestampToDate("2026-12-08 09:00:00")?.toISOString()).toBe(
+      "2026-12-08T00:00:00.000Z",
+    );
+    setTimeZone("UTC");
+    expect(zonedTimestampToDate("2026-12-08 09:00:00")?.toISOString()).toBe(
+      "2026-12-08T09:00:00.000Z",
+    );
+  });
+
+  test("Z·오프셋이 붙은 글자는 그 시각 그대로", () => {
+    expect(zonedTimestampToDate("2026-12-08T09:00:00Z")?.toISOString()).toBe(
+      "2026-12-08T09:00:00.000Z",
+    );
+    expect(zonedTimestampToDate("2026-12-08T09:00:00+09:00")?.toISOString()).toBe(
+      "2026-12-08T00:00:00.000Z",
+    );
+    expect(zonedTimestampToDate("2026-12-08 09:00:00-0500", "Asia/Seoul")?.toISOString()).toBe(
+      "2026-12-08T14:00:00.000Z",
+    );
+  });
+
+  test("T 구분자·소수 초·날짜만 있는 글자", () => {
+    expect(zonedTimestampToDate("2026-12-08T09:00:00.250", "Asia/Seoul")?.toISOString()).toBe(
+      "2026-12-08T00:00:00.250Z",
+    );
+    expect(zonedTimestampToDate("2026-12-08", "Asia/Seoul")?.toISOString()).toBe(
+      "2026-12-07T15:00:00.000Z",
+    );
+  });
+
+  test("일광 절약 시간대 — 여름·겨울 차이를 따른다", () => {
+    expect(zonedTimestampToDate("2026-07-01 12:00:00", "America/New_York")?.toISOString()).toBe(
+      "2026-07-01T16:00:00.000Z",
+    );
+    expect(zonedTimestampToDate("2026-01-15 12:00:00", "America/New_York")?.toISOString()).toBe(
+      "2026-01-15T17:00:00.000Z",
+    );
+  });
+
+  test("깨진 글자·없는 날짜는 null", () => {
+    expect(zonedTimestampToDate("not-a-date")).toBeNull();
+    expect(zonedTimestampToDate("")).toBeNull();
+    expect(zonedTimestampToDate("2026-13-01 00:00:00")).toBeNull();
+    expect(zonedTimestampToDate("2026-02-30 00:00:00")).toBeNull();
+    expect(zonedTimestampToDate("2026-12-08 25:00:00")).toBeNull();
+  });
+
+  test("모르는 시간대 이름은 이름을 적은 오류", () => {
+    expect(() => zonedTimestampToDate("2026-12-08 09:00:00", "Mars/Olympus")).toThrow(/zonedTimestampToDate: .*Mars\/Olympus/);
+  });
+
+  test("nowKst 로 적은 글자를 다시 읽으면 지금 시각(초 단위)", () => {
+    const before = Math.floor(Date.now() / 1000) * 1000;
+    const read = zonedTimestampToDate(nowKst())!.getTime();
+    const after = Date.now();
+    expect(read).toBeGreaterThanOrEqual(before);
+    expect(read).toBeLessThanOrEqual(after);
   });
 });

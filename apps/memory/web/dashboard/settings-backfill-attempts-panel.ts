@@ -6,6 +6,10 @@
  * 즉시 실행하지 않는다(다음 주기에 다시 후보). 처음 그릴 때·[새로 고침]·다시 시도 뒤에만 불러온다(주기 자동 갱신 없음 —
  * 문서 OCR 상태 패널과 같다). 불러오기·다시 시도 실패는 빈 목록으로 보이지 않고 빨간 줄에 서버 오류 문장을 그대로 보인다.
  * 응답에 칸이 빠지면 칸 이름을 든 오류로 멈춘다(readBackfillAttemptsStatus).
+ *
+ * 저장 뒤 충돌 검사(kind=conflict_scan)는 응답의 scanStatus 로 머리 줄을 더 그린다(2026-12-08 단계 C 설계 16.10.5) — 판정 AI
+ * 이름 또는 꺼진 사유, 이어서 판정할 기록 수, AI 기록 판정 꺼짐으로 보내지 않은 쌍이 있는 기록 수와 그 사유, 판정 예산,
+ * 재시작 안내. scanStatus 가 빠진 conflict_scan 응답은 칸 이름을 든 오류로 멈춘다.
  */
 import { apiFetch } from "./api-fetch";
 import { parseResponseError } from "./settings-document-ocr-controls";
@@ -17,6 +21,7 @@ import {
   type BackfillAttemptStatusItem,
   type BackfillAttemptsStatusResponse,
   type BackfillRetryRequest,
+  type ConflictScanStatus,
 } from "../../src/memory/backfill-attempts/contract";
 
 export interface BackfillAttemptsPanel {
@@ -76,7 +81,44 @@ export function readBackfillAttemptsStatus(raw: unknown, kind: BackfillAttemptKi
       throw new Error(L.responseFieldInvalid(`${path}.nextRetryAt`, "문자열 또는 null"));
     }
   });
+  if (kind === "conflict_scan") readConflictScanStatus(rec.scanStatus);
   return raw as BackfillAttemptsStatusResponse;
+}
+
+/** conflict_scan 응답의 scanStatus 모양 확인 — 빠진 칸은 이름을 든 오류(꺼짐·0 으로 읽지 않음). */
+function readConflictScanStatus(raw: unknown): void {
+  if (raw === null || typeof raw !== "object") throw new Error(L.responseFieldInvalid("scanStatus", "객체"));
+  const st = raw as Record<string, unknown>;
+  const path = (key: string) => `scanStatus.${key}`;
+  if (typeof st.judgeEnabled !== "boolean") throw new Error(L.responseFieldInvalid(path("judgeEnabled"), "참거짓"));
+  for (const key of ["judgeModel", "reason", "aiRecordsReason"] as const) {
+    if (st[key] !== null && typeof st[key] !== "string") throw new Error(L.responseFieldInvalid(path(key), "문자열 또는 null"));
+  }
+  for (const key of ["partialTargets", "aiBlockedTargets", "budgetPerWindow"] as const) {
+    if (typeof st[key] !== "number") throw new Error(L.responseFieldInvalid(path(key), "숫자"));
+  }
+  if (st.aiRecordsJudging !== "on" && st.aiRecordsJudging !== "off") {
+    throw new Error(L.responseFieldInvalid(path("aiRecordsJudging"), "on 또는 off"));
+  }
+  if (st.restartNote !== true) throw new Error(L.responseFieldInvalid(path("restartNote"), "true"));
+  if (st.judgeEnabled === true && typeof st.judgeModel !== "string") throw new Error(L.responseFieldInvalid(path("judgeModel"), "문자열"));
+  if (st.judgeEnabled === false && typeof st.reason !== "string") throw new Error(L.responseFieldInvalid(path("reason"), "문자열"));
+}
+
+function requiredText(value: string | null, key: string): string {
+  if (value === null) throw new Error(L.responseFieldInvalid(`scanStatus.${key}`, "문자열"));
+  return value;
+}
+
+/** 충돌 검사 판정 상태 → 머리 줄들. */
+function describeConflictScanStatus(st: ConflictScanStatus): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  if (st.judgeEnabled) out.push(line(L.scanJudge(requiredText(st.judgeModel, "judgeModel"))));
+  else out.push(line(L.scanDisabled(requiredText(st.reason, "reason")), ERROR_LINE_CLASS));
+  out.push(line(L.scanPartial(st.partialTargets)), line(L.scanAiBlocked(st.aiBlockedTargets)));
+  if (st.aiRecordsJudging === "off" && st.aiRecordsReason !== null) out.push(line(L.scanAiRecordsOff(st.aiRecordsReason)));
+  out.push(line(L.scanBudget(st.budgetPerWindow)), line(L.scanRestartNote));
+  return out;
 }
 
 function itemRow(item: BackfillAttemptStatusItem): HTMLLIElement {
@@ -99,7 +141,8 @@ function itemRow(item: BackfillAttemptStatusItem): HTMLLIElement {
 
 /** 상태 응답 → 화면 줄들(순수 함수 — 시험이 문구를 바로 본다). */
 export function describeBackfillAttempts(status: BackfillAttemptsStatusResponse): HTMLElement[] {
-  const out: HTMLElement[] = [line(L.summary(status.waitingRetry, status.stopped))];
+  const out: HTMLElement[] = status.scanStatus !== undefined ? describeConflictScanStatus(status.scanStatus) : [];
+  out.push(line(L.summary(status.waitingRetry, status.stopped)));
   if (status.items.length === 0) {
     out.push(line(L.empty));
     return out;

@@ -10,11 +10,13 @@ import { CURRENT_SCHEMA_VERSION, openMemoryDatabase } from "../db/migrations.ts"
 import { cleanupTempDir, makeWalTempDir } from "../db/wal-test-helpers.ts";
 import { managedLayout } from "../settings/managed-layout.ts";
 import { runBackupRound } from "./backup-runner.ts";
+import { TEST_ASSET_BYTES, TEST_ASSET_NAME } from "./backup-test-env.ts";
 import { assertManagedRound, executeRestore, managedTargets, planRestore, readManagedRestoreSettings, RestoreError } from "./restore.ts";
 
 const dirs: string[] = [];
 afterEach(() => { while (dirs.length > 0) cleanupTempDir(dirs.pop()!); });
-const ASSET = "b".repeat(64) + ".png";
+/** 첨부 이름 = 내용의 sha256 — 복원이 이름과 내용을 대조한다. */
+const ASSET = TEST_ASSET_NAME;
 const MEMORY_APP = resolve(import.meta.dir, "..", "..");
 
 /** A managed data root laid out as managed-prepare does, with one memory and one attachment in a server round, and a
@@ -29,7 +31,7 @@ async function managedServer(prefix: string, port = 39_201, settingsInRound = tr
   writeFileSync(layout.settingsPath, JSON.stringify(settings));
   writeFileSync(layout.secretsPath, JSON.stringify({ k: "v" }));
   writeFileSync(layout.tokenPath, JSON.stringify({ round: true }));
-  writeFileSync(join(layout.assetDir, "content", ASSET), "png-bytes");
+  writeFileSync(join(layout.assetDir, "content", ASSET), TEST_ASSET_BYTES);
   // The live database is built in a work folder and its bytes written to db/bara.sqlite: Windows bun keeps a closed
   // vec0 file DB's handle for a while (wal-test-helpers.ts), which would block the restore's move of the live file.
   const workDir = join(dir, "work");
@@ -38,9 +40,13 @@ async function managedServer(prefix: string, port = 39_201, settingsInRound = tr
   db.prepare("INSERT INTO knowledge_nodes (content) VALUES (?)").run("회차 시점 기억");
   const aside = `${layout.settingsPath}.aside`;
   if (!settingsInRound) renameSync(layout.settingsPath, aside);
-  const { roundDir } = await runBackupRound({ db, dbPath: layout.dbPath, backupDir: layout.backupDir, assetDir: layout.assetDir,
+  // The round snapshot is taken by a worker that opens the database file itself, so the live file holds the round-time state.
+  writeFileSync(layout.dbPath, db.serialize());
+  const { roundDir } = await runBackupRound({ dbPath: layout.dbPath, backupDir: layout.backupDir, assetDir: layout.assetDir,
     settingsFilePath: layout.settingsPath, secretsFilePath: layout.secretsPath, sseTokenFilePath: layout.tokenPath,
-    appVersion: "0.1.0", schemaVersion: CURRENT_SCHEMA_VERSION });
+    appVersion: "0.1.0", schemaVersion: CURRENT_SCHEMA_VERSION }, new AbortController().signal);
+  // Opening the WAL-mode file read-only made the worker's SQLite create empty -wal/-shm beside it; no server holds this file.
+  for (const sidecar of ["-wal", "-shm"]) rmSync(`${layout.dbPath}${sidecar}`, { force: true });
   if (!settingsInRound) renameSync(aside, layout.settingsPath);
   db.prepare("INSERT INTO knowledge_nodes (content) VALUES (?)").run("회차 뒤 기억");
   writeFileSync(layout.dbPath, db.serialize());
@@ -105,7 +111,7 @@ test("attachments go to the asset folder the managed server reads (layout.assetD
   const edited = join(s.layout.root, "assets-edited");
   const out = executeRestore(s.roundDir, s.mirror, managedTargets(s.layout, { ...s.settings, assets: { dir: edited } }));
   expect(out.assets).toBe(1);
-  expect(readFileSync(join(s.layout.assetDir, "content", ASSET), "utf8")).toBe("png-bytes");
+  expect(readFileSync(join(s.layout.assetDir, "content", ASSET), "utf8")).toBe(TEST_ASSET_BYTES);
   expect(existsSync(edited)).toBe(false);
 });
 

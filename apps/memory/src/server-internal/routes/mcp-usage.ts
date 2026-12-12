@@ -24,11 +24,22 @@ export const MCP_USAGE_NOT_COUNTED: readonly string[] = [
   "토큰 권한으로 꺼진 도구에 대한 호출",
   "인증에 실패한 요청",
   "서버 재시작 전의 counterHealth(기록 실패 횟수는 서버 시작 이후만 센다)",
+  "v54 이전 줄의 걸린 시간·결과 건수(그때는 재지 않았다 — 평균·비율이 null 로 보인다)",
 ];
+
+/** 오류 코드별 횟수 한 줄(mcp_tool_error_daily). 오류 문구·인자는 담지 않는다. */
+export interface McpUsageErrorRow {
+  day: string;
+  client: string;
+  name: string;
+  code: string;
+  calls: number;
+}
 
 export interface McpUsageResponse {
   range: { from: string; to: string };
   rows: McpUsageRow[];
+  errors: McpUsageErrorRow[];
   totalRowsInTable: number;
   categories: Record<string, ToolUsageCategory>;
   summary: McpClientUsageSummary[];
@@ -69,14 +80,23 @@ export function registerMcpUsageRoutes(app: Hono, deps: MemoryApiDeps, recorder:
     const db = deps.store.getRawDb();
     const rows = db
       .query(
-        `SELECT day, client, kind, name, outcome, calls FROM mcp_tool_usage_daily
+        `SELECT day, client, kind, name, outcome, calls, timed_calls, duration_ms_sum, duration_ms_max,
+                result_measured_calls, result_rows_sum, empty_result_calls
+         FROM mcp_tool_usage_daily
          WHERE day BETWEEN ? AND ? ORDER BY day, client, kind, name, outcome`,
       )
       .all(range.from, range.to) as McpUsageRow[];
+    const errors = db
+      .query(
+        `SELECT day, client, name, code, calls FROM mcp_tool_error_daily
+         WHERE day BETWEEN ? AND ? ORDER BY day, client, name, code`,
+      )
+      .all(range.from, range.to) as McpUsageErrorRow[];
     const total = db.query("SELECT COUNT(*) AS n FROM mcp_tool_usage_daily").get() as { n: number };
     const body: McpUsageResponse = {
       range,
       rows,
+      errors,
       totalRowsInTable: total.n,
       categories: { ...TOOL_USAGE_CATEGORY },
       summary: summarizeMcpUsage(rows, TOOL_USAGE_CATEGORY),

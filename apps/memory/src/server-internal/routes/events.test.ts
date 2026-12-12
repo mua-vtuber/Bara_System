@@ -184,6 +184,47 @@ describe("GET /events/stream — Last-Event-ID 이어받기 (놓침 0)", () => {
   });
 });
 
+describe("GET /events/stream — 서버 종료 때 서버 쪽에서 먼저 닫기(G1d)", () => {
+  test("(i1) eventBus.closeAll 이 열린 SSE 스트림을 끝내고 구독을 뗀다", async () => {
+    const res = await app.request(`/events/stream?token=${validToken}`);
+    expect(res.status).toBe(200);
+    // 구독 등록은 streamSSE 콜백의 첫 await 전에 일어난다 — 짧은 양보 뒤 확인.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(eventBus.subscriberCount()).toBe(1);
+
+    expect(eventBus.closeAll()).toBe(1);
+    expect(eventBus.subscriberCount()).toBe(0);
+
+    // 서버가 닫았으므로 받는 쪽 흐름이 끝(done)에 닿는다 — 클라이언트는 기존 재연결로 다시 붙는다.
+    const reader = res.body!.getReader();
+    const ended = await Promise.race([
+      (async () => {
+        for (;;) {
+          const r = await reader.read();
+          if (r.done) return "done";
+        }
+      })(),
+      new Promise<string>((resolve) => setTimeout(() => resolve("still-open"), 2000)),
+    ]);
+    expect(ended).toBe("done");
+  });
+
+  test("(i2) 닫은 뒤 emit 한 이벤트는 큐에 남아 다음 연결이 Last-Event-ID 로 이어받는다", async () => {
+    const before = eventBus.emit("cleanup_proposals_ready", { count: 1 });
+    const res = await app.request(`/events/stream?token=${validToken}`);
+    await new Promise((r) => setTimeout(r, 50));
+    eventBus.closeAll();
+    await res.body!.cancel().catch(() => {});
+
+    const after = eventBus.emit("cleanup_proposals_ready", { count: 2 });
+    const again = await app.request(`/events/stream?token=${validToken}`, {
+      headers: { "Last-Event-ID": String(before) },
+    });
+    const chunk = await readOneChunk(again);
+    expect(chunk).toContain(`id: ${after}`);
+  });
+});
+
 describe("GET /events/stream — 실시간 emit fan-out", () => {
   test("(d) 연결 열린 뒤 emit → id/event/data 형식 송출", async () => {
     const res = await app.request(`/events/stream?token=${validToken}`);
@@ -531,7 +572,7 @@ describe("EventBus — 연결 격리 + 유실 0", () => {
     // 항상 throw 하는 구독자 하나만 등록 — fan-out 이 전부 실패하는 상황.
     eventBus.subscribe("broken-adapter", () => {
       throw new Error("연결 끊김 모사");
-    });
+    }, () => {});
 
     // emit 이 throw 하지 않아야 한다(fan-out 실패는 격리). 반환 id 는 적재된 커서.
     const id = eventBus.emit("cleanup_proposals_ready", { count: 5 });
@@ -548,10 +589,10 @@ describe("EventBus — 연결 격리 + 유실 0", () => {
     const received: EventRecord[] = [];
     eventBus.subscribe("broken-adapter", () => {
       throw new Error("연결 끊김 모사");
-    });
+    }, () => {});
     eventBus.subscribe("healthy-adapter", (record) => {
       received.push(record);
-    });
+    }, () => {});
 
     eventBus.emit("cleanup_proposals_ready", { count: 2 });
 
@@ -562,7 +603,7 @@ describe("EventBus — 연결 격리 + 유실 0", () => {
 
   test("(f3) unsubscribe 후엔 fan-out 대상에서 빠진다 + 멱등", () => {
     const received: EventRecord[] = [];
-    const sub = eventBus.subscribe("temp-adapter", (r) => received.push(r));
+    const sub = eventBus.subscribe("temp-adapter", (r) => received.push(r), () => {});
     expect(eventBus.subscriberCount()).toBe(1);
 
     eventBus.unsubscribe(sub);

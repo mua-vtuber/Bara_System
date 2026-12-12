@@ -16,9 +16,11 @@ export interface CollectionDescriptor {
     targetField: string;
   }[];
 }
-export interface PortableManifestV1 {
+/** 글 형식 판. 1판은 항목 자동 등록 두 표를 빼고, 2판은 담는다(collections.ts PORTABLE_FORMATS). */
+export type PortableFormatVersion = 1 | 2;
+export interface PortableManifest {
   format: 'bara-memory';
-  version: 1;
+  version: PortableFormatVersion;
   archiveId: string;
   createdAt: string;
   source: {
@@ -48,7 +50,7 @@ export interface PortableManifestV1 {
 }
 export interface ValidatedArchive {
   directory: string;
-  manifest: PortableManifestV1;
+  manifest: PortableManifest;
   fingerprint: string;
   collections: Record<string, PortableRecord[]>;
 }

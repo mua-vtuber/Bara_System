@@ -12,6 +12,7 @@
  * entity-types.test.ts 의 harness 양식을 그대로 재사용한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import type { Database } from "bun:sqlite";
@@ -57,7 +58,7 @@ function makeHarness(): Harness {
   resetConceptTypeVocabularyCache();
   resetClassifierCache();
 
-  const app = buildMemoryApi({ store, retriever, assembler });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever, assembler });
   return { app, db, store };
 }
 

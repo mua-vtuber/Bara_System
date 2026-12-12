@@ -292,6 +292,10 @@
 .ingest-result-head { font-weight: 600; margin-bottom: 4px; }
 .ingest-result-line { color: var(--text-soft); font-size: 12px; }
 .ingest-result-block.fail .ingest-result-line { color: var(--danger); }
+.ingest-result-block.duplicate {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
 
 /* ── 집계(계산 경로) 위젯·검색/계산 탭·정렬 토글 ──────────────────── */
 /* 집계(계산 경로) 위젯(활용 단계5 T7) — 종류·집계 종류·프로젝트로 글을

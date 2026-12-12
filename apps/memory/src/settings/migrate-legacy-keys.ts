@@ -36,7 +36,6 @@
  *   search.conflictLow               → search.conflictCheckMin (이름 변경)
  *   search.conflictHigh              → search.conflictSameMax  (이름 변경)
  *   search.clusterSimLow             → (drop) — 2026-06-07 제거 (옛 relatedSimThreshold 거짓 노브 삭제)
- *   search.importanceDecay           → valueDecay.importanceDecay (묶음 이동)
  *   search.recencyHalfLifeDays       → valueDecay.recencyHalfLifeDays (묶음 이동)
  *   search.importanceHalfLifeDays    → valueDecay.importanceHalfLifeDays (묶음 이동)
  *   extractor.backfillBatchSize      → llm.extractor.backfill.batchSize (sub-object)
@@ -69,8 +68,10 @@
  *   안 들고 오는 게 확실해지는 시점. 그때 caller 와 함께 한 묶음으로 들어낸다.
  */
 
+import { dropRetiredSettingKeys } from "./migrate-retired-keys";
 import { migrateExtractorOutputLimitDefault } from "./migrate-extractor-output-limit";
 import { migrateEntityRegisterAllocation, migrateEntityRegisterBatchSizeCap, migrateEntityRegisterEnabledForCleanupOn } from "./migrate-entity-register-keys";
+import { migrateConflictMergeAllocation } from "./migrate-conflict-merge-keys";
 import { migrateDocumentOcrApiProvider, type SecretCopy } from "./migrate-document-ocr-api";
 
 export interface MigrationResult {
@@ -172,6 +173,9 @@ export function migrateLegacyKeys(
   //   idempotent — 두 자리 모두 부재면 noop.
   dropRetiredClusterSimLow(migrated, warnings);
 
+  // 2026-12 — 아무 데도 쓰이지 않던 설정 키(importanceDecay 등) drop. 목록·문구는 migrate-retired-keys.ts.
+  dropRetiredSettingKeys(migrated, warnings);
+
   // Phase 5.6 W5 — `llm` 두 슬롯 분기 마이그레이션 + 옛 extractor.* 흡수.
   migrateLlmAndExtractor(migrated, warnings);
 
@@ -213,6 +217,8 @@ export function migrateLegacyKeys(
   migrateEntityRegisterAllocation(migrated, warnings);
   migrateEntityRegisterEnabledForCleanupOn(migrated, warnings);
   migrateEntityRegisterBatchSizeCap(migrated, warnings);
+  // 충돌 정리·중복 합치기(2026-12-08 단계 F 설계 6.3) — 다섯 칸 → 일곱 칸. 위 네 칸 → 다섯 칸 이관 뒤여야 합이 1.0 이 된다.
+  migrateConflictMergeAllocation(migrated, warnings);
 
   // 추출 출력 한도 기본값 상향(2026-10-20) — 저장된 옛 기본값 1024 를 새 기본값으로 올린다.
   migrateExtractorOutputLimitDefault(migrated, warnings);
@@ -751,7 +757,6 @@ const W3_FIELD_MOVES: readonly PhasedFieldMove[] = [
   //   SR2 의 evolver.clusterSimLow → search.clusterSimLow 매핑도 같이 제거해
   //   stranded 키가 안 생기게 한다.
   // search → valueDecay 묶음 이동
-  { fromGroup: "search", fromKey: "importanceDecay", toGroup: "valueDecay", toKey: "importanceDecay" },
   { fromGroup: "search", fromKey: "recencyHalfLifeDays", toGroup: "valueDecay", toKey: "recencyHalfLifeDays" },
   { fromGroup: "search", fromKey: "importanceHalfLifeDays", toGroup: "valueDecay", toKey: "importanceHalfLifeDays" },
 ] as const;

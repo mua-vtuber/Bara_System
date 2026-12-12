@@ -40,6 +40,7 @@
  * 변경 없음).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../db/migrations.ts";
@@ -198,6 +199,7 @@ describe("파이프라인 산출물 격리 고정 — knowledge_nodes 재유입 
     async () => {
       const fx = makeFixture();
       const deps: MemoryApiDeps = {
+        cleanupSchedule: TEST_CLEANUP_SCHEDULE,
         store: fx.store,
         retriever: undefined as unknown as MemoryApiDeps["retriever"],
         assembler: undefined as unknown as MemoryApiDeps["assembler"],

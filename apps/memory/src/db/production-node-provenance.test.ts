@@ -28,6 +28,7 @@ const CHECKED_CALLS: Readonly<Record<string, { argIndex: number; shape: ArgShape
   addNodeIdempotent: { argIndex: 0, shape: "object" },
   addNodesBatch: { argIndex: 0, shape: "array" },
   insertNodeWithVecSync: { argIndex: 0, shape: "object" },
+  addNodeWithVectorSync: { argIndex: 0, shape: "object" },
   addImageAssetNode: { argIndex: 1, shape: "object" },
 };
 
@@ -53,7 +54,8 @@ const EXPECTED_CHANNEL_FILES = [
   "src/server-internal/save-input-immediate.ts",
   "src/server-internal/routes/memories-from-text.ts",
   "src/server-internal/routes/documents-ocr-apply.ts",
-  "src/memory/extractor.ts",
+  // 추출 저장의 넣기 단계는 2026-12-08 단계 F 설계 3.4(작업 F1a)로 extractor.ts 에서 store-steps.ts 로 옮겼다.
+  "src/memory/extractor-internal/store-steps.ts",
   "src/memory/extractor-internal/hashtag-wiring.ts",
   "src/memory/origin-chunks.ts",
   "src/memory/ingest-image.ts",
@@ -121,7 +123,7 @@ function findNodeInsertCalls(relPath: string, sourceText: string): CheckedCall[]
 }
 
 async function scanProductionCalls(): Promise<CheckedCall[]> {
-  const pattern = /\b(addNode|addNodeIdempotent|addNodesBatch|insertNodeWithVecSync|addImageAssetNode)\s*\(/;
+  const pattern = /\b(addNode|addNodeIdempotent|addNodesBatch|insertNodeWithVecSync|addNodeWithVectorSync|addImageAssetNode)\s*\(/;
   const calls: CheckedCall[] = [];
   for (const dir of SCAN_DIRS) {
     for await (const rel of new Bun.Glob("**/*.ts").scan({ cwd: join(APP_ROOT, dir) })) {

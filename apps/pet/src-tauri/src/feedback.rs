@@ -18,6 +18,9 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 /// The longest `summary` the bubble accepts, in bytes. `classificationFailureReason` repeats the
 /// summary on the screen side (`feedback-model.ts` `savedFeedback`), so it shares this limit.
 const SUMMARY_MAX_BYTES: usize = 240;
+/// The longest server excerpt a `duplicate` feedback carries, in bytes. The screen cuts the
+/// excerpt to the same limit (`feedback-model.ts` `DUPLICATE_EXCERPT_MAX_BYTES`).
+const DUPLICATE_EXCERPT_MAX_BYTES: usize = 2_000;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +29,9 @@ enum Kind {
     Saved,
     Answer,
     Error,
+    /// A memo the server refused because a very similar memory already exists (`/ingest` 409
+    /// `DUPLICATE`). Not a failure: the bubble offers "그래도 저장".
+    Duplicate,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -33,6 +39,15 @@ enum Kind {
 struct Source {
     id: u64,
     content: String,
+}
+
+/// The existing memory a `duplicate` feedback points at, as the server named it.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Duplicate {
+    existing_id: u64,
+    similarity: f64,
+    excerpt: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -68,6 +83,10 @@ pub struct Feedback {
     /// answer or a server message). Absent means the user did.
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<Origin>,
+    /// The similar memory a `duplicate` names. Required on a `duplicate`, absent on every other
+    /// kind (`duplicate_is_valid`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duplicate: Option<Duplicate>,
 }
 
 /// `user`: the user asked for this (a save, a question, a tray command). `background`: the app
@@ -147,6 +166,23 @@ fn answer_outcome_is_valid(kind: Kind, outcome: Option<&str>) -> bool {
     }
 }
 
+/// A `duplicate` must name the similar memory (a positive id, a similarity between 0 and 1 and
+/// a bounded excerpt) and comes only from a memo (`input`); no other kind may carry one.
+fn duplicate_is_valid(kind: Kind, mode: Mode, duplicate: Option<&Duplicate>) -> bool {
+    match (kind, duplicate) {
+        (Kind::Duplicate, Some(duplicate)) => {
+            matches!(mode, Mode::Input)
+                && duplicate.existing_id > 0
+                && duplicate.similarity.is_finite()
+                && (0.0..=1.0).contains(&duplicate.similarity)
+                && duplicate.excerpt.len() <= DUPLICATE_EXCERPT_MAX_BYTES
+        }
+        (Kind::Duplicate, None) => false,
+        (_, None) => true,
+        (_, Some(_)) => false,
+    }
+}
+
 fn parse_feedback(value: Value) -> Result<Feedback, String> {
     if value
         .as_object()
@@ -173,6 +209,7 @@ fn parse_feedback(value: Value) -> Result<Feedback, String> {
             .is_some_and(|reason| reason.len() > SUMMARY_MAX_BYTES)
         || feedback.detail.len() > 30_000
         || !answer_outcome_is_valid(feedback.kind, feedback.answer_outcome.as_deref())
+        || !duplicate_is_valid(feedback.kind, feedback.mode, feedback.duplicate.as_ref())
         || matches!(
             (feedback.kind, feedback.mode),
             (Kind::Saved, Mode::Question) | (Kind::Answer, Mode::Input)
@@ -213,6 +250,9 @@ fn parse_feedback(value: Value) -> Result<Feedback, String> {
         for source in sources {
             source.content = mask_sensitive(&source.content);
         }
+    }
+    if let Some(duplicate) = feedback.duplicate.as_mut() {
+        duplicate.excerpt = mask_sensitive(&duplicate.excerpt);
     }
     Ok(feedback)
 }
@@ -290,7 +330,7 @@ fn duration(kind: Kind) -> Option<Duration> {
         Kind::Working => None,
         Kind::Saved => Some(Duration::from_secs(8)),
         Kind::Answer => Some(Duration::from_secs(15)),
-        Kind::Error => Some(Duration::from_secs(12)),
+        Kind::Error | Kind::Duplicate => Some(Duration::from_secs(12)),
     }
 }
 
@@ -508,6 +548,7 @@ fn host_notice(id: &str, host_error_code: &str, origin: Origin) -> Feedback {
         classification_failure_reason: None,
         answer_outcome: None,
         origin: Some(origin),
+        duplicate: None,
     }
 }
 

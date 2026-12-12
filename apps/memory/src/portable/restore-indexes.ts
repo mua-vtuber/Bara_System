@@ -6,11 +6,12 @@ import { BGE_M3_REVISION, SIGLIP2_REVISION } from '../embedding/model-revisions.
 import { SIGLIP2_MODEL_ID } from '../embedding/siglip2.ts';
 import { embedQuerySiglipText, loadSiglipTextEncoder } from '../embedding/siglip2-text.ts';
 import { buildEmbeddingText } from '../db/store-internal/concept-alias-helpers.ts';
+import { embeddedTextOfRow } from '../memory/node-embedding-text.ts';
 import { INDEX_TABLES } from './collections.ts';
 import { cursor, checkpoint, restoreAll, restoreGet, restoreRun } from './restore-state.ts';
 import { archiveFile } from './paths.ts';
 import { sha256 } from './validate.ts';
-import type { PortableManifestV1 } from './format.ts';
+import type { PortableManifest } from './format.ts';
 interface Input {
     id: number;
     text: string;
@@ -28,7 +29,7 @@ interface Family {
 /** Version the synthesis recipe as well as model weights: resumes must never mix different inputs. */
 export function restoreModelFingerprint(model: EmbedderModel): string {
     const dimension = embeddingDimensionOf(model);
-    return sha256(JSON.stringify({ model, repo: 'Xenova/bge-m3', revision: BGE_M3_REVISION, dtype: 'q8', dimension, pooling: 'cls', normalize: true, tokenBudget: 8192, recipe: 'portable-v1-content-excluding-image/concept-buildEmbeddingText/person-single-trim-embedding-or-display/entity-name-ko-attrs-attr_key/summary-text/other-text-batch8', siglip: { repo: SIGLIP2_MODEL_ID, revision: SIGLIP2_REVISION, dtype: 'q8', dimension: 768, text: 'concept-name,max_length=64,padding=max_length,truncation,L2', image: 'mime-first-frame,jsquash-RGBA-exact256,processor-config-CHW,L2' } }));
+    return sha256(JSON.stringify({ model, repo: 'Xenova/bge-m3', revision: BGE_M3_REVISION, dtype: 'q8', dimension, pooling: 'cls', normalize: true, tokenBudget: 8192, recipe: 'portable-v2-node-embedding_text-or-content-excluding-image/concept-buildEmbeddingText/person-single-trim-embedding-or-display/entity-name-ko-attrs-attr_key/summary-text/other-text-batch8', siglip: { repo: SIGLIP2_MODEL_ID, revision: SIGLIP2_REVISION, dtype: 'q8', dimension: 768, text: 'concept-name,max_length=64,padding=max_length,truncation,L2', image: 'mime-first-frame,jsquash-RGBA-exact256,processor-config-CHW,L2' } }));
 }
 function families(db: Database, dimension: number): Family[] {
     const select = (sql: string) => restoreAll<Input>(db, sql);
@@ -83,8 +84,16 @@ function families(db: Database, dimension: number): Family[] {
             throw new Error('Missing image metadata for node ' + r.id);
         return { id: r.id, text: '', hash, mime: image.mime };
     });
+    // 기억 벡터는 그 행을 처음 임베딩한 글 그대로 다시 만든다 — embedding_text(벡터를 만든 글), NULL 이면 content(단계 H3,
+    // node-embedding-text.ts). 이 칸은 복원 뒤 행 대조 대상이라 바꿀 수 없으므로, 벡터를 칸에 맞춰야 "옛 입력으로 만든
+    // 벡터" 표시가 복원 뒤에도 참이다(옛 입력 행은 단계 I 다시 임베딩 수리가 고친다).
+    const nodeInputs = restoreAll<{
+        id: number;
+        content: string;
+        embedding_text: string | null;
+    }>(db, "SELECT id,content,embedding_text FROM knowledge_nodes WHERE source_type<>'image_asset' ORDER BY id").map(n => ({ id: n.id, text: embeddedTextOfRow(n.content, n.embedding_text) }));
     return [
-        { table: 'vec_nodes', key: 'node_id', dimension, kind: 'text', inputs: select("SELECT id,content AS text FROM knowledge_nodes WHERE source_type<>'image_asset' ORDER BY id") },
+        { table: 'vec_nodes', key: 'node_id', dimension, kind: 'text', inputs: nodeInputs },
         { table: 'concept_vec', key: 'concept_rowid', dimension, kind: 'text', inputs: concepts.map(c => ({ id: c.id, text: c.embedding_text ?? buildEmbeddingText({ name: c.name, koName: c.ko_name, koAliases: c.ko_aliases, enAliases: c.en_aliases, description: c.description }) })) },
         { table: 'person_vec', key: 'person_rowid', dimension, kind: 'text', inputs: personInputs },
         { table: 'entities_vec', key: 'entity_rowid', dimension, kind: 'text', inputs: entityInputs },
@@ -110,7 +119,7 @@ export function expectedIndexCounts(db: Database, model: EmbedderModel): Record<
     }
     return result;
 }
-export async function rebuildPortableIndexes(db: Database, assetDir: string, manifest: PortableManifestV1, model: EmbedderModel, check: () => void, progress: (phase: string, done: number, total: number) => void): Promise<void> {
+export async function rebuildPortableIndexes(db: Database, assetDir: string, manifest: PortableManifest, model: EmbedderModel, check: () => void, progress: (phase: string, done: number, total: number) => void): Promise<void> {
     const groups = families(db, embeddingDimensionOf(model));
     const embedder = createEmbedder({ model });
     let loaded = false;

@@ -202,6 +202,8 @@ export class MotionMachine {
       case "working": return null;
       case "saved": return this.config.reactionFor.saved;
       case "error": return this.config.reactionFor.error;
+      // A memo refused as a near duplicate is neither a failure nor a save: the character does not react (ruling R77).
+      case "duplicate": return null;
       case "answer": {
         const outcomes = this.config.reactionFor.answer;
         if (!Object.hasOwn(outcomes, feedback.answerOutcome)) {

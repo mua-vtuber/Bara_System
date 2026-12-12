@@ -21,6 +21,7 @@ import { registerCleanupTools } from "./tools-cleanup.ts";
 import { registerDoctorTools } from "./tools-doctor.ts";
 import { registerProfileTools } from "./tools-profile.ts";
 import { registerMutationTools } from "./tools-mutations.ts";
+import { registerConflictTools } from "./tools-conflicts.ts";
 import { registerContextTools } from "./tools-context.ts";
 import { registerGuideTools } from "./tools-guide.ts";
 import { buildMcpInstructions } from "./instructions.ts";
@@ -28,10 +29,15 @@ import { serializeToolError, type BaraToolErrorCode } from "./errors.ts";
 import { ScopedMcpServer } from "./access.ts";
 import { McpUsageRecorder } from "./usage-recorder.ts";
 import { HANDSHAKE_NAME } from "./usage-categories.ts";
+import { attachResultCount } from "./usage-quality.ts";
+import { AI_AUTHORED_PLATFORM } from "../memory/ai-authored.ts";
 
 export const MCP_SERVER_NAME = "bara-memory";
-/** 저장 계열 도구의 saveTextInput source 값 — 봇 "discord" 와 같은 플랫폼 표기 단일 출처. */
-export const MCP_SOURCE = "mcp";
+/**
+ * 저장 계열 도구의 saveTextInput source 값 — 봇 "discord" 와 같은 플랫폼 표기. 값의 출처는
+ * memory/ai-authored.ts(AI 가 쓴 기록 판정이 같은 값을 본다).
+ */
+export const MCP_SOURCE = AI_AUTHORED_PLATFORM;
 
 /** 도구 등록부가 받는 요청 단위 컨텍스트 — deps + 토큰 유래 adapterId. */
 export interface McpToolContext {
@@ -56,9 +62,13 @@ export function requireAdapterId(ctx: McpToolContext): string {
   return ctx.adapterId;
 }
 
-/** 도구 성공 회신 — REST 응답 JSON 을 텍스트 content 로 직렬화한다. */
-export function toolJson(payload: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
+/**
+ * 도구 성공 회신 — REST 응답 JSON 을 텍스트 content 로 직렬화한다.
+ * resultCount 를 주면(결과 건수를 세는 도구 다섯) 사용 기록이 읽도록 응답 객체에 건수를 붙인다. 클라이언트에 나가는 모양은 같다.
+ */
+export function toolJson(payload: unknown, resultCount?: number) {
+  const response = { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
+  return resultCount === undefined ? response : attachResultCount(response, resultCount);
 }
 
 /**
@@ -81,7 +91,7 @@ export function toolError(
 
 /**
  * 요청 단위 MCP 서버 조립 — 도구 등록부(tools-memory·tools-capture·tools-cleanup·tools-doctor·tools-profile·
- * tools-mutations·tools-context·tools-guide) 합류. 도구 19종(2026-10-21 get_usage_guide 추가).
+ * tools-mutations·tools-conflicts·tools-context·tools-guide) 합류. 도구 20종(2026-12-08 dismiss_conflict 추가).
  *
  * T27(spec G) — 도구를 가로지르는 사용 전략을 instructions 로 싣는다. SDK 는 이 값을
  * initialize 응답에 담아 보내고(server/index.js: `...(this._instructions && ...)`),
@@ -114,6 +124,7 @@ export function buildBaraMcpServer(ctx: McpToolContext): McpServer {
   registerDoctorTools(server, ctx);
   registerProfileTools(server, ctx);
   registerMutationTools(server, ctx);
+  registerConflictTools(server, ctx);
   registerContextTools(server, ctx);
   registerGuideTools(server, ctx);
   return server;

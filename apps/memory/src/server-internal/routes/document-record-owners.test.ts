@@ -23,6 +23,7 @@
  * 불변식 도우미가 빈 목록이다(설계 2 사례는 도우미가 정확히 그 어긋남을 알리는지 본다). mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { TEST_EXTRACTION_BACKFILL_RETRY } from "../../test-utils/backfill-retry.ts";
 import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -56,6 +57,7 @@ import {
   type ExtractionReply,
   type PromptOllamaChatServer,
 } from "../../test-utils/prompt-ollama-chat-server.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const PLATFORM = "discord";
 const DISCORD_SOURCE = "discord-channel";
@@ -114,13 +116,14 @@ async function makeHarness(withExtractor = false): Promise<Harness> {
   if (withExtractor) {
     const llm = startPromptOllamaChatServer(EXTRACTION_REPLIES);
     llmServers.push(llm);
-    extractor = new MemoryExtractor(new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder, {
+    extractor = new MemoryExtractor(new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder, { conflictScan: createTestConflictScan(store, embedder),
       duplicateSim: 0.999, minImportance: 0,
     });
     settings.llm.extractor.enabled = true;
     settings.llm.extractor.mode = "backfill";
   }
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
     ...(extractor ? { extractor } : {}), assetStore, imageEmbedder, getSettings: () => settings,
   });
@@ -199,7 +202,7 @@ async function expireTrash(h: Harness): Promise<Awaited<ReturnType<typeof runTra
 
 /** 실제 백필 주기 한 번(루프백 LLM). */
 async function backfillOnce(h: Harness): Promise<void> {
-  const handle = startBackfillScheduler(h.extractor!, h.store, { intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
+  const handle = startBackfillScheduler(h.extractor!, h.store, { aiRecordsDecompose: () => false, intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
   try {
     await handle.tickNow();
   } finally {

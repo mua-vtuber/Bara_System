@@ -11,6 +11,7 @@
  * GET /memories/:id/revisions) + 실제 휴지통 관리(runTrashManagement).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -51,7 +52,7 @@ afterEach(() => {
 function makeHarness(): Harness {
   const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
   const store = new SqliteMemoryStore(db, embedder);
-  const app = buildMemoryApi({ store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  const app = buildMemoryApi({ cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
   const h = { app, db, store };
   harnesses.push(h);
   return h;
@@ -59,6 +60,7 @@ function makeHarness(): Harness {
 
 async function saveDiscord(h: Harness, content: string, messageId: string): Promise<number> {
   const saved = await saveTextInput(h.store, {
+    aiRecordsDecompose: false,
     content, source: PLATFORM, author: "owner", force: true,
     extraMetadata: { messageId, channelId: "channel-1", source: "discord-channel" },
   });
@@ -66,7 +68,7 @@ async function saveDiscord(h: Harness, content: string, messageId: string): Prom
 }
 
 async function saveDashboard(h: Harness, content: string): Promise<number> {
-  return (await saveTextInput(h.store, { content, source: "dashboard", author: "owner", force: true })).originNodeId!;
+  return (await saveTextInput(h.store, { aiRecordsDecompose: false, content, source: "dashboard", author: "owner", force: true })).originNodeId!;
 }
 
 async function edit(h: Harness, id: number, content: string): Promise<void> {

@@ -42,7 +42,7 @@ const UNSAFE_EXT_PATTERN = /[\\/]|\.\./;
  * 우회되더라도 파일시스템 조작 자체를 여기서 막는 최후 방어선이다. 에러 메시지에
  * 위반된 ext 값을 그대로 포함한다(비밀정보 아니므로 디버깅을 위해 노출).
  */
-function assertSafeExt(ext: string): void {
+export function assertSafeExt(ext: string): void {
   if (UNSAFE_EXT_PATTERN.test(ext)) {
     throw new Error(
       `asset ext 에 경로 조작 문자가 포함됨 (Path Traversal 차단): ${JSON.stringify(ext)}`,
@@ -83,6 +83,20 @@ export function assetTmpSuffix(): string {
 
 /** assetTmpSuffix() 가 만든 접미사로 끝나는 이름 — 쓰다 중단된 임시 조각. */
 export const ASSET_TMP_SUFFIX_PATTERN = /\.tmp-\d+-\d+$/;
+
+/** 첨부 파일 이름 앞의 sha256 글자 수 — 그 뒤 `.` 이 확장자와의 구분자다. */
+export const ASSET_NAME_SHA256_LENGTH = 64;
+/** 첨부 파일 이름의 sha256 부분(16진수 소문자) 모양. */
+export const ASSET_NAME_SHA256_HEX = `[0-9a-f]{${ASSET_NAME_SHA256_LENGTH}}`;
+/** 서버가 쓰는 확장자 모양(소문자·숫자) — ingest 의 안전한 확장자 화이트리스트와 이미지 확장자가 모두 이 모양이다. */
+export const ASSET_NAME_EXT = "[a-z0-9]+";
+/** 저장된 첨부 파일 이름 `{sha256}.{ext}` — 1번 묶음 = sha256, 2번 묶음 = 확장자. */
+export const STORED_ASSET_NAME_PATTERN = new RegExp(`^(${ASSET_NAME_SHA256_HEX})\\.(${ASSET_NAME_EXT})$`);
+
+/** 저장된 첨부 파일 이름에 든 sha256(그 파일 내용의 sha256 이어야 한다). `{sha256}.{ext}` 꼴이 아니면(임시 조각 등) null. */
+export function storedAssetNameSha256(name: string): string | null {
+  return STORED_ASSET_NAME_PATTERN.exec(name)?.[1] ?? null;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 공개 타입

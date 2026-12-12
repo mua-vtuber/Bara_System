@@ -13,6 +13,7 @@
  *     즉시 추출 응답 칸(extracted·bumped·extractor)이 옛 형식 그대로다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -28,6 +29,11 @@ import { retractSharedMemory } from "../../memory/shared-memory-mutations.ts";
 import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
 import type { MemorySettings } from "../../settings/memory-settings.ts";
 import { buildMemoryApi } from "../../server.ts";
+import { DEFAULT_EMBEDDER_MODEL, EMBEDDING_CONFLICT_THRESHOLDS } from "../../embedding/factory.ts";
+import { ConflictChecker } from "../../memory/conflict-checker.ts";
+import { createConflictJudge } from "../../memory/conflict-judge.ts";
+import { ConflictScanQueue } from "../../memory/conflict-scan-queue.ts";
+import { CONFLICT_JUDGE_DISABLED_BY_PROVIDER_NONE } from "../conflict-scan-wiring.ts";
 import {
   startDelayedOllamaChatServer,
   type DelayedOllamaChatServer,
@@ -65,6 +71,7 @@ let store: SqliteMemoryStore;
 let llm: DelayedOllamaChatServer;
 let app: Hono;
 let extractor: MemoryExtractor;
+let conflictScan: ConflictScanQueue;
 
 beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
@@ -73,26 +80,57 @@ beforeEach(() => {
     delayMs: LLM_DELAY_MS,
     content: JSON.stringify([{ content: CHILD_CONTENT, memoryType: "fact", importance: 0.6 }]),
   });
+  const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
+  settings.llm.extractor.enabled = true;
+  settings.llm.extractor.mode = "immediate";
+  conflictScan = disabledConflictScan(settings);
   extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: llm.url, model: "test-model" }),
     store,
     embedder,
-    { duplicateSim: NO_DEDUP_SIM },
+    { conflictScan, duplicateSim: NO_DEDUP_SIM },
   );
-  const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
-  settings.llm.extractor.enabled = true;
-  settings.llm.extractor.mode = "immediate";
   app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: new HybridRetriever(store, embedder),
     assembler: new ContextAssembler(),
     extractor,
     getSettings: () => settings,
+    conflictScan,
   });
 });
 
-afterEach(() => {
+/**
+ * 운영 조립처럼 충돌 검사 대기열을 넘긴다(판정 R84). 판정기는 없어(꺼진 사유만) 판정 호출이 없고,
+ * 이 시험의 글(사람 메모·여러 문장 사실)은 검사 대상이 아니라 저장 응답 경고가 생기지 않는다.
+ */
+function disabledConflictScan(settings: MemorySettings): ConflictScanQueue {
+  const band = EMBEDDING_CONFLICT_THRESHOLDS[DEFAULT_EMBEDDER_MODEL];
+  const judge = createConflictJudge(null, {
+    disabledReason: CONFLICT_JUDGE_DISABLED_BY_PROVIDER_NONE,
+    disabledCause: "provider_none",
+    forceJsonFormat: settings.llm.extractor.forceJsonFormat,
+    maxOutputTokens: settings.llm.extractor.maxOutputTokens,
+    provider: "none",
+  });
+  return new ConflictScanQueue({
+    store,
+    checker: new ConflictChecker(store, {
+      simLow: band.conflictLow, aiRecordsDecompose: () => false,
+    }),
+    embedder,
+    judge,
+    simLow: band.conflictLow,
+    aiRecordsDecompose: () => settings.extractor.aiRecords.decompose === true,
+    conflictJudgeAiRecords: () => "auto",
+    retryPolicy: () => settings.llm.extractor.backfill,
+  });
+}
+
+afterEach(async () => {
   llm.stop();
+  await conflictScan.stop();
   db.close();
 });
 
@@ -236,5 +274,29 @@ describe("POST /memories (evidence) — saveSharedMemoryInput 즉시 추출도 �
     });
     expect(body.originNodeId).toBe(body.id);
     expect(llm.requestCount()).toBe(1);
+  }, 30_000);
+});
+
+describe("POST /memories/:id/append — 설정 배선(getSettings) 없으면 503 (Bx1)", () => {
+  test("배선 없는 조립은 설정 이름을 밝힌 503 으로 멈추고 덧붙임도 추출도 하지 않는다", async () => {
+    const target = await store.addNode({ content: "배선 시험의 덧붙일 대상 기억", sourceType: "user_explicit" });
+    const unwired = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
+      store,
+      retriever: new HybridRetriever(store, embedder),
+      assembler: new ContextAssembler(),
+      extractor,
+    });
+    const before = nodeCount();
+    const res = await unwired.request(`/memories/${target}/append`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: APPEND_TEXT, author: "tester" }),
+    });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain("extractor.aiRecords.decompose");
+    expect(nodeCount()).toBe(before);
+    expect(db.query("SELECT COUNT(*) AS n FROM knowledge_edges WHERE target_id = ? AND relation = 'links_to'").get(target)).toEqual({ n: 0 });
+    expect(llm.requestCount()).toBe(0);
   }, 30_000);
 });

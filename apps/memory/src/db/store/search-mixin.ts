@@ -23,7 +23,10 @@ import type {
 } from "../store-internal/search-repo-node-meta.ts";
 import { KIND_CATEGORY } from "../../memory/glob-field-apply.ts";
 import type { NeighborChunk } from "../../memory/neighbor-chunks.ts";
+import type { InputKind } from "../../memory/input-kind.ts";
+import type { SharedMemoryStatus } from "../../memory/shared-memory-contract.ts";
 import type { Constructor, StoreInternals } from "./base.ts";
+import type { DateMatchBasis } from "../store-internal/search-repo-filters.ts";
 
 export function SearchMixin<TBase extends Constructor<StoreInternals>>(
   Base: TBase,
@@ -65,16 +68,16 @@ export function SearchMixin<TBase extends Constructor<StoreInternals>>(
     }
 
     /**
-     * 프로젝트 스코프 한정 vec0 KNN (T16) — 같은 project_id 안에서만 순위화.
-     * project_id NULL(무소속)도 하나의 스코프다. 저장 시 유사-중복 검사가
-     * 다른 프로젝트 기억을 후보로 잡아 경계를 넘지 않게 하는 통로.
+     * 프로젝트 묶음 한정 원본 vec0 KNN (T16 → 2026-12-08 단계 B 설계 3.3) — 같은 프로젝트를 가리키는
+     * 값 묶음 안의 원본만 순위화한다. null 은 무소속 범위, 빈 묶음은 빈 결과. 저장 시 유사-중복
+     * 검사가 다른 프로젝트 기억·파생물을 후보로 잡지 않게 하는 통로.
      */
-    async searchByVectorInProject(
+    async searchOriginsByVectorInProjects(
       queryVec: Float32Array,
       k: number,
-      projectId: string | null,
+      projectIds: readonly string[] | null,
     ): Promise<VectorHit[]> {
-      return this.searchRepo.searchByVectorInProject(queryVec, k, projectId);
+      return this.searchRepo.searchOriginsByVectorInProjects(queryVec, k, projectIds);
     }
 
     /**
@@ -322,26 +325,6 @@ export function SearchMixin<TBase extends Constructor<StoreInternals>>(
       return this.searchRepo.getRawParentOfExtract(extractNodeId);
     }
 
-    /**
-     * 여러 image_caption 자식 → 부모 image_asset 을 한 질의로(T21 index 모드 치환).
-     * 고아 자식은 Map 에 키 없음(가짜 부모 0 — 단건판과 같은 판정 규칙).
-     */
-    getImageAssetParentsOfCaptions(
-      captionNodeIds: readonly number[],
-    ): Map<number, number> {
-      return this.searchRepo.getImageAssetParentsOfCaptions(captionNodeIds);
-    }
-
-    /**
-     * 여러 llm_extract 자식 → 부모 원본을 한 질의로(T21 index 모드 치환).
-     * 고아 자식은 Map 에 키 없음(가짜 부모 0 — 단건판과 같은 판정 규칙).
-     */
-    getRawParentsOfExtracts(
-      extractNodeIds: readonly number[],
-    ): Map<number, number> {
-      return this.searchRepo.getRawParentsOfExtracts(extractNodeIds);
-    }
-
     /** 검색어 → 개념 글자 매칭(concept_nodes_fts). conceptId + score (1.1a T5). */
     async searchConceptsByFts(
       query: string,
@@ -453,44 +436,49 @@ export function SearchMixin<TBase extends Constructor<StoreInternals>>(
     }
 
     /**
-     * 후보 node_id 중 COALESCE(event_at, created_at) 가 [since, until] 닫힌 구간에
-     * 드는 것만 Set 으로 반환(Phase 7 갈래 1 / Task 5). 검색어의 닫힌 시간 표현
-     * ("지난주"·"5월")을 eventDateRange 가 푼 범위로 후보를 거른다. event_at 미상이면
-     * created_at 으로 fallback(정직한 근사). 상한은 date(until,'+1 day') 미만으로
-     * created_at 의 시각 성분까지 포함한다. RRF 합산 전 후보 교집합 축소용 — RRF
-     * 동등 합산 코어는 불변([[retriever-fusion-rrf]]).
+     * 후보 node_id 중 날짜 범위 [since, until](닫힌 구간)에 맞는 것만 Set 으로 반환(Phase 7 갈래 1 /
+     * Task 5). 검색어의 닫힌 시간 표현("지난주"·"5월")을 eventDateRange 가 푼 범위로 후보를 거른다.
+     * basis 가 맞음 조건을 고른다(단계 E 설계 6.1): "event" 는 사건 범위(사건 시각 미상이면 created_at)
+     * 겹침, "event_or_saved" 는 그것 또는 저장 날짜가 범위 안. 검색은 "event_or_saved", 계산은 "event".
+     * RRF 합산 전 후보 교집합 축소용 — RRF 동등 합산 코어는 불변([[retriever-fusion-rrf]]).
      */
     filterNodeIdsByDateRange(
       nodeIds: readonly number[],
       since: string,
       until: string,
+      basis: DateMatchBasis,
     ): Set<number> {
-      return this.searchRepo.filterNodeIdsByDateRange(nodeIds, since, until);
+      return this.searchRepo.filterNodeIdsByDateRange(nodeIds, since, until, basis);
     }
 
     /**
-     * 저장 구간이 [since, until] 닫힌 구간과 겹치는 글 node_id 를 후보 없이 전
-     * 노드에서 직접 선별한 Set 으로 반환한다(활용 단계5 T2 / compute-path D3).
-     * filterNodeIdsByDateRange 의 출발 집합 짝 — 계산 경로에서 칸이 날짜 하나뿐일
-     * 때 후보 자체를 만든다. limit 으로 집계 폭주를 가드(가장 최근 글부터). 범위
-     * 일치 0개면 빈 Set(정직한 빈 상태). RRF 코어·점수식 미접촉(읽기 전용 조회).
+     * 날짜 범위에 맞는 글 node_id 를 후보 없이 전 노드에서 직접 선별한 Set 으로 반환한다(활용 단계5
+     * T2 / compute-path D3). filterNodeIdsByDateRange 의 출발 집합 짝 — 계산 경로에서 칸이 날짜 하나뿐일
+     * 때 후보 자체를 만든다. limit 으로 집계 폭주를 가드(가장 최근 글부터). 범위 일치 0개면 빈
+     * Set(정직한 빈 상태). RRF 코어·점수식 미접촉(읽기 전용 조회).
      */
     selectNodeIdsByDateRange(
       since: string,
       until: string,
       limit: number,
+      basis: DateMatchBasis,
     ): Set<number> {
-      return this.searchRepo.selectNodeIdsByDateRange(since, until, limit);
+      return this.searchRepo.selectNodeIdsByDateRange(since, until, limit, basis);
     }
 
     /**
      * filterNodeIdsByDateRange 의 전역 변형(T4 pushdown) — 후보 목록 없이 *상한 없이*
-     * 겹치는 id 전부를 선별한다. 바로 위 selectNodeIdsByDateRange 와 이름이 비슷하지만
+     * 맞는 id 전부를 선별한다. 바로 위 selectNodeIdsByDateRange 와 이름이 비슷하지만
      * limit 유무가 결정적 차이다: 저쪽은 계산 경로의 출발 집합이라 "최근 N개"로 잘라도
      * 되지만, pushdown 통과 집합은 자르면 그 id 가 KNN 후보에서 조용히 사라진다.
      */
-    selectAllNodeIdsByDateRange(since: string, until: string): Set<number> {
-      return this.searchRepo.selectAllNodeIdsByDateRange(since, until);
+    selectAllNodeIdsByDateRange(since: string, until: string, basis: DateMatchBasis): Set<number> {
+      return this.searchRepo.selectAllNodeIdsByDateRange(since, until, basis);
+    }
+
+    /** 주어진 id 가운데 사건 범위는 안 맞고 저장 날짜로만 날짜 범위에 맞은 id(받은 순서, 단계 E 설계 6.1). */
+    selectNodeIdsSavedOnlyInRange(nodeIds: readonly number[], since: string, until: string): number[] {
+      return this.searchRepo.selectNodeIdsSavedOnlyInRange(nodeIds, since, until);
     }
 
     /**
@@ -521,14 +509,6 @@ export function SearchMixin<TBase extends Constructor<StoreInternals>>(
       return this.searchRepo.searchProjectsByFts(query, limit);
     }
 
-    /** 검색어 → 프로젝트 의미 매칭(범용 entities_vec KNN·type_name='project' 필터·T7'b). projectId + distance. */
-    async searchProjectsByVector(
-      queryVec: Float32Array,
-      k: number,
-    ): Promise<Array<{ projectId: string; distance: number }>> {
-      return this.searchRepo.searchProjectsByVector(queryVec, k);
-    }
-
     /** 검색어 → 사람 글자 매칭(persons_fts). personId + score (1.2 T7). */
     async searchPersonsByFts(
       query: string,
@@ -537,37 +517,22 @@ export function SearchMixin<TBase extends Constructor<StoreInternals>>(
       return this.searchRepo.searchPersonsByFts(query, limit);
     }
 
-    /** 검색어 → 사람 의미 매칭(person_vec KNN). personId + distance (1.2 T7). */
+    /** 검색어 → 사람 의미 매칭(person_vec KNN). personId + distance (1.2 T7). cosine < minCosine 은 뺀다(D1d). */
     async searchPersonsByVector(
       queryVec: Float32Array,
       k: number,
+      minCosine: number,
     ): Promise<Array<{ personId: string; distance: number }>> {
-      return this.searchRepo.searchPersonsByVector(queryVec, k);
+      return this.searchRepo.searchPersonsByVector(queryVec, k, minCosine);
     }
 
     /**
-     * 한 프로젝트(project_id)에 직접 연결된 자산 글 nodeId 목록(1.2 T7). 프로젝트
-     * 검색 hit 가 자기 글(knowledge_nodes.project_id 일치)을 후보로 끌어오는 통로.
+     * 한 프로젝트(project_id)에 직접 연결된 자산 글 nodeId 목록(1.2 T7). 집계 후보
+     * (compute-candidates.ts)가 쓴다 — 검색 통로는 작업 D1d 부터 부르지 않는다.
      * 글 0개 = 빈 배열(정직한 빈 상태). 테이블 누락은 SQLite 구체 에러 전파.
      */
     getNodesByProjectId(projectId: string, limit: number): number[] {
       return this.searchRepo.getNodesByProjectId(projectId, limit);
-    }
-
-    /**
-     * 한 프로젝트의 참여자 person_id 목록(프로젝트 → 사람 1-hop / 1.2 T7).
-     * getPersonProjectIds 와 짝인 양방향 통로. 참여자 0명 = 빈 배열.
-     */
-    getProjectParticipantPersonIds(projectId: string): string[] {
-      return this.searchRepo.getProjectParticipantPersonIds(projectId);
-    }
-
-    /**
-     * 한 사람이 참여한 프로젝트 project_id 목록(사람 → 프로젝트 1-hop / 1.2 T7).
-     * getProjectParticipantPersonIds 의 반대 방향. 참여 프로젝트 0개 = 빈 배열.
-     */
-    getPersonProjectIds(personId: string): string[] {
-      return this.searchRepo.getPersonProjectIds(personId);
     }
 
     /**
@@ -589,6 +554,16 @@ export function SearchMixin<TBase extends Constructor<StoreInternals>>(
      */
     selectNodeIdsByMemoryType(memoryType: MemoryType): Set<number> {
       return this.searchRepo.selectNodeIdsByMemoryType(memoryType);
+    }
+
+    /** 원본의 inputKind 가 목록에 드는 노드(원본과 그 파생물) — 단계 E 종류 필터 통과 Set. */
+    selectNodeIdsByOriginInputKind(kinds: readonly InputKind[]): Set<number> {
+      return this.searchRepo.selectNodeIdsByOriginInputKind(kinds);
+    }
+
+    /** 공유 기억 상태가 목록에 드는 노드(칸 없음 = active) — 단계 E 상태 필터 통과 Set. */
+    selectNodeIdsByStatus(statuses: readonly SharedMemoryStatus[]): Set<number> {
+      return this.searchRepo.selectNodeIdsByStatus(statuses);
     }
 
     /**

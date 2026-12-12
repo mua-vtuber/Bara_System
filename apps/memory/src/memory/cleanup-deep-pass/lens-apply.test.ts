@@ -12,6 +12,7 @@
  *   6. 오래된 초안 방어 — fingerprint 어긋나면 적용 거부.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openMemoryDatabase } from "../../db/migrations.ts";
@@ -45,6 +46,7 @@ beforeEach(() => {
   db = openMemoryDatabase(":memory:", { embeddingDim: embeddingDimensionOf(MODEL) });
   store = new SqliteMemoryStore(db, embedder);
   deps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],

@@ -305,7 +305,7 @@ describe("startAutoCleanupTrigger", () => {
 
 // ── 그래프 라이브 연출 2d — onGraphEmerge 콜백 발행 (Task 7) ───────────────────
 //
-// emerge 가 진짜 개념을 만든/합류시킨 자리에서 onGraphEmerge 가 항목 수만큼 불리는지,
+// emerge 가 이번 회차에 새로 개념을 만든 자리에서 onGraphEmerge 가 항목 수만큼 불리는지,
 // 승격 0 이면 0 회인지 검증한다. emerge 집계·승격은 DB·임베딩·Kiwi 토큰화 의존이라
 // 실 SqliteMemoryStore 를 emergeStore 로 쓴다(Mock 0 — CLAUDE.md "DB/임베딩 의존
 // 모듈은 실제 구현체와 통합 검증"). 정리 본체(AutoCleanupStore)도 같은 실 store 다.

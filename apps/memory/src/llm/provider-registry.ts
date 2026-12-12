@@ -43,6 +43,12 @@ export interface LlmProviderSpec {
   baseUrlField: LlmBaseUrlField | null;
   /** 모델 목록을 어느 설정 액션으로 가져오는지. */
   modelListing: "ollama" | "provider-models";
+  /**
+   * 이 공급자로 보낸 글이 사용자가 돌리지 않는 바깥 서버로 나가는지(2026-12-08 단계 C 설계 16.10.6). 충돌 판정이
+   * 외부 공급자에서 AI 기록 본문을 새로 내보내지 않게 하는 데 쓴다. ollama·openai_compatible 는 사용자가 돌리는
+   * 서버로 보고 false 다 — 그 주소를 남의 서버로 둔 경우는 가리지 못한다.
+   */
+  sendsOffHost: boolean;
 }
 
 export const LLM_PROVIDER_SPECS: Readonly<Record<LlmProvider, LlmProviderSpec>> = {
@@ -53,6 +59,7 @@ export const LLM_PROVIDER_SPECS: Readonly<Record<LlmProvider, LlmProviderSpec>> 
     apiKeyRequired: false,
     baseUrlField: "ollamaUrl",
     modelListing: "ollama",
+    sendsOffHost: false,
   },
   openai_compatible: {
     mode: "server",
@@ -61,6 +68,7 @@ export const LLM_PROVIDER_SPECS: Readonly<Record<LlmProvider, LlmProviderSpec>> 
     apiKeyRequired: false,
     baseUrlField: "openaiBaseUrl",
     modelListing: "provider-models",
+    sendsOffHost: false,
   },
   anthropic: {
     mode: "api",
@@ -69,6 +77,7 @@ export const LLM_PROVIDER_SPECS: Readonly<Record<LlmProvider, LlmProviderSpec>> 
     apiKeyRequired: true,
     baseUrlField: null,
     modelListing: "provider-models",
+    sendsOffHost: true,
   },
   openai: {
     mode: "api",
@@ -77,6 +86,7 @@ export const LLM_PROVIDER_SPECS: Readonly<Record<LlmProvider, LlmProviderSpec>> 
     apiKeyRequired: true,
     baseUrlField: null,
     modelListing: "provider-models",
+    sendsOffHost: true,
   },
   google: {
     mode: "api",
@@ -85,6 +95,7 @@ export const LLM_PROVIDER_SPECS: Readonly<Record<LlmProvider, LlmProviderSpec>> 
     apiKeyRequired: true,
     baseUrlField: null,
     modelListing: "provider-models",
+    sendsOffHost: true,
   },
 };
 

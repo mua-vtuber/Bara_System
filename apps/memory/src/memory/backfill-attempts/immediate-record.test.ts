@@ -66,15 +66,15 @@ describe("recordImmediateTruncation", () => {
     const id = insertNode(CONTENT);
     recordImmediateTruncation(store, { nodeId: id, nodeContent: CONTENT, identity: IDENTITY, error: truncatedError() }, NOW_MS);
     const row = new BackfillAttemptsLedger(db).get("extraction", extractionTargetKey(id))!;
-    expect(await inspectExtractionAttempt(store, IDENTITY, row)).toBe(row.inputFingerprint);
+    expect(await inspectExtractionAttempt(store, IDENTITY, row, { excludeAiAuthored: false })).toBe(row.inputFingerprint);
   });
 
   test("같은 한도의 reconcile 은 지우지 않고, 다른 한도의 identity 로 계산한 지문은 다르다", async () => {
     const id = insertNode(CONTENT);
     recordImmediateTruncation(store, { nodeId: id, nodeContent: CONTENT, identity: IDENTITY, error: truncatedError() }, NOW_MS);
     const row = new BackfillAttemptsLedger(db).get("extraction", extractionTargetKey(id))!;
-    expect(await inspectExtractionAttempt(store, { ...IDENTITY }, row)).toBe(row.inputFingerprint);
-    expect(await inspectExtractionAttempt(store, { ...IDENTITY, maxOutputTokens: 2048 }, row)).not.toBe(row.inputFingerprint);
+    expect(await inspectExtractionAttempt(store, { ...IDENTITY }, row, { excludeAiAuthored: false })).toBe(row.inputFingerprint);
+    expect(await inspectExtractionAttempt(store, { ...IDENTITY, maxOutputTokens: 2048 }, row, { excludeAiAuthored: false })).not.toBe(row.inputFingerprint);
     expect(extractionFingerprint({ ...IDENTITY, maxOutputTokens: 2048 }, CONTENT)).not.toBe(row.inputFingerprint);
   });
 });

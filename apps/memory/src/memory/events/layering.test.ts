@@ -42,3 +42,27 @@ describe("layering — memory/ 는 server-internal 을 import 하지 않는다",
     expect(violations).toEqual([]);
   });
 });
+
+/** 2026-12-08 단계 F 설계 4.3 — 정리 제안 되돌리기 역함수는 MCP 에 내놓지 않는다. src/mcp 의 모든 파일(시험 포함)이 대상. */
+const MCP_DIR = join(import.meta.dir, "..", "..", "mcp");
+const REVERSAL_IMPORT_PATTERN =
+  /(?:from\s+|import\s+|import\s*\(\s*)["'][^"']*shared-memory-reversal[^"']*["']/;
+
+describe("layering — mcp/ 는 shared-memory-reversal 을 import 하지 않는다", () => {
+  it("src/mcp 파일의 shared-memory-reversal import 0건", async () => {
+    const glob = new Bun.Glob("**/*.ts");
+    const violations: string[] = [];
+    let scanned = 0;
+
+    for await (const rel of glob.scan({ cwd: MCP_DIR })) {
+      scanned += 1;
+      const lines = (await Bun.file(join(MCP_DIR, rel)).text()).split("\n");
+      lines.forEach((line, index) => {
+        if (REVERSAL_IMPORT_PATTERN.test(line)) violations.push(`${rel}:${index + 1} — ${line.trim()}`);
+      });
+    }
+
+    expect(scanned).toBeGreaterThan(0);
+    expect(violations).toEqual([]);
+  });
+});

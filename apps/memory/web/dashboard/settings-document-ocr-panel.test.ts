@@ -6,6 +6,7 @@
  * 공급자 API·Ollama·LM Studio 자리에는 진짜 로컬 대역 서버를 세운다(mock 클래스 0, 실키 없음). 대시보드의 상대
  * 경로만 그 로컬 서버 주소로 잇는다.
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../src/test-utils/cleanup-schedule.ts";
 import "../../test-setup-dom";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
@@ -114,6 +115,7 @@ beforeEach(() => {
   const store = new SqliteMemoryStore(db, embedder);
   const deps = withDocumentOcrRuntime(
     {
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),
@@ -431,6 +433,7 @@ describe("서버 처리 상태", () => {
     const embedder = new Bgem3Embedder();
     const store = new SqliteMemoryStore(db, embedder);
     memoryApp = buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store,
       retriever: new HybridRetriever(store, embedder),
       assembler: new ContextAssembler(),

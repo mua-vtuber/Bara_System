@@ -15,10 +15,18 @@ const PURE_EVAL_TESTS = new Set([
   "src/memory/eval/eval-queries-ext.test.ts",
   // 항목·일정 자동 등록 평가 자료 무결성 — JSON 자료만 읽는 순수 검사.
   "src/memory/cleanup-deep-pass/entity-register/eval-cases.test.ts",
+  // 운영형 합성 평가 자료 무결성·지표·응답 읽기 — YAML 자료와 순수 계산만 쓴다.
+  "src/eval/ops-like/fixture-integrity.test.ts",
+  "src/eval/ops-like/eval-options.test.ts",
+  "src/eval/ops-like/metrics.test.ts",
+  // 답 구절 포함 지표의 정규화·집계 — 응답 모양 자료와 순수 계산만 쓴다.
+  "src/eval/ops-like/answer-coverage.test.ts",
 ]);
 
 const HEAVY_PATH_PATTERNS: RegExp[] = [
   /^src\/memory\/eval\//,
+  // 운영형 합성 평가(서버 통째 기동). 순수 검사 둘은 위 PURE_EVAL_TESTS 가 먼저 가볍게 뺀다.
+  /^src\/eval\//,
   /\.int\.test\.ts$/,
   /e2e\.test\.ts$/,
   /^src\/embedding\/(?:bge-m3|siglip2|siglip2-text)\.test\.ts$/,

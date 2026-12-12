@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { parseTags, stripTagsForDisplay } from "./tag-extractor.ts";
+import { isConceptTagKey, isHashtagOnlyText, parseTags, stripTagsForDisplay } from "./tag-extractor.ts";
 
 describe("parseTags — acceptance criteria", () => {
   test("한글 태그 두 개 + 본문 — # 토큰만 제거되고 태그 식별자 배열로 반환", () => {
@@ -160,7 +160,7 @@ describe("parseTags — 엣지 케이스", () => {
     );
     expect(result.tags).toEqual(["ai에이전트도구"]);
     expect(result.cleanContent).toBe(
-      "Discord 음성 세션을 녹음한다. Notion 업로드까지 이어진다.",
+      "Discord 음성 세션을 녹음한다.\nNotion 업로드까지 이어진다.",
     );
   });
 });
@@ -189,8 +189,8 @@ describe("stripTagsForDisplay — 화면 표시용 줄바꿈 보존", () => {
   test("태그 없는 다문단 글은 줄바꿈을 유지한다", () => {
     const raw = "첫 줄\n\n둘째 줄\n셋째 줄";
     expect(stripTagsForDisplay(raw)).toBe(raw);
-    // LLM/regex 입력용 cleanContent 는 기존처럼 한 줄로 접는다.
-    expect(parseTags(raw).cleanContent).toBe("첫 줄 둘째 줄 셋째 줄");
+    // cleanContent 도 같은 규칙이라 줄바꿈이 남는다(B1: 문장 나누기가 줄바꿈을 쓴다).
+    expect(parseTags(raw).cleanContent).toBe(raw);
   });
 
   test("태그를 제거하되 남은 본문의 줄바꿈은 유지한다", () => {
@@ -201,5 +201,67 @@ describe("stripTagsForDisplay — 화면 표시용 줄바꿈 보존", () => {
   test("태그가 있어도 사용자가 넣은 빈 문단은 유지한다", () => {
     const raw = "#아이디어\n첫 줄\n\n둘째 줄 #메모\n\n셋째 줄";
     expect(stripTagsForDisplay(raw)).toBe("첫 줄\n\n둘째 줄\n\n셋째 줄");
+  });
+});
+
+describe("번호 인용은 태그가 아니다 (B1)", () => {
+  test("숫자만 키는 태그가 아니다", () => {
+    const r = parseTags("바라 #82·#84 참고");
+    expect(r.tags).toEqual([]);
+    expect(r.cleanContent).toBe("바라 #82·#84 참고");
+  });
+
+  test("괄호 번호 인용은 태그가 아니다", () => {
+    const r = parseTags("근거 [#482] 와 (#3)");
+    expect(r.tags).toEqual([]);
+    expect(r.cleanContent).toBe("근거 [#482] 와 (#3)");
+  });
+
+  test("숫자+세는 말 꼬리는 태그가 아니다", () => {
+    for (const raw of ["#3번 항목", "#12월 계획", "#2페이지"]) {
+      const r = parseTags(raw);
+      expect(r.tags).toEqual([]);
+      expect(r.cleanContent).toBe(raw);
+    }
+  });
+
+  test("숫자로 시작해도 글자가 섞이면 태그", () => {
+    expect(parseTags("#2024회고 정리")).toEqual({ tags: ["2024회고"], cleanContent: "정리" });
+    expect(parseTags("#3d모델 작업")).toEqual({ tags: ["3d모델"], cleanContent: "작업" });
+    expect(parseTags("#v2 #ver2 #test_tag")).toEqual({ tags: ["v2", "ver2", "test_tag"], cleanContent: "" });
+    expect(parseTags("#_").tags).toEqual(["_"]);
+    expect(parseTags("#__1").tags).toEqual(["__1"]);
+  });
+
+  test("태그를 걷어낸 본문의 줄바꿈 유지", () => {
+    expect(parseTags("#회의, 첫 줄.\n둘째 줄.")).toEqual({ tags: ["회의"], cleanContent: "첫 줄.\n둘째 줄." });
+    expect(parseTags("#ai기록\n본문")).toEqual({ tags: ["ai기록"], cleanContent: "본문" });
+  });
+
+  test("isConceptTagKey 표", () => {
+    expect(isConceptTagKey("82")).toBe(false);
+    expect(isConceptTagKey("3번")).toBe(false);
+    expect(isConceptTagKey("v2")).toBe(true);
+    expect(isConceptTagKey("2024회고")).toBe(true);
+  });
+
+  test("번호 인용이 든 글을 화면용으로 걷어내도 번호가 남는다", () => {
+    expect(stripTagsForDisplay("바라 #82 참고 #회의")).toBe("바라 #82 참고");
+  });
+});
+
+describe("isHashtagOnlyText", () => {
+  test("태그와 구분자만이면 참", () => {
+    expect(isHashtagOnlyText("#프로젝트:코딩, #코딩:bara_system, #AI기록,")).toBe(true);
+    expect(isHashtagOnlyText("#회의")).toBe(true);
+    expect(isHashtagOnlyText("#회의\n#주간")).toBe(true);
+  });
+
+  test("본문이 있거나 비었거나 번호 인용이면 거짓", () => {
+    expect(isHashtagOnlyText("#회의, 오늘 한 일")).toBe(false);
+    expect(isHashtagOnlyText("")).toBe(false);
+    expect(isHashtagOnlyText("   ")).toBe(false);
+    expect(isHashtagOnlyText("[#82] 참고")).toBe(false);
+    expect(isHashtagOnlyText("#82")).toBe(false);
   });
 });

@@ -8,7 +8,10 @@
  * 칸별 통로(D2):
  *   - 종류   = store.getNodeIdsByConceptName(분류값) → Set (role 무관 매칭)
  *   - 날짜   = store.filterNodeIdsByDateRange(후보, since, until) → 후보 축소 /
- *             칸이 날짜뿐이면 store.selectNodeIdsByDateRange(since, until, limit) → 출발
+ *             칸이 날짜뿐이면 store.selectNodeIdsByDateRange(since, until, limit) → 출발.
+ *             맞음 기준은 "event"(사건 날짜) — 검색과 달리 저장 날짜로 넓히지 않는다. 집계에는
+ *             관련도 판정이 없어 넓히면 "지난주에 적은 3월 지출"이 "지난주 지출 합계"에 들어간다
+ *             (2026-12-08 단계 E 설계 6.1, 판정 R52).
  *   - 장소   = store.searchPlaceNodeScores(값).keys() → Set (소프트 점수 무시·키만)
  *   - 프로젝트 = store.getNodesByProjectId(projectId, limit) → number[]
  *
@@ -18,6 +21,7 @@
  * "조건이 필요하다"를 정직하게 알린다(가짜 0 아님 / Mock Policy).
  */
 import type { SqliteMemoryStore } from "../db/store.ts";
+import { COMPUTE_DATE_MATCH_BASIS } from "../db/store-internal/search-repo-filters.ts";
 
 /**
  * 집계 후보를 좁히는 칸. 전부 선택 — 주어진 칸만 교집합에 참여한다.
@@ -126,6 +130,7 @@ export function resolveComputeCandidates(
         [...candidates],
         fields.since,
         fields.until,
+        COMPUTE_DATE_MATCH_BASIS,
       );
     }
     return { candidates, needsCondition: false };
@@ -137,6 +142,7 @@ export function resolveComputeCandidates(
       fields.since,
       fields.until,
       limit,
+      COMPUTE_DATE_MATCH_BASIS,
     );
     return { candidates, needsCondition: false };
   }

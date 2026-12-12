@@ -35,21 +35,16 @@ import type {
   CleanupRunContext,
   TryTickResult,
 } from "../../scheduler.ts";
-import type { CycleStage } from "../../memory/cleanup-deep-pass/cycle-budget.ts";
+import { CYCLE_STAGES, type CycleStage } from "../../memory/cleanup-deep-pass/cycle-budget.ts";
 import { registerEntityRegisterRecordsRoutes } from "./entity-register-records.ts";
 import { cleanupDeepPassGateReasons } from "../../memory/cleanup-deep-pass/scheduler-gate.ts";
 import { buildCleanupGateInput } from "../../memory/cleanup-deep-pass/entity-register/boot-wiring.ts";
 
 /** 유효한 단계 이름(stages 필터 검증 단일 출처 — 예산·실행층 vocabulary 정합).
  * 2026-07-19 MCP spec 10.2 — lensDraft 누락 정정(실행층·게이트는 인지하는데 검증
- * 목록에만 빠져 부분 실행 지정이 불가하던 결함). */
-const VALID_STAGES: readonly CycleStage[] = [
-  "regexStrengthen",
-  "summary",
-  "personLink",
-  "lensDraft",
-  "entityRegister",
-];
+ * 목록에만 빠져 부분 실행 지정이 불가하던 결함). 2026-12-08 단계 F 설계 6.2 — 같은 누락이 다시 생기지 않게
+ * 예산 단계 목록(CYCLE_STAGES) 하나를 그대로 쓴다(충돌 정리·중복 합치기 포함). */
+const VALID_STAGES: readonly CycleStage[] = CYCLE_STAGES;
 
 /**
  * run API 가 스케줄러·원장·취소 배선에 접근하는 통로(index.ts 가 주입). 라우트가

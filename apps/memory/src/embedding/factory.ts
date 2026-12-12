@@ -2,25 +2,21 @@ import type { ProgressCallback } from "@huggingface/transformers";
 import type { Embedder, ImageEmbedder } from "./types";
 import { Bgem3Embedder } from "./bge-m3";
 import { Siglip2Embedder, siglip2Embedder } from "./siglip2";
+import { DEFAULT_EMBEDDER_MODEL, VALID_MODELS, type EmbedderModel } from "./model-id";
 
-/**
- * 선택 가능한 임베더 모델 식별자 — `memory-schema.ts db.embeddingModel` enum 과 정합.
- *
- * - "bge-m3" — 1024 dim, BAAI bge-m3. **현 운영 default** (2026-06-01 정식
- *   전환). A1 실측에서 무관 글 cosine 0.28~0.49 / 진짜 관련 글 0.559 로 갈라져
- *   baseline 0.5 컷으로 노란후드·농구·좀비 모두 정답이 1위로 떴다.
- *   기준 스키마 vec_nodes `float[1024]`와 정합.
- */
-export type EmbedderModel = "bge-m3";
-
-const VALID_MODELS: readonly EmbedderModel[] = ["bge-m3"];
-
-/**
- * 현 운영 default 글 임베딩 모델 — createEmbedder 미지정 시 값이자, settings 를
- * 모르는 모듈 상수(예: concept-alias-detect CONCEPT_ALIAS_THRESHOLD)가 모델별
- * 임계 맵에서 값을 얻을 때 쓰는 모델 식별자 단일 출처.
- */
-export const DEFAULT_EMBEDDER_MODEL: EmbedderModel = "bge-m3";
+// 모델 식별자(model-id.ts)와 임베딩 입력 토큰 상한(token-limits.ts)은 이 파일을 불러오지 않는 모듈에 두고
+// 여기서 다시 내보낸다 — bge-m3.ts → token-counter.ts 가 이 파일을 불러오면 서로 불러오는 고리가 생긴다.
+export { DEFAULT_EMBEDDER_MODEL, type EmbedderModel } from "./model-id";
+export {
+  EMBEDDING_INPUT_MAX_TOKENS,
+  EMBEDDING_SPECIAL_TOKEN_COUNT,
+  EMBEDDING_TOKEN_UPPER_BOUND,
+  embeddingContentTokenLimitOf,
+  embeddingInputMaxTokensOf,
+  embeddingSpecialTokenCountOf,
+  embeddingTokenUpperBoundOf,
+  type EmbedTokenUpperBoundCoefficients,
+} from "./token-limits";
 
 /**
  * 모델 식별자 → 글/개념 임베딩 차원 단일 출처.
@@ -114,20 +110,41 @@ export function vectorBaselineOf(model: EmbedderModel): number {
  *
  * 칸 의미:
  * - conflictLow  — 충돌 검사 시작점. 두 글의 cosine 이 이 값 이상이어야 충돌
- *                  후보로 본다(conflict-checker isConflictSimilarity 하한).
- * - conflictHigh — 사실상 동일 처리 상한. 이 값 이상은 충돌이 아닌 같은 글로
- *                  보고 supersede 대신 별도 처리(isConflictSimilarity 상한).
+ *                  후보로 보고 LLM 판정에 보낸다(conflict-checker isConflictPair 의
+ *                  하한 simLow). 상한은 없다 — 값만 바뀐 아주 비슷한 모순도 판정을 거친다.
+ * - conflictHigh — 작업 C-3c 로 충돌 검사에서 빠졌다(같은 글은 본문 해시로 거른다).
+ *                  설정 칸 search.conflictSameMax 의 모델 연동 기본값으로만 남아 있고
+ *                  지금 충돌 검사·저장 길은 이 값을 읽지 않는다.
  * - dedupSim     — 중복 병합 임계. 추출 항목이 기존 노드와 이 값 이상 닮으면
  *                  새 노드를 만들지 않고 mention_count 만 올린다(extractor).
  *
- * - bge-m3 → { conflictLow 0.55, conflictHigh 0.85, dedupSim 0.85 }
- *     **A1 실측 분포 기반 추정값** — 진짜 관련 글 cosine ≈ 0.559 / 무관 글
- *     0.28~0.49(bge-m3.ts 주석·CLAUDE.md). conflictLow 0.55 는 관련 글(0.559)은
- *     통과시키고 무관 글(≤0.49)은 거르는 분기점으로 잡았고, dedup/conflictHigh
- *     0.85 는 "거의 같은 글"만 잡도록 관련 분포 위쪽에 두었다. **추정인 이유**:
- *     운영 DB 에 실제 글 쌍을 넣고 sweep 으로 supersede/dedup precision·recall 을
- *     재서 확정해야 한다 — 그 sweep 토대(eval harness 코퍼스 확장)는 감사 보고서
- *     H1 작업이라 아직 미완이다. H1 후 sweep 결과로 이 세 값을 갱신한다.
+ * - bge-m3 → { conflictLow 0.65, conflictHigh 0.85, dedupSim 0.85 }
+ *     옛 0.55 는 A1 분포(관련 글 ≈ 0.559 / 무관 글 0.28~0.49)로 잡은 추정값이었다.
+ *     **2026-12-12 단계 H2 재측정**(이 PC, 실제 bge-m3 q8, 지어낸 글만): 운영형 평가 자료의
+ *     "실제로 바뀐 사실" 6쌍 + 짧은 지어낸 메모 바뀐 사실 8쌍, "같은 주제·충돌 아님" 13쌍 + 짧은 메모 6쌍,
+ *     같은 원본의 형제 문장 쌍, 거의 같은 글 쌍을 글 단위와 문장 단위(splitSentences)로 쟀다.
+ *       | 묶음                         | 글 단위            | 문장 단위 |
+ *       | 바뀐 사실(평가 자료 6쌍)      | 최소 0.7317        | 최소 0.7354 |
+ *       | 바뀐 사실(짧은 메모 8쌍)      | 최소 0.6862 / 최대 0.8586 (글 = 문장) |
+ *       | 같은 주제·충돌 아님(13쌍)     | 최대 0.7148        | 최대 0.787 |
+ *       | 같은 프로젝트 다른 글(703쌍)  | p50 0.5575         | p50 0.5961 |
+ *       | 거의 같은 글                  | 최소 0.9257        | - |
+ *     1차 거름을 통과하는 충돌 아님 쌍(722쌍 중, 문장/글): 0.50 → 718/633, 0.55 → 619/410,
+ *     0.60 → 349/196, 0.65 → 138/69. 규칙(H2 설계 3절): {0.50, 0.55, 0.60, 0.65} 가운데 바뀐 사실 쌍을
+ *     하나도 놓치지 않고(가장 낮은 쌍 0.6862 보다 0.02 이상 아래) 충돌 아님 쌍을 가장 많이 거르는 값 → 0.65.
+ *     LLM 판정 호출(1차 거름 통과 쌍)은 이 자료에서 문장 단위 619 → 138, 글 단위 410 → 69 로 준다.
+ *     conflictHigh 0.85 는 그대로: 거의 같은 글(최소 0.9257)은 그 위에 있다.
+ *     dedupSim 0.85 는 그대로(판정 R108-5): 추출 항목 꼴의 짧은 지어낸 메모로 "같은 사실을 다시 말함" 16쌍과
+ *     "실제로 바뀐 사실" 18쌍(바꿔 말함 8 + 값만 바뀜 10)을 쟀다.
+ *       | 묶음                 | 최소   | p50    | 최대   |
+ *       | 같은 사실 다시 말함  | 0.8978 | 0.9496 | 0.9761 |
+ *       | 바뀐 사실(바꿔 말함) | 0.6862 | 0.7828 | 0.8586 |
+ *       | 바뀐 사실(값만 바뀜) | 0.7124 | 0.839  | 0.9333 |
+ *     두 분포가 겹친다(값만 바뀐 생일 6월 14일 → 7월 14일 이 0.9333 으로 같은 사실 최소 0.8978 보다 높다) — 어떤
+ *     값으로도 둘을 가를 수 없어 값을 두었다. 0.85 에서 바뀐 사실 18쌍 중 5쌍이, 0.88 에서 2쌍이, 0.90 에서 1쌍이
+ *     흡수 쪽에 든다(0.90 이면 같은 사실 16쌍 중 2쌍을 놓친다). 흡수(extractor-internal/store-steps.ts findDedupTarget)는
+ *     새 항목의 작성자가 있으면 같은 작성자·같은 프로젝트일 때만 일어나고, 새 항목의 작성자가 비어 있으면 작성자·프로젝트를
+ *     보지 않고 일어난다. 어느 쪽이든 원문 노드는 그대로 남는다. 위험과 분포는 단계 H2 보고서 15.4 에 적었다.
  */
 export const EMBEDDING_CONFLICT_THRESHOLDS: Readonly<
   Record<
@@ -135,7 +152,7 @@ export const EMBEDDING_CONFLICT_THRESHOLDS: Readonly<
     { conflictLow: number; conflictHigh: number; dedupSim: number }
   >
 > = {
-  "bge-m3": { conflictLow: 0.55, conflictHigh: 0.85, dedupSim: 0.85 },
+  "bge-m3": { conflictLow: 0.65, conflictHigh: 0.85, dedupSim: 0.85 },
 };
 
 /**
@@ -143,7 +160,7 @@ export const EMBEDDING_CONFLICT_THRESHOLDS: Readonly<
  * 양식 — 알 수 없는 값이면 명시 throw (mock/silent fallback 금지).
  *
  * server.ts 가 settings.db.embeddingModel → 이 값으로 변환해 ConflictChecker
- * 생성자(simLow/simHigh)와 MemoryExtractor(duplicateSim) default 로 흘린다.
+ * 생성자(simLow)와 MemoryExtractor(duplicateSim) default 로 흘린다(conflictHigh 는 위 칸 의미 참고).
  * settings.search 의 해당 칸이 음수 sentinel(미지정)이면 이 모델값이, 0..1 로
  * 명시되면 사용자값이 이긴다 — baselineVectorCosine 과 같은 규칙.
  */
@@ -202,6 +219,42 @@ export const EMBEDDING_ALIAS_THRESHOLDS: Readonly<Record<EmbedderModel, number>>
  */
 export function aliasThresholdOf(model: EmbedderModel): number {
   const threshold = EMBEDDING_ALIAS_THRESHOLDS[model];
+  if (threshold === undefined) {
+    throw new Error(
+      `Unknown embedding model="${model}". Valid values: ${VALID_MODELS.join(", ")}`,
+    );
+  }
+  return threshold;
+}
+
+/**
+ * 모델 식별자 → 항목(사람·프로젝트) 의미 매칭 하한 단일 출처(작업 D1d, 설계 단계 D 9장).
+ *
+ * 검색어 임베딩과 사람(person_vec)·프로젝트(entities_vec) 임베딩의 cosine 이 이 값
+ * 미만이면 그 항목은 검색어가 짚은 것으로 보지 않는다. 하한이 없으면 KNN 이 무슨
+ * 질의든 가장 가까운 항목을 돌려줘서, 무관한 질의도 그 사람의 글을 후보로 끌어왔다.
+ *
+ * - bge-m3 → 0.45
+ *     프로젝트: 이름을 부르는 질의 0.46~0.60(예외 0.351, 0.436), 부르지 않는 질의
+ *     최대 0.441(단계 D 설계 9장 실측).
+ *     사람: 같은 값으로 시작했다(설계 17장 Q6). 2026-12-09 합성 자료 실측(D1d 보고서) —
+ *     성+이름을 부르는 질의 0.53 이상, 무관 질의 최대 0.4151, 성을 뺀 이름에 조사가
+ *     붙은 질의("도윤이" 등)는 0.39~0.43 이라 이 값에서 떨어진다(사람 통로로는 안
+ *     들어오고, 글 본문에 이름이 있으면 글 벡터·글자 통로로 들어온다). 다시 재는 일은
+ *     단계 H2 몫.
+ */
+export const EMBEDDING_ENTITY_MATCH_THRESHOLDS: Readonly<
+  Record<EmbedderModel, number>
+> = {
+  "bge-m3": 0.45,
+};
+
+/**
+ * 모델 식별자에서 항목 의미 매칭 하한을 돌려준다. aliasThresholdOf 와 같은 양식 —
+ * 알 수 없는 값이면 명시 throw (mock/silent fallback 금지).
+ */
+export function entityMatchThresholdOf(model: EmbedderModel): number {
+  const threshold = EMBEDDING_ENTITY_MATCH_THRESHOLDS[model];
   if (threshold === undefined) {
     throw new Error(
       `Unknown embedding model="${model}". Valid values: ${VALID_MODELS.join(", ")}`,
@@ -367,6 +420,53 @@ export function resultFloorParamsOf(model: EmbedderModel): ResultFloorParams {
     );
   }
   return params;
+}
+
+/**
+ * 리랭커 모델 식별자(settings.reranker.model) → AI 검색 리랭커 점수 하한 단일 출처(단계 D 설계 6.3·6.5).
+ *
+ * AI 경로에서 리랭커가 채점한 글 결과 중 점수가 이 값보다 낮은 것은 응답에서 뺀다. 질의 cosine 하한
+ * (`EMBEDDING_RESULT_FLOOR_PARAMS`)만으로는 답 없는 질의에도 통과 후보가 많이 남는데(101문항 실측: 답 없는
+ * 27문항 중 22문항), 리랭커 점수가 답 있는 것과 없는 것을 훨씬 잘 가르기 때문이다. 식별자 예외 후보와
+ * 리랭커가 채점하지 않는 이미지 후보는 이 하한을 면제받는다(search-result-floor.ts).
+ *
+ * 값 정하는 규칙(판정 R39·R47): 평가 자료(D0)와 쌍마다 따로 채점하는 리랭커(D1r) 위에서, 답 있는 문항마다
+ * 가장 높은 정답 리랭커 점수를 모아 그 최솟값 m 을 구한다. 안전 여유로 상한 b = sigmoid(logit(m) − 0.5) 를
+ * 계산하고, {0.0005, 0.001, 0.002, 0.005} 중 b 이하인 가장 큰 값을 고른다(A1 의 q8 계산 차이와 뒤 작업의
+ * 창 고르기 변경을 덮는 폭). A1 결과가 같은지는 단계 H2 가 다시 잰다.
+ *
+ * - onnx-community/bge-reranker-v2-m3-ONNX → 0.001.
+ *   옛 값 0.0005 는 2026-12-09 본 PC(q8) D1b 측정에서 위 규칙으로 골랐다: 답 있는 87문항 중 정답이 응답에 든
+ *   84문항의 최고 정답 점수 최솟값 m = 0.001281(문항 t05), b = sigmoid(logit(m) − 0.5) = 0.000777 → 0.0005.
+ *   **2026-12-12 단계 H2 재측정**(이 PC, q8, 운영형 평가 자료 기존 91·28문항 + 따로 둔 확인 문항 28·22문항,
+ *   cosine 하한 {0.40, 0.42, 0.44, 0.46, 0.48} 와 함께 20칸 격자): m 은 그대로 0.001281(t05), 다음 o20 0.003273,
+ *   t03 0.009547, 확인 문항 최소 hs03 0.016300. 판정 R108 은 위 여유 규칙 대신 "기존·확인 문항 어느 쪽에서도
+ *   답 있는 문항을 잃지 않는 조합 가운데 답 없는 평균 반환이 가장 낮은 것"을 고르게 했다. 그 칸이 리랭커 0.001 +
+ *   cosine 0.44(cosine 하한은 그대로)다.
+ *       | 리랭커 / cosine | 기존 답 없는 평균 반환 index / full | 확인 index / full | 잃는 문항 |
+ *       | 0.0005 / 0.44   | 2.750 / 2.179                      | 3.273 / 2.182     | 없음 |
+ *       | 0.001 / 0.44    | 2.357 / 1.893                      | 2.636 / 2.045     | 없음 |
+ *       | 0.001 / 0.46    | 1.821 / 1.500                      | 1.682 / 1.591     | k01 정답 묶음 하나 |
+ *       | 0.002 / 0.44    | 1.964 / 1.536                      | 2.227 / 1.773     | t05 |
+ *   t05 정답 점수 0.001281 과 0.001 의 logit 차이는 0.25 로 위 여유 0.5 logit 보다 좁다 — A1 q8 점수가 이 PC 와
+ *   0.25 logit 넘게 다르면 t05 를 잃을 수 있다(A1 확인 절차는 단계 H2 보고서 9.1, 도구 src/tools/reranker-probe.ts).
+ *
+ * 다른 리랭커 모델을 쓰는 사용자는 settings.search.resultFloor.rerankerAbsolute 에 0~1 값을 주면 이 맵보다
+ * 앞서 쓰인다. 둘 다 없으면 서버 시작이 이름 붙은 오류로 멈춘다(검색마다 실패하지 않는다).
+ */
+export const RERANKER_RESULT_FLOORS: Readonly<Record<string, number>> = {
+  "onnx-community/bge-reranker-v2-m3-ONNX": 0.001,
+};
+
+/** 리랭커 모델의 점수 하한. 맵에 없는 모델이면 그 모델 id 를 적은 오류를 던진다. */
+export function rerankerResultFloorOf(model: string): number {
+  const floor = RERANKER_RESULT_FLOORS[model];
+  if (floor === undefined) {
+    throw new Error(
+      `Unknown reranker model="${model}" for the reranker result floor. Registered: ${Object.keys(RERANKER_RESULT_FLOORS).join(", ")}`,
+    );
+  }
+  return floor;
 }
 
 export interface CreateEmbedderOptions {

@@ -27,6 +27,29 @@ export interface BackfillAttemptStatusItem {
   nextRetryAt: string | null;
 }
 
+/**
+ * 저장 뒤 충돌 검사의 판정 상태(2026-12-08 단계 C 설계 16.9.5·16.10.5) — kind=conflict_scan 응답에만 실린다. 패널 머리가
+ * 판정기 꺼짐 사유, 이어서 판정할 기록 수, AI 기록 판정 꺼짐으로 보내지 않은 쌍이 있는 기록 수, 재시작 안내를 보인다.
+ */
+export interface ConflictScanStatus {
+  judgeEnabled: boolean;
+  /** 판정 클라이언트 이름. 꺼져 있으면 null. */
+  judgeModel: string | null;
+  /** 꺼진 사유. 켜져 있으면 null. */
+  reason: string | null;
+  /** 표지가 partial 인 현재 원본 수(다음 회차에 이어서 판정). */
+  partialTargets: number;
+  /** 표지가 ai_blocked 인 현재 원본 수. */
+  aiBlockedTargets: number;
+  aiRecordsJudging: "on" | "off";
+  /** AI 기록 판정이 꺼진 사유(설정 값·공급자). 켜져 있으면 null. */
+  aiRecordsReason: string | null;
+  /** 판정 예산 — 주기 검사 간격 하나에 실제 호출 수. */
+  budgetPerWindow: number;
+  /** 판정 AI 설정(추출 공급자·모델)을 바꾸면 재시작해야 반영된다는 안내를 보인다(판정기는 서버 시작 때 만든다). */
+  restartNote: true;
+}
+
 /** GET 상태 응답. items 는 멈춤 먼저, 각 무리 안은 마지막 시도 최신 순, 최대 개수를 넘으면 truncated=true. */
 export interface BackfillAttemptsStatusResponse {
   kind: BackfillAttemptKind;
@@ -34,6 +57,8 @@ export interface BackfillAttemptsStatusResponse {
   stopped: number;
   items: BackfillAttemptStatusItem[];
   truncated: boolean;
+  /** kind=conflict_scan 일 때만 있다. */
+  scanStatus?: ConflictScanStatus;
 }
 
 /** POST 다시 시도 본문 — 고른 대상 또는 그 종류 전체. 줄을 지울 뿐 즉시 실행하지 않는다. */

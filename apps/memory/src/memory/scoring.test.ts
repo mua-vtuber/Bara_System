@@ -3,17 +3,21 @@
  *
  * Verifies parity with backend/app/services/memory/scoring.py behavior:
  * - exponential decay shape (1.0 at age=0, 0.5 at one half-life)
- * - timezone-naive ISO strings interpreted as UTC
+ * - timezone-naive strings interpreted as the configured time zone wall clock (D2 / R35 나)
  * - clamping into [0, 1]
  * - keyword-arg style options object
  */
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   computeRecency,
   computeEffectiveImportance,
   computeNodeValue,
 } from "./scoring.ts";
+import { pastCutoffInZone, setTimeZone } from "../db/store-internal/helpers.ts";
+
+const DEFAULT_ZONE = "Asia/Seoul";
+const HOUR_MS = 3600 * 1000;
 
 describe("computeRecency", () => {
   test("returns 1.0 for just-accessed Date", () => {
@@ -48,11 +52,11 @@ describe("computeRecency", () => {
     expect(computeRecency(isoNow)).toBeCloseTo(1.0, 4);
   });
 
-  test("naive ISO string is treated as UTC (Python parity)", () => {
-    // 30 days ago, naive ISO (no timezone marker)
-    const past = new Date(Date.now() - 30 * 24 * 3600 * 1000);
-    const naiveIso = past.toISOString().replace("Z", ""); // strip trailing Z
-    expect(computeRecency(naiveIso, 30)).toBeCloseTo(0.5, 2);
+  test("시간대 표기 없는 글자는 설정 시간대 벽시계로 읽는다(D2 — 옛 UTC 해석 아님)", () => {
+    // 30일 전을 설정 시간대 벽시계 글자로(저장 양식과 같음) — 반감기 하나라 0.5.
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const stored = pastCutoffInZone(now.getTime() - 30 * 24 * 3600 * 1000);
+    expect(computeRecency(stored, 30, now)).toBeCloseTo(0.5, 6);
   });
 
   test("returns 0.0 for unparseable string", () => {
@@ -206,5 +210,40 @@ describe("computeNodeValue — isProtected 입력 전파", () => {
     expect(protectedValue).toBeGreaterThan(decayedValue);
     // 보호된 노드는 importance × weight (0.2 × 0.9 = 0.18) 만큼 보장
     expect(protectedValue).toBeGreaterThanOrEqual(0.18);
+  });
+});
+
+describe("저장 시각 글자의 시간대 해석(D2 / R35 나)", () => {
+  afterEach(() => setTimeZone(DEFAULT_ZONE));
+
+  test("Asia/Seoul 에서 1시간 전 글자 → 2^(-1/720)(반감기 30일)", () => {
+    setTimeZone(DEFAULT_ZONE);
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const oneHourAgo = pastCutoffInZone(now.getTime() - HOUR_MS);
+    expect(computeRecency(oneHourAgo, 30, now)).toBeCloseTo(Math.pow(2, -1 / 720), 12);
+    expect(computeEffectiveImportance(0.8, oneHourAgo, 90, false, now)).toBeCloseTo(
+      0.8 * Math.pow(2, -1 / (90 * 24)),
+      12,
+    );
+  });
+
+  test("같은 글자를 UTC 설정에서 읽으면 다른 값(9시간 앞 시각이라 미래 → 1.0)", () => {
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const seoulText = pastCutoffInZone(now.getTime() - HOUR_MS, DEFAULT_ZONE);
+    setTimeZone("UTC");
+    const asUtc = computeRecency(seoulText, 30, now);
+    expect(asUtc).toBe(1.0);
+    expect(asUtc).not.toBeCloseTo(Math.pow(2, -1 / 720), 12);
+  });
+
+  test("최근 9시간 안 글자가 모두 1.0 이 되던 결점이 없다", () => {
+    setTimeZone(DEFAULT_ZONE);
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const scores = [1, 4, 8].map((h) =>
+      computeRecency(pastCutoffInZone(now.getTime() - h * HOUR_MS), 30, now),
+    );
+    expect(scores[0]!).toBeLessThan(1.0);
+    expect(scores[0]!).toBeGreaterThan(scores[1]!);
+    expect(scores[1]!).toBeGreaterThan(scores[2]!);
   });
 });

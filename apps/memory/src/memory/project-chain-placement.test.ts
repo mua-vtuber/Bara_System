@@ -226,11 +226,6 @@ describe("project-chain-placement — 콜론 사슬 구조 배치 단계3(projec
     // 검색 도달 — entities_fts(type_name='project' 필터)가 끝-실체를 잡는다(색인 합류 회귀 0).
     const fts = await store.searchProjectsByFts("동글이프로젝트", 10);
     expect(fts.some((r) => r.projectId === dongguli!.projectId)).toBe(true);
-
-    // 의미 검색(entities_vec KNN·type_name='project' 필터)도 끝-실체에 도달한다.
-    const qv = await embedder.embed("동글이프로젝트");
-    const vec = await store.searchProjectsByVector(qv, 10);
-    expect(vec.some((r) => r.projectId === dongguli!.projectId)).toBe(true);
   });
 
   // ── 가드 5 — 사람·라벨 동반 글 보존 ──────────────────────────────────────────

@@ -50,6 +50,10 @@ import { buildEntityLens } from "../../memory/cleanup-deep-pass/entity-lens.ts";
 import { isPlacementType } from "../../memory/concept-type-vocabulary.ts";
 import { ENTITY_REGISTER_KIND } from "../../memory/cleanup-deep-pass/entity-register/constants.ts";
 import { validateEntityRegisterPayload } from "../../memory/cleanup-deep-pass/entity-register/proposal.ts";
+import {
+  CONFLICT_MERGE_KINDS, CONFLICT_RESOLVE_KIND, MEMORY_MERGE_KIND, validateConflictResolvePayload, validateMemoryMergePayload,
+} from "./conflict-merge-payload.ts";
+import { finalizeConflictMergeSubmission, prepareConflictMergeSubmission } from "./conflict-merge-candidates.ts";
 
 /**
  * 알려진 제안 kind 단일 출처 — 옛 위치(routes/cleanup-proposals.ts)에서 이동.
@@ -61,6 +65,9 @@ export const KNOWN_KINDS: ReadonlySet<string> = new Set([
   "regex_pattern_add",
   "lens_draft",
   ENTITY_REGISTER_KIND,
+  // 단계 F 설계 4.1·4.6 — 승인 분기(routes/cleanup-proposals-conflict-merge.ts)와 같은 커밋에 든다.
+  CONFLICT_RESOLVE_KIND,
+  MEMORY_MERGE_KIND,
 ]);
 
 /** regex category 6-enum — 하네스 상수(REGEX_PROPOSAL_CATEGORIES)가 단일 출처. */
@@ -184,6 +191,8 @@ export function validateProposalPayload(
   }
 
   if (kind === ENTITY_REGISTER_KIND) return validateEntityRegisterPayload(p);
+  if (kind === CONFLICT_RESOLVE_KIND) return validateConflictResolvePayload(p);
+  if (kind === MEMORY_MERGE_KIND) return validateMemoryMergePayload(p);
 
   return {
     ok: false,
@@ -311,12 +320,21 @@ export async function submitExternalProposal(
   //          payload 는 제안 모양이 아니라 AI 답 모양이라 5단 이후의 제안 검증을 타지 않는다.
   if (kind === ENTITY_REGISTER_KIND) return submitEntityRegisterExternal(deps, { payload, candidate, contract, stage });
 
+  // 4-3단 — 충돌 정리·중복 합치기는 정리 AI 의 답만 받아도 되게 쌍 열쇠·id·fingerprintGuard·similarity 를 서버가 채운다
+  //          (단계 F 설계 5.5). 이 단에서 쌍과 다른 id·쌍 밖 survivorId 는 400, 지금과 다른 fingerprintGuard 는 409.
+  let submitted: unknown = payload;
+  if (CONFLICT_MERGE_KINDS.has(kind)) {
+    const prepared = await prepareConflictMergeSubmission(deps, kind, payload, candidate.targetKey);
+    if (!prepared.ok) return prepared;
+    submitted = prepared.payload;
+  }
+
   // 5단 — payload 구조 검증(검증 앞당김 — 승인 경로와 같은 규칙).
-  const payloadCheck = validateProposalPayload(kind, payload, { regexCategoryJudgedByHarness: true });
+  const payloadCheck = validateProposalPayload(kind, submitted, { regexCategoryJudgedByHarness: true });
   if (!payloadCheck.ok) {
     return { ok: false, httpStatus: 400, message: payloadCheck.message };
   }
-  const pl = { ...((payload ?? {}) as Record<string, unknown>) };
+  const pl = { ...((submitted ?? {}) as Record<string, unknown>) };
 
   // 6단 — payload↔candidate 정합(엉뚱한 후보의 원장 소거 차단).
   if (kind === "regex_pattern_add") {
@@ -400,6 +418,12 @@ export async function submitExternalProposal(
       ...pl,
       fingerprintGuard,
     };
+  }
+  // 10-2단 — 충돌 정리·중복 합치기: 같은 프로젝트인지, 중복 합치기는 열린 충돌·판정 대기가 새로 생기지 않았는지(R80) 본다.
+  if (CONFLICT_MERGE_KINDS.has(kind)) {
+    const finalized = finalizeConflictMergeSubmission(deps, kind, pl);
+    if (!finalized.ok) return finalized;
+    finalPayload = finalized.payload;
   }
 
   // 11단 — 제안 INSERT + 원장 completed 같은 트랜잭션(spec 6.4 — 반쪽 기록 없음).

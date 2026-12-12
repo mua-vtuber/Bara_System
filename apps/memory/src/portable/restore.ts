@@ -13,17 +13,19 @@ export interface RestoreReport {
     indexCounts: Record<string, number>;
     attachmentBytes: number;
     elapsedMs: number;
+    /** 사람이 읽을 안내(예: 1판 묶음이라 빈 채로 복원한 표). 없으면 빈 배열. */
+    notices: readonly string[];
 }
 import { Database } from 'bun:sqlite';
 import * as sqliteVec from 'sqlite-vec';
 import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { basename, dirname, join, relative, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { openMemoryDatabase } from '../db/migrations.ts';
+import { CURRENT_SCHEMA_VERSION, openMemoryDatabase } from '../db/migrations.ts';
 import { runImmediateTransaction } from '../db/baseline-schema.ts';
 import { DEFAULT_EMBEDDER_MODEL, embeddingDimensionOf, type EmbedderModel } from '../embedding/factory.ts';
 import { PORTABLE_RESTORE_RECEIPT, type RestoreReceipt } from '../db/portable-restore-gate.ts';
-import { COLLECTIONS, ALLOCATORS, readPortableCollections } from './collections.ts';
+import { CURRENT_PORTABLE_FORMAT, portableFormatOf, readPortableCollections } from './collections.ts';
 import type { PortableRecord, ValidatedArchive } from './format.ts';
 import { archiveFile, assertNoLinks } from './paths.ts';
 import { sha256, validatePortableArchive } from './validate.ts';
@@ -44,12 +46,18 @@ function expectedRows(archive: ValidatedArchive): Record<string, PortableRecord[
 function sortedRows(rows: PortableRecord[]): string[] {
     return rows.map(r => JSON.stringify(Object.fromEntries(Object.keys(r).sort().map(k => [k, r[k]])))).sort();
 }
+/** 복원한 DB 를 지금 판의 모든 모음으로 다시 읽어 묶음과 대조한다. 묶음의 판에 없던 모음(1판의 항목 등록 두 표)은
+ * 비어 있어야 한다. 번호 할당기는 묶음 판의 목록으로 대조한다. */
 function verifyDatabase(db: Database, archive: ValidatedArchive, model: EmbedderModel): Record<string, number> {
-    const actual = readPortableCollections(db);
+    const actual = readPortableCollections(db, CURRENT_PORTABLE_FORMAT, CURRENT_SCHEMA_VERSION);
     const expected = expectedRows(archive);
-    for (const d of COLLECTIONS)
-        if (JSON.stringify(sortedRows(actual[d.name]!)) !== JSON.stringify(sortedRows(expected[d.name]!)))
+    const archiveFormat = portableFormatOf(archive.manifest.version);
+    for (const d of CURRENT_PORTABLE_FORMAT.collections) {
+        const inArchive = archiveFormat.collections.some(a => a.name === d.name);
+        const wanted = inArchive ? expected[d.name]! : [];
+        if (JSON.stringify(sortedRows(actual[d.name]!)) !== JSON.stringify(sortedRows(wanted)))
             throw new Error('Restored durable collection mismatch: ' + d.name);
+    }
     if (restoreAll(db, 'PRAGMA foreign_key_check').length)
         throw new Error('Restored foreign key violation');
     const integrity = restoreAll<{
@@ -57,7 +65,7 @@ function verifyDatabase(db: Database, archive: ValidatedArchive, model: Embedder
     }>(db, 'PRAGMA integrity_check');
     if (integrity.length !== 1 || integrity[0]!.integrity_check !== 'ok')
         throw new Error('Restored database integrity failure');
-    for (const [name, table] of Object.entries(ALLOCATORS)) {
+    for (const [name, table] of Object.entries(archiveFormat.allocators)) {
         const row = restoreGet<{
             seq: string;
         }>(db, 'SELECT CAST(seq AS TEXT) AS seq FROM sqlite_sequence WHERE name=?', [table]);
@@ -70,9 +78,11 @@ function importRows(db: Database, archive: ValidatedArchive): void {
     if (cursor(db, 'rows') === 1)
         return;
     const rows = expectedRows(archive);
+    const format = portableFormatOf(archive.manifest.version);
+    // 원래 번호를 그대로 넣는다(번호를 새로 매기지 않는다). 묶음 판에 없는 모음의 표는 비워 둔다.
     runImmediateTransaction(db, () => {
         db.run('PRAGMA defer_foreign_keys = ON');
-        for (const d of COLLECTIONS) {
+        for (const d of format.collections) {
             const columns = Object.keys(d.fields);
             const insert = db.prepare(`INSERT INTO "${d.table}"(${columns.map(c => '"' + c + '"').join(',')}) VALUES(${columns.map(() => '?').join(',')})`);
             try {
@@ -86,7 +96,7 @@ function importRows(db: Database, archive: ValidatedArchive): void {
                 insert.finalize();
             }
         }
-        for (const [name, table] of Object.entries(ALLOCATORS)) {
+        for (const [name, table] of Object.entries(format.allocators)) {
             restoreRun(db, 'DELETE FROM sqlite_sequence WHERE name=?', [table]);
             restoreRun(db, 'INSERT INTO sqlite_sequence(name,seq) VALUES(?,CAST(? AS INTEGER))', [table, archive.manifest.allocators[name]!]);
         }
@@ -115,7 +125,9 @@ export async function restorePortableArchive(options: {
         throw new Error('Source and destination overlap');
     const stage = join(dirname(destination), '.' + basename(destination) + '.portable-restore');
     await assertNoLinks(stage, true);
-    const counts = Object.fromEntries(COLLECTIONS.map(d => [d.name, archive.collections[d.name]!.length]));
+    const archiveFormat = portableFormatOf(archive.manifest.version);
+    const counts = Object.fromEntries(archiveFormat.collections.map(d => [d.name, archive.collections[d.name]!.length]));
+    const notices = archiveFormat.restoreNotices;
     const attachmentBytes = archive.manifest.attachments.reduce((n, a) => n + a.byteSize, 0);
     const paths = { destination, dbPath: join(destination, 'memory.sqlite'), assetDir: join(destination, 'assets') };
     const identity = (receipt: RestoreReceipt) => {
@@ -138,7 +150,7 @@ export async function restorePortableArchive(options: {
             const db = new Database(paths.dbPath, { readonly: true });
             try {
                 sqliteVec.load(db);
-                return { ...paths, counts, indexCounts: expectedIndexCounts(db, model), attachmentBytes, elapsedMs: receipt.elapsedMs };
+                return { ...paths, counts, indexCounts: expectedIndexCounts(db, model), attachmentBytes, elapsedMs: receipt.elapsedMs, notices };
             }
             finally {
                 db.close(true);
@@ -197,7 +209,7 @@ export async function restorePortableArchive(options: {
         if (receipt.status === 'staging') {
             initializeCheckpoints(db);
             importRows(db, archive);
-            progress('rows', 41, 41);
+            progress('rows', archiveFormat.collections.length, archiveFormat.collections.length);
             check();
             for (let i = 0; i < archive.manifest.attachments.length; i++) {
                 check();
@@ -267,7 +279,7 @@ export async function restorePortableArchive(options: {
         check();
         await publishRestore(stage, receipt, check, progress);
         await rm(stage, { recursive: true });
-        return { ...paths, counts, indexCounts, attachmentBytes, elapsedMs: priorElapsed + Date.now() - started };
+        return { ...paths, counts, indexCounts, attachmentBytes, elapsedMs: priorElapsed + Date.now() - started, notices };
     }
     catch (error) {
         if (receipt.status === 'staging') {

@@ -21,6 +21,9 @@
  *   person_link         = 노드 content + personCandidates + 사전 필터 top-K personId 목록
  *   lens_draft          = 대상 엔티티 현재 구조화 값 + EntityLens 직렬화 + 근거 노드 id 목록
  *   entity_register     = 메모 본문 + 작성일
+ *   conflict_resolve    = 두 쪽(작은 id 쪽 먼저) 본문 + revision + 주장 해시(claimHash)
+ *   memory_merge        = 두 쪽(작은 id 쪽 먼저) 본문 + revision
+ *   memory_merge_scan   = 원본 본문 + revision (중복 합치기 훑기 이어가기 표시, 2026-12-08 단계 F 설계 5.4)
  */
 
 import { createHash } from "node:crypto";
@@ -37,7 +40,15 @@ export type CleanupStage =
   | "relation_discovery"
   | "person_link"
   | "lens_draft"
-  | "entity_register";
+  | "entity_register"
+  /** 파생물 다시 만들기(2026-12-08 단계 F 설계 3.5) — target_key = 단위 노드 id, 지문은 memory/derived-rebuild/plan.ts. */
+  | "derived_rebuild"
+  /** 충돌 정리(단계 F 설계 5.1) — target_key = 쌍 열쇠 "작은 id:큰 id". */
+  | "conflict_resolve"
+  /** 중복 합치기(단계 F 설계 5.1) — target_key = 쌍 열쇠 "작은 id:큰 id". */
+  | "memory_merge"
+  /** 중복 합치기 훑기 이어가기 표시(단계 F 설계 5.4, M6) — target_key = 원본 id. LLM 을 부르지 않는다. */
+  | "memory_merge_scan";
 
 /** regex_strengthen 지문 입력 — 후보 raw 노드의 원문. */
 export interface RegexFingerprintInput {
@@ -146,4 +157,46 @@ export interface EntityRegisterFingerprintInput {
  */
 export function entityRegisterFingerprint(input: EntityRegisterFingerprintInput): string {
   return hashFields("entity_register", [input.content, input.createdAt]);
+}
+
+/** 충돌 정리·중복 합치기 쌍의 한쪽 — 본문과 지금 revision. */
+export interface PairSideFingerprintInput {
+  content: string;
+  revision: number;
+}
+
+/** conflict_resolve 지문 입력 — 작은 id 쪽(left)과 큰 id 쪽(right), 각 쪽의 주장 해시(claimHash). */
+export interface ConflictResolveFingerprintInput {
+  left: PairSideFingerprintInput & { claimHash: string };
+  right: PairSideFingerprintInput & { claimHash: string };
+}
+
+/**
+ * conflict_resolve — 두 쪽 본문·revision·주장 해시 지문(설계 5.3). 쪽 순서는 쌍 열쇠와 같다(작은 id 먼저) — 호출부가
+ * 그 순서로 넘긴다. 어느 쪽이든 고쳐지면(revision·본문) 지문이 바뀌어 다시 후보가 된다.
+ */
+export function conflictResolveFingerprint(input: ConflictResolveFingerprintInput): string {
+  return hashFields("conflict_resolve", [
+    input.left.content, String(input.left.revision), input.left.claimHash,
+    input.right.content, String(input.right.revision), input.right.claimHash,
+  ]);
+}
+
+/** memory_merge 지문 입력 — 작은 id 쪽(left)과 큰 id 쪽(right). */
+export interface MemoryMergeFingerprintInput {
+  left: PairSideFingerprintInput;
+  right: PairSideFingerprintInput;
+}
+
+/** memory_merge — 두 쪽 본문·revision 지문(설계 5.4). 쪽 순서는 쌍 열쇠와 같다(작은 id 먼저). */
+export function memoryMergeFingerprint(input: MemoryMergeFingerprintInput): string {
+  return hashFields("memory_merge", [
+    input.left.content, String(input.left.revision),
+    input.right.content, String(input.right.revision),
+  ]);
+}
+
+/** memory_merge_scan — 원본 본문·revision 지문(설계 5.4 M6). 고쳐진 원본은 지문이 바뀌어 다시 훑는다. */
+export function memoryMergeScanFingerprint(input: PairSideFingerprintInput): string {
+  return hashFields("memory_merge_scan", [input.content, String(input.revision)]);
 }

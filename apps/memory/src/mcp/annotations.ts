@@ -58,4 +58,6 @@ export const TOOL_ANNOTATIONS = {
   update_memory: { title: "Correct memory", readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   supersede_memory: { title: "Replace memory", readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   retract_memory: { title: "Retract memory", readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+  // 충돌 표시(contradicts 엣지)를 지우므로 destructive, 두 번 부르면 alreadyDismissed 로 같은 결과라 idempotent.
+  dismiss_conflict: { title: "Dismiss conflict", readOnlyHint: false, destructiveHint: true, idempotentHint: true },
 } as const satisfies Record<string, BaraToolAnnotations>;

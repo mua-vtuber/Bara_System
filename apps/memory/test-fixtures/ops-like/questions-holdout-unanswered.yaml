@@ -1,0 +1,102 @@
+# 따로 둔 확인 문항(답 없음) — 단계 H2 (판정 R91 의 과적합 걱정).
+# 기준값을 고르는 데 쓰지 않고 확인에만 쓴다. 저장된 글 어디에도 답이 없다(answers 칸을 두지 않는다).
+# same_project_vocab 은 프로젝트 낱말을 쓰지만 저장된 적 없는 내용이다. 전부 지어낸 물음이다.
+# 형식은 questions-unanswered.yaml 과 같다(README.md 참조). 이 파일의 지표는 결과 JSON 의 holdout 칸에 따로 나온다.
+questions:
+  - id: hu01
+    query: 창고지기 직원 근무 교대표는 몇 조로 짰지?
+    category: same_project_vocab
+    scope: 창고지기
+    why: 창고지기 글에 직원 근무나 교대 이야기는 없다.
+  - id: hu02
+    query: 창고지기 입고 화면 다크 모드 색은 어떻게 정했어?
+    category: same_project_vocab
+    why: 다크 모드는 책갈피 글에만 나오고, 창고지기 화면 색 결정은 없다.
+  - id: hu03
+    query: 창고지기 매장 계산대 단말기는 어느 회사 걸로 바꿨어?
+    category: same_project_vocab
+    scope: 창고지기
+    why: 계산대 PC 언급은 있지만 단말기 교체 결정은 없다.
+  - id: hu04
+    query: 별똥줍기 배경음악 외주 작곡 계약은 어떻게 했지?
+    category: same_project_vocab
+    scope: 별똥줍기
+    why: 배경음 파일 이름 접두어(bgm_)만 있고 작곡 계약은 없다.
+  - id: hu05
+    query: 별똥줍기 보상형 광고는 하루 몇 번까지 보여 주기로 했어?
+    category: same_project_vocab
+    why: 광고 불러오기 실패 로그 언급뿐이고 광고 횟수 결정은 없다.
+  - id: hu06
+    query: 별똥줍기 iOS 출시 심사에서 거절된 이유가 뭐였지?
+    category: same_project_vocab
+    scope: 별똥줍기
+    why: 별똥줍기 글에 앱 심사 거절 기록은 없다.
+  - id: hu07
+    query: 물길 수위계 교정 주기를 몇 개월로 정했어?
+    category: same_project_vocab
+    scope: 물길
+    why: 센서 함체·전원 점검은 있지만 교정 주기 결정은 없다.
+  - id: hu08
+    query: 물길 센서 납품 업체와 맺은 유지보수 계약 기간
+    category: same_project_vocab
+    why: 물길 글에 센서 업체 계약 이야기는 없다.
+  - id: hu09
+    query: 물길 담당자 화면에서 지원하기로 한 외국어는 뭐야?
+    category: same_project_vocab
+    scope: 물길
+    why: 담당자 화면 지도 아이디어는 있지만 언어 지원 결정은 없다.
+  - id: hu10
+    query: 책갈피 유료 구독 한 달 요금은 얼마로 정했어?
+    category: same_project_vocab
+    scope: 책갈피
+    why: 책갈피 글에 유료 구독이나 요금 결정은 없다.
+  - id: hu11
+    query: 책갈피 책 추천 기능에 쓴 추천 모델은 뭐였지?
+    category: same_project_vocab
+    why: 책갈피에 책 추천 기능 기록은 없다(추천은 사람 메모의 소설 이야기뿐).
+  - id: hu12
+    query: 책갈피 독서 모임 기능에서 한 모임 최대 인원은 몇 명으로 정했어?
+    category: same_project_vocab
+    scope: 책갈피
+    why: 책갈피 글에 독서 모임 기능은 없다.
+  - id: hu13
+    query: 재고 원장 앞에 둔 캐시 서버(Redis) 메모리는 몇 기가로 잡았어?
+    category: same_project_vocab
+    scope: 창고지기
+    why: PostgreSQL 이전·백업은 있지만 캐시 서버는 나오지 않는다.
+  - id: hu14
+    query: 제주도 여행 때 빌린 렌터카 업체가 어디였지?
+    category: off_topic
+    why: 여행·렌터카 메모는 없다.
+  - id: hu15
+    query: 고양이 사료 브랜드를 바꾼 이유
+    category: off_topic
+    why: 반려동물 메모는 없다.
+  - id: hu16
+    query: 부모님 칠순 잔치 식당은 어디로 예약했어?
+    category: off_topic
+    why: 가족 행사 예약 메모는 없다.
+  - id: hu17
+    query: 지난 마라톤 대회 완주 기록이 몇 시간이었지?
+    category: off_topic
+    why: 운동 기록 메모는 없다.
+  - id: hu18
+    query: 기타 레슨은 무슨 요일에 받기로 했지?
+    category: off_topic
+    why: 악기 레슨 메모는 없다.
+  - id: hu19
+    query: 전세 계약 만료일이 언제였지?
+    category: off_topic
+    why: 집 계약 메모는 없다(관리비 자동이체 메모만 있다).
+  - id: hu20
+    query: 영어 회화 학원 한 달 수강료
+    category: off_topic
+    why: 학원 메모는 없다.
+  - id: hu21
+    query: 올해 김장 배추는 몇 포기 했어?
+    category: off_topic
+    why: 김장 메모는 없다.
+  - id: hu22
+    query: 커밋 4be7d0c19 에서 뭘 고쳤지?
+    category: identifier
+    why: 이 해시는 어느 글에도 없다.

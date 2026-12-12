@@ -27,11 +27,18 @@
  *   - 대기 원문: 편집 직후 재청크(rechunkEditedOrigin)가 실패하면 청크 없이 대기로 남는다.
  *   - 계보 무효화된 청크만 남은 원문: WP-B1-06 이전의 편집이 청크만 거두고 대기 표시를 남기지 않았다.
  * 사용자가 직접 철회한 청크(invalidatedBy 없음)만 남은 원문은 후보가 아니다 — 거둔 청크를 되살리지 않는다.
+ *
+ * 정규식 조각(2026-12-08 단계 B 설계 2.3)은 백필 대상이 아니고, 원문의 "살아 있는 추출 자식"으로도
+ * 세지 않는다 — 조각은 작은 모델 추출을 대신하지 않는다. 그래서 조각만 있고 LLM 추출 기록이 없는
+ * 원문은 백필 후보다. AI 가 쓴 기록의 제외(계획서 P1)는 설정을 따르므로 호출자가 aiAuthoredBackfillExclusionSql
+ * 을 따로 붙인다.
  */
 
 import type { EdgeRelation, SourceType } from "../../memory/types.ts";
 import type { SharedMemoryState } from "../../memory/shared-memory-contract.ts";
 import { OCR_INCOMPLETE_PARSE_STATUSES } from "../../memory/document-parse-status.ts";
+import { regexFragmentSql } from "../../memory/derived-node.ts";
+import { aiAuthoredNodeSql } from "../../memory/ai-authored.ts";
 
 /**
  * metadata.extracted — 현재 본문 주장을 추출했다. 표시 값은 정수로 저장·비교한다(옛 json('true')
@@ -150,9 +157,16 @@ function extractionRecordVoidSql(node: string): string {
     + ` WHERE listed_child.id = listed.value AND ${lineageInvalidatedSql("listed_child")})))`;
 }
 
-/** 추출 자식(merged_into) 가운데 계보 무효화되지 않은 것이 있다 — 옛 W5 중복 방지 판정. */
+/**
+ * 추출 자식(merged_into) 가운데 계보 무효화되지 않은 것이 있다 — 옛 W5 중복 방지 판정. 정규식 조각은
+ * 추출 자식으로 세지 않는다(설계 2.3).
+ */
 function liveExtractionChildSql(node: string): string {
-  return lineageChildSql(node, EXTRACTION_RELATION, (child) => `NOT ${lineageInvalidatedSql(child)}`);
+  return lineageChildSql(
+    node,
+    EXTRACTION_RELATION,
+    (child) => `NOT ${lineageInvalidatedSql(child)} AND NOT ${regexFragmentSql(child)}`,
+  );
 }
 
 /** 청크 자식(parent_of)이 하나라도 있다. */
@@ -163,6 +177,23 @@ function anyChunkSql(node: string): string {
 /** active 청크 자식이 있다. */
 export function activeChunkSql(node: string): string {
   return lineageChildSql(node, CHUNK_RELATION, activeSql);
+}
+
+/**
+ * 행이 청크 자식 엣지(parent_of)다 — 원본을 target 으로 묶어 묻는 조회(listOriginsWithActiveChunks)가
+ * 관계 이름을 이 모듈의 상수에서 읽게 한다.
+ */
+export function chunkLineageEdgeSql(edge: string): string {
+  return `${edge}.relation = ${sqlText(CHUNK_RELATION)}`;
+}
+
+/**
+ * 행이 살아 있는 문서 청크다 — 종류가 document_chunk 이고 active(activeSql). 활성 청크 판정(activeChunkSql)은
+ * 종류를 가리지 않지만, 리랭커 창 계획(단계 D 설계 5.3)이 뜻하는 것은 "문서 청크가 본문을 나눠 맡는 원본"이라
+ * parent_of 로 이어진 다른 종류 자식(이미지 캡션 등)은 세지 않는다.
+ */
+export function activeDocumentChunkRowSql(alias: string): string {
+  return `(${alias}.source_type = ${sqlText(CHUNK_SOURCE_TYPE)} AND ${activeSql(alias)})`;
 }
 
 /** 계보 무효화로 철회된 청크 자식이 있다. */
@@ -197,9 +228,24 @@ function chunkDocumentReadySql(node: string): string {
  */
 export function backfillEligibilitySql(node: string): string {
   return `(${node}.source_type IN (${BACKFILL_SOURCE_TYPES.map(sqlText).join(", ")})`
+    // 정규식 조각은 auto_capture 지만 백필 대상이 아니다(설계 2.3).
+    + ` AND NOT ${regexFragmentSql(node)}`
     + ` AND ${chunkDocumentReadySql(node)}`
     + ` AND ${claimAwaitsExtractionSql(node)}`
     // 청크가 없으면 active 청크도 없다 — 흔한 짧은 원문은 EXISTS 한 번으로 끝낸다.
     + ` AND (NOT ${anyChunkSql(node)}`
     + ` OR ((${extractionPendingSql(node)} OR ${lineageInvalidatedChunkSql(node)}) AND NOT ${activeChunkSql(node)})))`;
+}
+
+/**
+ * 백필에서 AI 가 쓴 기록을 뺄 때 쓰는 조건(계획서 P1, 설계 2.4) — 행 자신이 AI 기록이거나, 청크면 계보
+ * 부모(parent_of 엣지의 원문)가 AI 기록이다. 설정 extractor.aiRecords.decompose 가 꺼져 있을 때 호출자가
+ * NOT 을 붙여 쓴다.
+ */
+export function aiAuthoredBackfillExclusionSql(node: string): string {
+  return `(${aiAuthoredNodeSql(node)}`
+    + ` OR (${node}.source_type = ${sqlText(CHUNK_SOURCE_TYPE)} AND EXISTS (SELECT 1 FROM knowledge_edges chunk_parent_edge`
+    + ` JOIN knowledge_nodes chunk_parent ON chunk_parent.id = chunk_parent_edge.target_id`
+    + ` WHERE chunk_parent_edge.source_id = ${node}.id AND chunk_parent_edge.relation = ${sqlText(CHUNK_RELATION)}`
+    + ` AND ${aiAuthoredNodeSql("chunk_parent")})))`;
 }

@@ -15,6 +15,7 @@
  *
  * mock 0 — 데이터 fixture·:memory:·실 임베딩만. 메인이 직접 한 번 실행한다(이 파일 실행 금지).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../../src/test-utils/cleanup-schedule.ts";
 import { Bgem3Embedder } from "../../src/embedding/bge-m3.ts";
 import { openMemoryDatabase } from "../../src/db/migrations.ts";
 import { SqliteMemoryStore } from "../../src/db/store.ts";
@@ -111,6 +112,7 @@ resetClassifierCache();
 
 // 5) app — 세 deps 를 주입해 classify-vocab/relation-vocab/entity-types CRUD 가 503 이 아니게 한다.
 const app = buildMemoryApi({
+  cleanupSchedule: TEST_CLEANUP_SCHEDULE,
   store,
   retriever,
   assembler,

@@ -5,8 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { dirname, basename, join } from 'node:path';
 import { extOfAssetPath } from '../assets/asset-store.ts';
-import { COLLECTIONS, ALLOCATORS, INDEX_TABLES, assertSourceSchema, exclusionEntriesFor, readPortableCollections } from './collections.ts';
-import type { PortableManifestV1 } from './format.ts';
+import { CURRENT_PORTABLE_FORMAT, INDEX_TABLES, assertSourceSchema, exclusionEntriesFor, readPortableCollections } from './collections.ts';
+import type { PortableManifest } from './format.ts';
 import { assertNoLinks, archiveFile, assertNewDestination, publishDirectory } from './paths.ts';
 import { sha256, validatePortableArchive, validatePortableRecords } from './validate.ts';
 import memoryPackage from '../../package.json';
@@ -15,7 +15,9 @@ export async function exportPortableArchive(options: {
   assetDir: string;
   destination: string;
   signal?: AbortSignal;
-}): Promise<PortableManifestV1> {
+}): Promise<PortableManifest> {
+  // 쓰기는 늘 지금 판(collections.ts CURRENT_PORTABLE_FORMAT). 읽기는 validate.ts 가 모든 판을 받는다.
+  const format = CURRENT_PORTABLE_FORMAT;
   const { signal } = options;
   const check = () => signal?.throwIfAborted();
   check();
@@ -32,20 +34,20 @@ export async function exportPortableArchive(options: {
     db.run('PRAGMA query_only = ON');
     db.run('BEGIN');
     const sourceVersion = assertSourceSchema(db);
-    const collections = readPortableCollections(db);
-    validatePortableRecords(collections);
+    const collections = readPortableCollections(db, format, sourceVersion);
+    validatePortableRecords(collections, format);
     check();
     stage = await mkdtemp(join(dirname(destination), '.' + basename(destination) + '.export-'));
     await mkdir(join(stage, 'collections'));
     await mkdir(join(stage, 'attachments/content'), {
       recursive: true
     });
-    const manifest: PortableManifestV1 = {
-      format: 'bara-memory', version: 1, archiveId: randomUUID(), createdAt: new Date().toISOString(), source: {
+    const manifest: PortableManifest = {
+      format: 'bara-memory', version: format.version, archiveId: randomUUID(), createdAt: new Date().toISOString(), source: {
         appVersion: memoryPackage.version, schemaVersion: sourceVersion
       }, collections: {}, allocators: {}, attachments: [], indexes: {
         policy: 'recompute', sourceCounts: {}
-      }, exclusions: [...exclusionEntriesFor(sourceVersion), {
+      }, exclusions: [...exclusionEntriesFor(format, sourceVersion), {
           name: 'sqlite-internals', reason: 'SQLite implementation state is not portable'
         }, {
           name: 'fts-indexes', reason: 'Full-text indexes are recomputed'
@@ -53,7 +55,7 @@ export async function exportPortableArchive(options: {
           name: 'vector-indexes', reason: 'Vectors lack trustworthy source model provenance and are recomputed'
         }]
     };
-    for (const d of COLLECTIONS) {
+    for (const d of format.collections) {
       check();
       const bytes = JSON.stringify(collections[d.name]);
       const file = `collections/${d.name}.json`;
@@ -64,7 +66,7 @@ export async function exportPortableArchive(options: {
         file, count: collections[d.name]!.length, sha256: sha256(bytes)
       };
     }
-    for (const [name, table] of Object.entries(ALLOCATORS)) {
+    for (const [name, table] of Object.entries(format.allocators)) {
       const sequence = db.query('SELECT CAST(seq AS TEXT) AS value FROM sqlite_sequence WHERE name=?').get(table) as {
         value: string;
       } | null;

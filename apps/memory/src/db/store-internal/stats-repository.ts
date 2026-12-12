@@ -17,7 +17,7 @@
  *   8) 경계 테이블: concept_alias_suggestions · cleanup_proposal_item_journal ·
  *      cleanup_proposals · cleanup_stage_results · cleanup_runs ·
  *      entity_register_records · entity_register_ignores · document_ocr_page_results ·
- *      document_ocr_daily_usage · backfill_attempts · mcp_tool_usage_daily · events · tag_reflow_log · project_vocabularies (전부 "비움" — 설계 D-1~D-5)
+ *      document_ocr_daily_usage · backfill_attempts · conflict_judgments · mcp_tool_usage_daily · mcp_tool_error_daily · events · tag_reflow_log · project_vocabularies (전부 "비움" — 설계 D-1~D-5)
  *   9) 부모 본체: 범용 entities(정적 8 타입 + 새 종류) + projects + concept_nodes
  *      + persons + knowledge_nodes
  *   9b) 사용자 사전: synonym_user_entries · classify_vocab_user_entries ·
@@ -57,10 +57,14 @@ import { STATIC_PLACEMENT_TYPE_NAMES } from "./entity-type-registry-db.ts";
 import type { KnowledgeNodeRow } from "./row-types.ts";
 import { readArchivePage, type ArchivePage, type ArchivePageOptions } from "./archive-page.ts";
 import { NodeSourceRepository } from "./node-source-repository.ts";
+import { nodeEmbeddingText, storedEmbeddingTextOf } from "../../memory/node-embedding-text.ts";
 import { inIdBatches, sqlPlaceholders } from "./id-batches.ts";
 import { deleteRevisionsOfRemovedNodesSync } from "./revision-repository.ts";
 import { planSourceRemoval, type ExplicitRemovalPolicy } from "../../memory/lineage-removal.ts";
 import { SHARED_MEMORY_LINEAGE_RELATIONS } from "../../memory/shared-memory-contract.ts";
+import {
+  CONFLICT_RECONCILE_ACTORS, conflictCounterpartIdsSync, reconcileDisputedSync,
+} from "../../memory/conflict-status.ts";
 import type { AssetCleanup, AssetRelease } from "../../assets/released-asset-files.ts";
 import {
   REMOVED_HOLDER_RETURNING,
@@ -328,8 +332,11 @@ export class StatsRepository {
       boundary += wipe("document_ocr_daily_usage");
       // 자동 추출·캡션 백필 실패 기록(v50) — 기억을 비우면 기댈 대상이 없다. knowledge_nodes 보다 먼저 비운다(FK).
       boundary += wipe("backfill_attempts");
+      // 충돌 판정 결과 기록(v53) — FK 가 없고 두 글의 해시 쌍에 딸린다. 기억을 비우면 판정했던 글도 없으므로 함께 비운다.
+      boundary += wipe("conflict_judgments");
       // MCP 도구 호출 횟수(v52) — FK 가 없는 운영 기록. 기억을 비우면 그 횟수도 지워진 기억에 대한 흔적이다.
       boundary += wipe("mcp_tool_usage_daily");
+      boundary += wipe("mcp_tool_error_daily"); // 오류 코드별 횟수(v54) — 같은 이유.
       boundary += wipe("events");
       boundary += wipe("tag_reflow_log");
       boundary += wipe("project_vocabularies");
@@ -449,6 +456,7 @@ export class StatsRepository {
    *      계보 부모마다(그리고 declaredParents 로 받은 extractedTo 부모마다) archived_lineage 행을 남긴다 —
    *      부모의 메시지가 지워지면 보관표 정리(설계 5.5)가 이 노드도 영구 삭제하게.
    *   3) 원행을 지운다(엣지는 ON DELETE CASCADE).
+   *   4) 지우기 전에 모은 충돌 상대(옮기지 않은 것)의 disputed 를 다시 판정한다(단계 C 설계 5.3, conflict-status.ts).
    * 수정 이력(memory_revisions)은 건드리지 않는다 — 복원될 수 있다. 반환: 옮긴 노드 id(오름차순).
    */
   private archiveNodesSync(
@@ -507,10 +515,12 @@ export class StatsRepository {
         );
       }
       this.nodeSources.moveToArchiveSync(movedIds, lineageParents);
+      const counterparts = conflictCounterpartIdsSync(this.db, movedIds);
       for (const batch of inIdBatches(movedIds)) {
         // dynamic SQL: placeholder count varies, keep prepare()
         this.db.prepare(`DELETE FROM knowledge_nodes WHERE id IN (${sqlPlaceholders(batch.length)})`).run(...batch);
       }
+      reconcileDisputedSync(this.db, counterparts, CONFLICT_RECONCILE_ACTORS.trash);
       return movedIds;
     })();
   }
@@ -586,7 +596,8 @@ export class StatsRepository {
   async prepareRestore(id: number): Promise<PreparedRestore | null> {
     const snapshot = this.readArchivedRowSync(id);
     if (!snapshot) return null;
-    const vector = await this.embedder.embed(snapshot.content);
+    // 지금 규칙의 글(태그를 뗀 본문, 단계 H3 node-embedding-text.ts)로 다시 만든다 — 2단계가 그 표시를 embedding_text 에 적는다.
+    const vector = await this.embedder.embed(nodeEmbeddingText(snapshot.content));
     if (vector.length !== this.embedder.dimension) {
       throw new Error(
         `restoreArchived embedding dim mismatch: got ${vector.length}, expected ${this.embedder.dimension}`,
@@ -610,8 +621,9 @@ export class StatsRepository {
   commitRestoreSync(prepared: PreparedRestore, actor: string): MemoryNode | null {
     const { snapshot, vector } = prepared;
     // 1.2 T13(spec 10.3 A-5) + 활용 단계2 ②: embedding_text / polarity / project_id /
-    // updated_at / event_at / event_until 6칸을 그대로 회복한다 — 보관 시 보존한 값을
-    // 복원 노드에 다시 채운다(event_until 은 단계2 ② 합류). 칼럼 20개 / placeholder 20개.
+    // updated_at / event_at / event_until 6칸을 회복한다 — 보관 시 보존한 값을
+    // 복원 노드에 다시 채운다(event_until 은 단계2 ② 합류). 단 embedding_text 는 벡터를 지금 다시 만들므로
+    // 지금 규칙의 표시로 적는다(단계 H3). 칼럼 20개 / placeholder 20개.
     const insertNode = this.db.query(
       `INSERT INTO knowledge_nodes
         (id, content, memory_type, source_type, importance, confidence,
@@ -649,7 +661,8 @@ export class StatsRepository {
         row.access_count,
         row.mention_count,
         row.last_mentioned_at,
-        row.embedding_text ?? null,
+        // 벡터를 1단계에서 지금 규칙으로 다시 만들었으므로 보관 때의 값이 아니라 지금 규칙의 표시를 적는다(단계 H3).
+        storedEmbeddingTextOf(row.content),
         row.polarity ?? null,
         row.project_id ?? null,
         row.event_at ?? null,
@@ -659,6 +672,9 @@ export class StatsRepository {
       // 살아 있는 노드 행이 먼저 있어야 하고(외래 키), 보관 노드 행을 지우기 전이어야 한다(CASCADE).
       this.nodeSources.restoreFromArchiveSync(row.id, actor);
       deleteArchive.run(row.id);
+      // 메타데이터를 그대로 되돌리므로 옛 disputed 가 따라올 수 있다. contradicts 엣지는 돌아오지 않으니 다시 판정한다
+      // (단계 C 설계 5.3). 필요한 엣지는 라우트가 충돌 검사 대기열로 새로 만든다.
+      reconcileDisputedSync(this.db, [row.id], actor);
       // 복원된 노드를 같은 트랜잭션에서 다시 읽어 반환한다(방금 넣은 행이라 늘 있다).
       const restored = this.db
         .query("SELECT * FROM knowledge_nodes WHERE id = ?")

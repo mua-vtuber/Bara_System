@@ -29,7 +29,7 @@ const failureOf = async (run: Promise<unknown>): Promise<ServiceError> => {
   return caught as ServiceError;
 };
 const TOOLS = [
-  { name: "cleanup_list_candidates", inputSchema: { type: "object", properties: { stage: { type: "string", enum: ["regexStrengthen", "personLink", "lensDraft", "entityRegister"] }, limit: {} } } },
+  { name: "cleanup_list_candidates", inputSchema: { type: "object", properties: { stage: { type: "string", enum: ["regexStrengthen", "personLink", "lensDraft", "entityRegister", "conflictResolve", "duplicateMerge"] }, limit: {} } } },
   { name: "cleanup_submit_proposal", inputSchema: { type: "object", properties: { kind: {}, payload: {}, candidate: {} } } },
   { name: "cleanup_report_no_finding", inputSchema: { type: "object", properties: { stage: {}, targetKey: {}, inputFingerprint: {}, stageVersion: {} } } },
 ];

@@ -14,6 +14,7 @@
  *  - 분리한 N 은 수정 요청 안에서 LLM 을 부르지 않고 추출 대기로 남아, 백필이 뒤에 추출한다(B1-08, D9).
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { TEST_EXTRACTION_BACKFILL_RETRY } from "../../test-utils/backfill-retry.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -34,6 +35,7 @@ import type { MemorySettings } from "../../settings/memory-settings.ts";
 import type { EditBySourceResult } from "../../api-client-types.ts";
 import { buildMemoryApi } from "../../server.ts";
 import { MESSAGE_EDIT_SPLIT_REASON_PREFIX } from "./memories-edit-split.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const EXTRACTION_MODEL = "extraction-fixture";
 const AUTHOR = "owner";
@@ -110,9 +112,10 @@ function makeHarness(): Harness {
   const llm = startLoopbackLlm();
   const extractor = new MemoryExtractor(
     new OllamaClient({ baseUrl: `http://127.0.0.1:${llm.server.port}`, model: EXTRACTION_MODEL }),
-    store, embedder, { duplicateSim: 0.999, minImportance: 0 },
+    store, embedder, { conflictScan: createTestConflictScan(store, embedder), duplicateSim: 0.999, minImportance: 0 },
   );
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
     extractor, getSettings: () => settings,
   });
@@ -186,7 +189,7 @@ async function sharedOrigin(h: Harness, messageId: string): Promise<number> {
 }
 
 async function runBackfill(h: Harness): Promise<BackfillCycleSummary> {
-  const handle = startBackfillScheduler(h.extractor, h.store, { intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
+  const handle = startBackfillScheduler(h.extractor, h.store, { aiRecordsDecompose: () => false, intervalMs: 60_000, batchSize: 10, retry: TEST_EXTRACTION_BACKFILL_RETRY });
   try {
     return await handle.tickNow();
   } finally {
@@ -361,5 +364,48 @@ describe("PATCH /memories/by-source 분리 규칙", () => {
     expect(deleted.deletedIds).toEqual([created]);
     expect(deleted.derivedDeletedIds).toEqual([child!]);
     expect((await h.store.getNode(origin))!.content).toBe(ORIGINAL);
+  }, 120_000);
+});
+
+describe("PATCH /memories/by-source — 설정 배선(getSettings) 없으면 분리 갈래는 503 (Bx1)", () => {
+  /** 같은 저장소·추출기 위에 getSettings 만 뺀 조립. 준비 저장은 배선된 h.app 으로 한다. */
+  function unwiredApp(h: Harness): Hono {
+    return buildMemoryApi({
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
+      store: h.store, retriever: new HybridRetriever(h.store, embedder), assembler: new ContextAssembler(),
+      extractor: h.extractor,
+    });
+  }
+
+  test("분리가 필요한 수정은 503 으로 멈추고 새 기억·출처 이동·수정 이력이 생기지 않는다", async () => {
+    const h = makeHarness();
+    const origin = await sharedOrigin(h, "msg-unwired-split");
+    const nodesBefore = count(h.db, "SELECT COUNT(*) AS c FROM knowledge_nodes");
+
+    const res = await unwiredApp(h).request("/memories/by-source", {
+      method: "PATCH", headers: JSON_HEADERS,
+      body: JSON.stringify({ messageId: "msg-unwired-split", platform: PLATFORM, content: EDITED, editor: "discord-owner", source: PLATFORM }),
+    });
+    expect(res.status).toBe(503);
+    expect((await res.json() as { error: string }).error).toContain("extractor.aiRecords.decompose");
+
+    expect(count(h.db, "SELECT COUNT(*) AS c FROM knowledge_nodes")).toBe(nodesBefore);
+    expect((await h.store.getNode(origin))!.content).toBe(ORIGINAL);
+    expect(sourceKeys(h.db, origin)).toEqual([messageKey("msg-unwired-split"), DASHBOARD_KEY].sort());
+    expect(count(h.db, "SELECT COUNT(*) AS c FROM memory_revisions")).toBe(0);
+  }, 120_000);
+
+  test("분리가 필요 없는 수정(출처가 그 메시지 하나)은 배선 없이도 같은 id 로 고친다", async () => {
+    const h = makeHarness();
+    const origin = await postDiscord(h, ORIGINAL, "msg-unwired-single");
+
+    const res = await unwiredApp(h).request("/memories/by-source", {
+      method: "PATCH", headers: JSON_HEADERS,
+      body: JSON.stringify({ messageId: "msg-unwired-single", platform: PLATFORM, content: EDITED, editor: "discord-owner", source: PLATFORM }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as EditBySourceResult;
+    expect(body).toMatchObject({ changed: true, editedCount: 1, editedIds: [origin], splits: [] });
+    expect((await h.store.getNode(origin))!.content).toBe(EDITED);
   }, 120_000);
 });

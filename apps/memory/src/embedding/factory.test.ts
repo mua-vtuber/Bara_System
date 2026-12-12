@@ -6,11 +6,16 @@ import {
   createEmbedder,
   DEFAULT_EMBEDDER_MODEL,
   embeddingDimensionOf,
+  EMBEDDING_ENTITY_MATCH_THRESHOLDS,
   EMBEDDING_RESULT_FLOOR_PARAMS,
+  entityMatchThresholdOf,
+  RERANKER_RESULT_FLOORS,
+  rerankerResultFloorOf,
   resultFloorParamsOf,
   storeDuplicateThresholdOf,
   vectorBaselineOf,
 } from "./factory";
+import { MEMORY_DEFAULTS } from "../settings/memory-defaults";
 
 describe("createEmbedder factory", () => {
   test("model='bge-m3' returns Bgem3Embedder with dim 1024", () => {
@@ -38,7 +43,7 @@ describe("embedding model constants", () => {
     expect(embeddingDimensionOf("bge-m3")).toBe(1024);
     expect(vectorBaselineOf("bge-m3")).toBe(0.5);
     expect(conflictThresholdsOf("bge-m3")).toEqual({
-      conflictLow: 0.55,
+      conflictLow: 0.65,
       conflictHigh: 0.85,
       dedupSim: 0.85,
     });
@@ -75,6 +80,21 @@ describe("storeDuplicateThresholdOf", () => {
     expect(storeDuplicateThresholdOf("bge-m3")).not.toBe(
       conflictThresholdsOf("bge-m3").dedupSim,
     );
+  });
+});
+
+describe("entityMatchThresholdOf", () => {
+  // 작업 D1d — 사람·프로젝트 항목 KNN 하한(근거는 EMBEDDING_ENTITY_MATCH_THRESHOLDS 주석).
+  test("bge-m3 returns 0.45", () => {
+    expect(entityMatchThresholdOf("bge-m3")).toBe(0.45);
+    expect(EMBEDDING_ENTITY_MATCH_THRESHOLDS["bge-m3"]).toBe(0.45);
+  });
+
+  test("unknown model throws (no silent fallback)", () => {
+    expect(() =>
+      // @ts-expect-error intentional invalid value for runtime guard.
+      entityMatchThresholdOf("nonexistent-model"),
+    ).toThrow(/Unknown embedding model/);
   });
 });
 
@@ -117,6 +137,33 @@ describe("resultFloorParamsOf", () => {
   test("every registered model has params (map/accessor stay in sync)", () => {
     for (const model of Object.keys(EMBEDDING_RESULT_FLOOR_PARAMS)) {
       expect(resultFloorParamsOf(model as "bge-m3")).toBeDefined();
+    }
+  });
+});
+
+describe("rerankerResultFloorOf", () => {
+  // 하한 값은 설계 6.3 의 후보 넷 가운데 하나여야 한다(고르는 규칙은 RERANKER_RESULT_FLOORS 주석).
+  const CANDIDATES = [0.0005, 0.001, 0.002, 0.005];
+
+  test("운영 기본 리랭커 모델은 맵에 등록돼 있고 후보값 중 하나다", () => {
+    const floor = rerankerResultFloorOf(MEMORY_DEFAULTS.reranker.model);
+    expect(floor).toBe(RERANKER_RESULT_FLOORS[MEMORY_DEFAULTS.reranker.model]!);
+    expect(CANDIDATES).toContain(floor);
+  });
+
+  test("bge-reranker-v2-m3 하한은 단계 H2 재측정(판정 R108)으로 고른 0.001 이다", () => {
+    expect(rerankerResultFloorOf("onnx-community/bge-reranker-v2-m3-ONNX")).toBe(0.001);
+  });
+
+  test("미등록 모델이면 모델 id 를 적은 오류", () => {
+    expect(() => rerankerResultFloorOf("example-org/unknown-reranker")).toThrow(
+      /example-org\/unknown-reranker/,
+    );
+  });
+
+  test("맵의 모든 모델이 접근자로 읽힌다", () => {
+    for (const model of Object.keys(RERANKER_RESULT_FLOORS)) {
+      expect(rerankerResultFloorOf(model)).toBe(RERANKER_RESULT_FLOORS[model]!);
     }
   });
 });

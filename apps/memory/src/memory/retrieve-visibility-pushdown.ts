@@ -30,6 +30,7 @@
 import type { SqliteMemoryStore } from "../db/store.ts";
 import type { FtsHit, VectorHit } from "../db/store-internal/args-types.ts";
 import { VEC0_MAX_K } from "../db/store-internal/search-repo-vec-fts.ts";
+import { SEARCH_DATE_MATCH_BASIS } from "../db/store-internal/search-repo-filters.ts";
 import type { RetrieveOptions } from "./retrieve-config.ts";
 import type { MemoryVisibilitySnapshot, MemoryVisibilityView } from "./shared-memory-read.ts";
 
@@ -62,7 +63,9 @@ function hasCandidateFilter(options: RetrieveOptions): boolean {
     (options.fieldFilters !== undefined && options.fieldFilters.length > 0) ||
     options.polarity !== undefined ||
     options.dateRange !== undefined ||
-    options.memoryType !== undefined
+    options.memoryType !== undefined ||
+    options.inputKinds !== undefined ||
+    options.statuses !== undefined
   );
 }
 
@@ -143,6 +146,7 @@ export function computeVectorPassSet(
       store.selectAllNodeIdsByDateRange(
         options.dateRange.since,
         options.dateRange.until,
+        SEARCH_DATE_MATCH_BASIS,
       ),
     );
   }
@@ -150,6 +154,14 @@ export function computeVectorPassSet(
   // (e) memory_type — step 4.5 (e) 와 짝. 커버링 색인을 타는 전역 변형.
   if (options.memoryType) {
     passSets.push(store.selectNodeIdsByMemoryType(options.memoryType));
+  }
+
+  // (e2) 저장 종류·상태 — step 4.5 (e2) 와 짝(단계 E). 둘 다 전역 선별 함수라 같은 출처다.
+  if (options.inputKinds !== undefined) {
+    passSets.push(store.selectNodeIdsByOriginInputKind(options.inputKinds));
+  }
+  if (options.statuses !== undefined) {
+    passSets.push(store.selectNodeIdsByStatus(options.statuses));
   }
 
   // (f) 종류 — step 4.5 (f) 와 짝. 원래 전역 조회.

@@ -11,6 +11,7 @@
  * 넣는다. 모든 제거 뒤 계보·자산 불변식 도우미가 빈 목록이다. mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -79,6 +80,7 @@ async function makeHarness(): Promise<Harness> {
   const assetStore = new AssetStore(dir);
   await installAssetFileRemover(store, assetStore);
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(),
     assetStore, getSettings: () => settings,
   });

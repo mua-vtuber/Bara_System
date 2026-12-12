@@ -63,7 +63,12 @@ export interface ProjectDetailResponse {
 }
 
 export interface SearchResult extends MemorySummary {
-  score: number;
+  /** 그 줄의 순서를 정한 값. 리랭커가 자리만 지킨 이미지 줄에는 없다(서버 SearchEnrichedResult.score). */
+  score?: number;
+  /** 리랭커가 채점한 응답에서 이미지가 검색기 자리를 지킨 줄. */
+  positionPreserved?: true;
+  /** 창 일부만 채점한 줄. score 는 채점한 창의 최댓값. */
+  rerankPartial?: true;
   sources: string[];
   components: Record<string, number>;
   taggedWith?: Array<{ category: string; value: string }>;
@@ -197,9 +202,57 @@ export interface CleanupProposalActionResult {
   appliedCount?: number;
   items?: CleanupProposalItemOutcome[];
   error?: string;
+  /** 충돌 정리·중복 합치기 — 409(needs_revision) 때 바뀐 기억 번호, 성공 때 바뀐 기억 번호. */
+  changedNodeIds?: number[];
 }
 
-export type DashboardPage = "main" | "archive" | "proposals";
+/** 충돌 정리·중복 합치기 승인 본문(단계 F 설계 4.2). */
+export type ConflictMergeApproveBody =
+  | { decision: "not_conflict" | "keep_both" | "left_newer" | "right_newer" | "retract_left" | "retract_right" }
+  | { swapSurvivor: boolean };
+
+/** POST /cleanup-proposals/:id/undo 성공 응답. */
+export interface CleanupProposalUndoResult {
+  undone: string;
+  status: "undone";
+  revertedNodeIds: number[];
+  replayed: boolean;
+}
+
+export type DashboardPage = "main" | "archive" | "proposals" | "conflicts";
+
+/** 열린 충돌 쌍의 한쪽 기억 — 서버 memory/open-conflict-page.ts 의 OpenConflictSide 와 같은 모양. */
+export interface OpenConflictSide {
+  id: number;
+  excerpt: string;
+  createdAt: string;
+  status: "active" | "disputed";
+  revision: number;
+  author: string;
+  projectId: string | null;
+}
+
+/** 열린 충돌 쌍 하나 — left 는 항상 작은 id 쪽이다. */
+export interface OpenConflictPageItem {
+  left: OpenConflictSide;
+  right: OpenConflictSide;
+  similarity: number;
+  detectedAt: string;
+}
+
+/** GET /conflicts 응답. */
+export interface OpenConflictPage {
+  items: OpenConflictPageItem[];
+  nextCursor: string | null;
+  total: number;
+}
+
+/** POST /conflicts/dismiss 응답. */
+export interface DismissConflictResult {
+  pair: [number, number];
+  alreadyDismissed: boolean;
+  reconciledNodeIds: number[];
+}
 
 export interface CleanupRunAvailability { available: boolean; running: boolean; reasons: string[] }
 

@@ -105,8 +105,8 @@ export function registerRegexRoutes(app: Hono, deps: MemoryApiDeps): void {
     const result = deps.regexL0.extract(text);
 
     // booster 점수 채움 — extract 의 boostersHit(단어만)을 활성 캐시 word→score 로
-    // 매핑(같은 인스턴스 단일 권위). spec 13.3 boosters_hit[].score + matches[].score
-    // 역산(base = finalScore - boosterSum)에 쓴다.
+    // 매핑(같은 인스턴스 단일 권위). spec 13.3 boosters_hit[].score 와, 후보가 없을 때의
+    // 최종 점수(booster 합만)에 쓴다.
     const activeBoosters = deps.regexL0.activeBoosters();
     const boosterHits = matchBoosters(text, [...activeBoosters]);
     const boosterSum = sumBoosterScore(boosterHits);
@@ -117,8 +117,9 @@ export function registerRegexRoutes(app: Hono, deps: MemoryApiDeps): void {
       score: boosterScoreByWord.get(word) ?? 0,
     }));
 
-    // matches[] — 후보마다 spec 13.3 형식. score = 양식 기본 점수(booster 빼고) =
-    // finalScore - boosterSum(boosterSum 은 입력 한 흐름 공통이라 모든 매치에 동일).
+    // matches[] — 후보마다 spec 13.3 형식. score = 양식 기본 점수(booster 빼고) = cand.baseScore.
+    // booster 는 문장마다 따로 세므로(2026-12-08 단계 B 설계 2.2) 입력 전체의 boosterSum 을 빼서
+    // 거꾸로 구하지 않는다.
     const matches = result.candidates.map((cand) => {
       // metadata 가 있으면 그 칸을 우선(저장 시 실제 값), ignore 후보는 metadata null.
       const patternId = cand.metadata?.regex_pattern_id ?? "";
@@ -126,7 +127,7 @@ export function registerRegexRoutes(app: Hono, deps: MemoryApiDeps): void {
       return {
         pattern_id: patternId,
         category: cand.category,
-        score: cand.finalScore - boosterSum,
+        score: cand.baseScore,
         polarity: cand.polarity,
         extracted_content: cand.extractedContent,
         match_text: matchText,
@@ -135,15 +136,14 @@ export function registerRegexRoutes(app: Hono, deps: MemoryApiDeps): void {
 
     // final_score + decision — 후보 중 최고 finalScore(spec 13.1 "최종 점수" =
     // dedup 후 살아남은 후보 점수). 후보 없으면 booster 합만으로 판정(양식 0 + booster).
-    const topFinalScore =
-      result.candidates.length > 0
-        ? Math.max(...result.candidates.map((cand) => cand.finalScore))
-        : boosterSum;
-    // 양식 정밀화 spec §5.4 — base(booster 빼기 전 양식 점수) 게이트 동반. boosterSum
-    // 은 입력 한 흐름 공통이라 모든 매치에 동일하므로 top 후보 base = topFinalScore -
-    // boosterSum. 후보 0이면 양식 매치가 없어 base 0(booster 만으로 auto_store 금지).
-    const topPatternBaseScore =
-      result.candidates.length > 0 ? topFinalScore - boosterSum : 0;
+    const topCandidate = result.candidates.reduce<(typeof result.candidates)[number] | null>(
+      (top, cand) => (top === null || cand.finalScore > top.finalScore ? cand : top),
+      null,
+    );
+    const topFinalScore = topCandidate !== null ? topCandidate.finalScore : boosterSum;
+    // 양식 정밀화 spec §5.4 — base(booster 빼기 전 양식 점수) 게이트 동반. top 후보의 base 는
+    // 그 후보의 baseScore 다. 후보 0이면 양식 매치가 없어 base 0(booster 만으로 auto_store 금지).
+    const topPatternBaseScore = topCandidate !== null ? topCandidate.baseScore : 0;
     const decision: ScoreDecision = decideByScore(
       topFinalScore,
       topPatternBaseScore,

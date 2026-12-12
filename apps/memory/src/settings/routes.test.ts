@@ -358,6 +358,56 @@ describe("settings routes — PUT /", () => {
     });
   });
 
+  test("충돌 정리·중복 합치기 칸도 한 칸씩 저장된다(보내지 않은 칸은 저장값 그대로)", async () => {
+    // conflictResolve·duplicateMerge 묶음에 enabled 나 batchSize 하나만 보내도 나머지 칸이
+    // 사라져 "필수 필드 누락" 400 이 나면 안 된다. 두 번째 저장은 첫 저장값을 지우지 않아야 한다.
+    const bus = new ReloadBus();
+    const path = join(tmpDir, "put-conflict-merge-partial.json");
+    const app = createSettingsRoutes({ reloadBus: bus, settingsPath: path, secretsPath: secretsPathOf() });
+    type DeepPair = {
+      errors?: string[];
+      cleanupDeepPass: {
+        conflictResolve: { enabled: boolean; batchSize: number };
+        duplicateMerge: { enabled: boolean; batchSize: number };
+      };
+    };
+    const put = (cleanupDeepPass: Record<string, unknown>) =>
+      app.request("/", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cleanupDeepPass }),
+      });
+    const defaults = MEMORY_DEFAULTS.cleanupDeepPass;
+    const changedBatch = defaults.duplicateMerge.batchSize + 1;
+
+    const first = await put({ conflictResolve: { enabled: false }, duplicateMerge: { batchSize: changedBatch } });
+    const firstBody = (await first.json()) as DeepPair;
+    expect(firstBody.errors).toBeUndefined();
+    expect(first.status).toBe(200);
+    expect(firstBody.cleanupDeepPass.conflictResolve).toEqual({
+      enabled: false,
+      batchSize: defaults.conflictResolve.batchSize,
+    });
+    expect(firstBody.cleanupDeepPass.duplicateMerge).toEqual({
+      enabled: defaults.duplicateMerge.enabled,
+      batchSize: changedBatch,
+    });
+
+    const second = await put({ duplicateMerge: { enabled: false } });
+    const secondBody = (await second.json()) as DeepPair;
+    expect(secondBody.errors).toBeUndefined();
+    expect(second.status).toBe(200);
+    expect(secondBody.cleanupDeepPass.duplicateMerge).toEqual({ enabled: false, batchSize: changedBatch });
+    expect(secondBody.cleanupDeepPass.conflictResolve.enabled).toBe(false);
+
+    const saved = JSON.parse(readFileSync(path, "utf-8")) as DeepPair;
+    expect(saved.cleanupDeepPass.duplicateMerge).toEqual({ enabled: false, batchSize: changedBatch });
+    expect(saved.cleanupDeepPass.conflictResolve).toEqual({
+      enabled: false,
+      batchSize: defaults.conflictResolve.batchSize,
+    });
+  });
+
   test("검증 실패 (enum 미일치) = 400 + errors 배열", async () => {
     const bus = new ReloadBus();
     let reloadCount = 0;
@@ -380,6 +430,33 @@ describe("settings routes — PUT /", () => {
     const body = (await res.json()) as { error: string; errors: string[] };
     expect(body.errors.some((e) => e.includes("enum 미일치"))).toBe(true);
     expect(reloadCount).toBe(0);
+  });
+
+  test("검증 실패 (search.conflictMode 모르는 값) = 400 + 칸 이름과 받은 값, 저장 안 됨", async () => {
+    const bus = new ReloadBus();
+    let reloadCount = 0;
+    bus.subscribe(() => {
+      reloadCount += 1;
+    });
+    const settingsPath = join(tmpDir, "invalid-conflict-mode.json");
+    const app = createSettingsRoutes({
+      reloadBus: bus,
+      settingsPath,
+      secretsPath: secretsPathOf(),
+    });
+
+    const res = await app.request("/", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ search: { conflictMode: "x" } }),
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string; errors: string[] };
+    expect(
+      body.errors.some((e) => e.includes("search.conflictMode") && e.includes('받은 값 "x"')),
+    ).toBe(true);
+    expect(reloadCount).toBe(0);
+    expect(existsSync(settingsPath)).toBe(false);
   });
 
   test("body 가 객체 아님 = 400", async () => {

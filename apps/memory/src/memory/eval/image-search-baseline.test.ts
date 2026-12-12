@@ -37,6 +37,13 @@ import {
 import { EVAL_QUERIES } from "../../../test-fixtures/sandbox/eval-queries.ts";
 import { MEMORY_DEFAULTS } from "../../settings/memory-defaults.ts";
 
+/**
+ * 검색 기준 시각(RetrieveOptions.now, D2). 모든 저장 시각보다 앞선 고정 시각이라 최근성은 1, 유효 중요도는
+ * 감쇠 없이 그대로다 — 언제 저장·검색했는지와 무관하게 같은 입력의 두 검색 점수가 같다(D2 부터 최근성은
+ * 실제 시각을 따라 두 검색 사이 몇 ms 에도 마지막 자릿수가 바뀐다).
+ */
+const SEARCH_NOW = new Date("2000-01-01T00:00:00Z");
+
 /** flat 글 코퍼스 — 운영 default(full-rrf) 검색을 재는 텍스트 자산. */
 const FLAT_CORPUS_PATH = join(
   import.meta.dir,
@@ -197,13 +204,14 @@ describe("Phase 11e T1 — 이미지 0건 검색 결과 고정 (T2 회귀 기준
    */
   async function buildFlatTextOnly(): Promise<{
     retriever: HybridRetriever;
+    store: SqliteMemoryStore;
     close: () => void;
   }> {
     const db = openMemoryDatabase(":memory:", { embeddingDim: 1024 });
     const store = new SqliteMemoryStore(db, embedder);
     await loadCorpus(store, FLAT_CORPUS_PATH); // 글만 — image_asset 0건.
     const retriever = new HybridRetriever(store, embedder);
-    return { retriever, close: () => db.close() };
+    return { retriever, store, close: () => db.close() };
   }
 
   test(
@@ -215,7 +223,7 @@ describe("Phase 11e T1 — 이미지 0건 검색 결과 고정 (T2 회귀 기준
       try {
         const lines: string[] = [];
         for (const q of EVAL_QUERIES) {
-          const results = await a.retriever.retrieve(q.query, { limit: FLAT_LIMIT });
+          const results = await a.retriever.retrieve(q.query, { limit: FLAT_LIMIT, now: SEARCH_NOW });
           // 이미지 0건 — 글만 적재했으니 어떤 결과도 image_asset/image_caption 이 아니다.
           const hasImageNode = results.some(
             (r) =>
@@ -245,7 +253,7 @@ describe("Phase 11e T1 — 이미지 0건 검색 결과 고정 (T2 회귀 기준
       try {
         const lines: string[] = [];
         for (const q of EVAL_QUERIES) {
-          const results = await b.retriever.retrieve(q.query, { limit: FLAT_LIMIT });
+          const results = await b.retriever.retrieve(q.query, { limit: FLAT_LIMIT, now: SEARCH_NOW });
           lines.push(`### ${q.id} ${q.query}`);
           lines.push(serializeRanking(results));
         }
@@ -277,8 +285,13 @@ describe("Phase 11e T1 — 이미지 0건 검색 결과 고정 (T2 회귀 기준
         try {
           const lines: string[] = [];
           for (const q of EVAL_QUERIES) {
-            const rrf = await ctx.retriever.retrieve(q.query, { limit: FLAT_LIMIT });
-            const reranked = await reranker.rerank(q.query, rrf);
+            const rrf = await ctx.retriever.retrieve(q.query, { limit: FLAT_LIMIT, now: SEARCH_NOW });
+            const reranked = await reranker.rerank(
+              q.query,
+              rrf,
+              { maxPairs: reranker.topKInput, outputLimit: reranker.topKOutput },
+              ctx.store.nodeRepo.listOriginsWithActiveChunks(rrf.map((r) => r.node.id)),
+            );
             // 글-only 라 reranker 가 다루는 후보도 전부 비-이미지여야 한다.
             const hasImageNode = reranked.some(
               (r) =>

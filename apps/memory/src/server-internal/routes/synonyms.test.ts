@@ -17,6 +17,7 @@
  * mock 객체 없음(CLAUDE.md "테스트 정책"). data fixture(입력 문자열·yaml Map)만 사용.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -65,6 +66,7 @@ function makeHarness(
   const retriever = new HybridRetriever(store, embedder, { synonymDict: merged });
   const assembler = new ContextAssembler();
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever,
     assembler,

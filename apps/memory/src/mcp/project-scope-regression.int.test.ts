@@ -12,6 +12,7 @@
  * 그리고 범위를 받는 MCP 읽기 도구 4종이 같은 해석을 쓰는지 본다.
  * 실제 bge-m3 + 실제 SQLite + 실제 SDK 클라이언트 + 실제 인증 게이트(mock 없음).
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -31,6 +32,10 @@ import { createAuthGate } from "../server-internal/auth-gate.ts";
 import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
 import { registerMcpRoutes } from "./server.ts";
 import { GLOBAL_READ_SCOPE, PROJECT_SCOPE_MESSAGES, SCOPE_NOTE_WHEN_ABSENT } from "../memory/project-scope-resolver.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 const PROJECT = "bara_system";
 const QUERY = "bara_system 배포 방법";
@@ -68,7 +73,7 @@ beforeEach(async () => {
     remoteAddrOf: () => "127.0.0.1",
     getMcpBodyLimit: () => MEMORY_DEFAULTS.security.maxTextBytes,
   }));
-  registerMcpRoutes(app, { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  registerMcpRoutes(app, { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings });
   server = Bun.serve({ port: 0, fetch: app.fetch, idleTimeout: 60 });
   client = new Client({ name: "scope-regression", version: "1.0.0" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.port}/mcp`), {

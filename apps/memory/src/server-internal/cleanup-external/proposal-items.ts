@@ -38,6 +38,7 @@ import {
 } from "../../memory/cleanup-deep-pass/lens-draft-candidate-query.ts";
 import { buildEntityLens } from "../../memory/cleanup-deep-pass/entity-lens.ts";
 import { recomputeExternalFingerprint } from "./candidates.ts";
+import { REASON_MAX_CHARS } from "./external-common.ts";
 import { ENTITY_REGISTER_KIND } from "../../memory/cleanup-deep-pass/entity-register/constants.ts";
 import { listEntityRegisterItems } from "../../memory/cleanup-deep-pass/entity-register/proposal.ts";
 
@@ -124,9 +125,6 @@ const CHECKSUM_MISMATCH_DETAIL =
 
 /** 사용자가 고르지 않은 항목의 원장 사유. */
 const NOT_SELECTED_DETAIL = "사용자가 고르지 않음";
-
-/** 원장 기록 실패 사유에서 회신·로그로 옮길 최대 글자 수(과도 회신·로그 폭주 차단). */
-const REASON_MAX_CHARS = 200;
 
 /**
  * 예외 사유를 한 줄 문자열로 줄인다. 원인을 지우지 않되 길이는 제한한다 — 원장 detail 과

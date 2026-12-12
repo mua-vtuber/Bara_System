@@ -25,17 +25,23 @@ import { HybridRetriever } from "./memory/retriever.ts";
 import { ContextAssembler } from "./memory/context-assembler.ts";
 import { MemoryExtractor } from "./memory/extractor.ts";
 import { ConflictChecker } from "./memory/conflict-checker.ts";
+import { resolveConflictBand, resolveModelSentinel } from "./memory/conflict-band.ts";
+import type { ConflictScanQueue } from "./memory/conflict-scan-queue.ts";
 import type { LlmClient } from "./llm/types.ts";
 import { asObservableLlmClient } from "./llm/observable.ts";
 import type { AutoCleanupTriggerHandle } from "./memory/auto-cleanup-trigger.ts";
-import type { MemoryApiDeps, CreateMemoryApiOptions } from "./server-internal/types.ts";
-import { buildLlmClient, autoDetectProvider, EXTRACTOR_ANTHROPIC_MAX_RETRIES } from "./server-internal/llm-wiring.ts";
+import type { MemoryApiDeps, CreateMemoryApiOptions, CleanupScheduleView } from "./server-internal/types.ts";
+import { autoDetectProvider } from "./server-internal/llm-wiring.ts";
+import { buildExtractorLlmAndConflictScan } from "./server-internal/conflict-scan-wiring.ts";
 import { registerStatsRoutes } from "./server-internal/routes/stats.ts";
 import { registerMemoriesRoutes } from "./server-internal/routes/memories.ts";
 import { registerSearchRoutes } from "./server-internal/routes/search.ts";
 import { registerComputeRoutes } from "./server-internal/routes/compute.ts";
 import { registerArchiveRoutes } from "./server-internal/routes/archive.ts";
+import { registerConflictRoutes } from "./server-internal/routes/conflicts.ts";
 import { registerCleanupRoutes } from "./server-internal/routes/cleanup.ts";
+import { registerDerivedRebuildRoutes } from "./server-internal/routes/derived-rebuild.ts";
+import { registerOpsRepairRoutes } from "./server-internal/routes/ops-repair.ts";
 import { registerRegexRoutes } from "./server-internal/routes/regex.ts";
 import { registerSynonymRoutes } from "./server-internal/routes/synonyms.ts";
 import { registerClassifyVocabRoutes } from "./server-internal/routes/classify-vocab.ts";
@@ -57,10 +63,13 @@ import { registerAssetsRoutes } from "./server-internal/routes/assets.ts";
 import { registerCleanupProposalsRoutes } from "./server-internal/routes/cleanup-proposals.ts";
 import { registerCleanupCandidatesRoutes } from "./server-internal/routes/cleanup-candidates.ts";
 import { registerCleanupRunsRoutes } from "./server-internal/routes/cleanup-runs.ts";
+import { createConflictMergeCycleSink } from "./server-internal/cleanup-external/conflict-merge-cycle-sink.ts";
 import { registerEventsRoutes } from "./server-internal/routes/events.ts";
 import { registerAdapterTokenRoutes } from "./server-internal/routes/adapter-tokens.ts";
 import { registerGraphRoutes } from "./server-internal/routes/graph.ts";
+import { serverBackupRouteDeps } from "./backup/server-backup-deps.ts";
 import { registerBackupRoutes } from "./server-internal/routes/backup.ts";
+import { registerBackupOffsiteRoutes } from "./server-internal/routes/backup-offsite.ts";
 import { registerServerRestartRoutes } from "./server-internal/routes/server-restart.ts";
 import { registerDoctorRoutes } from "./server-internal/routes/doctor.ts";
 import { registerProfileRoutes } from "./server-internal/routes/profile.ts";
@@ -76,6 +85,7 @@ import { loadSynonymDictionary } from "./memory/synonym-dictionary.ts";
 import { loadSearchCues } from "./memory/search-cues-loader.ts";
 import { SearchCache } from "./memory/search-cache.ts";
 import { Reranker, rerankerConfigFromSettings } from "./memory/reranker.ts";
+import { describeRerankerFloor, resolveRerankerResultFloor, type RerankerFloorSetting } from "./server-internal/routes/search-result-floor.ts";
 import { RegexL0Extractor } from "./memory/regex-l0/extractor.ts";
 import { RegexUserRepo } from "./memory/regex-l0/user-repo.ts";
 import { SynonymUserRepo } from "./memory/synonyms/synonym-user-repo.ts";
@@ -158,8 +168,12 @@ export function buildMemoryApi(deps: MemoryApiDeps): Hono {
   // GET /archive, POST /archive/:id/restore,
   // GET /evolver/activity, GET /admin/trash/soon-to-purge (T12 추출)
   registerArchiveRoutes(app, deps);
+  // GET /conflicts, POST /conflicts/dismiss, POST /memories/:id/supersede·retract — 충돌을 푸는 통로(2026-12-08 단계 C 6.4).
+  registerConflictRoutes(app, deps);
   // POST /cleanup, POST /admin/reset-memory (T13 추출)
   registerCleanupRoutes(app, deps);
+  registerDerivedRebuildRoutes(app, deps);
+  registerOpsRepairRoutes(app, deps); // 운영 데이터 수리(단계 I) — 미리보기 기본, 실행은 백업 회차 뒤
   // POST /api/regex/validate + /api/regex-patterns + /api/regex-boosters CRUD (T11).
   // deps.regexL0 + deps.regexUserRepo 가 *같은* 인스턴스라야 CRUD 직후 reload 가
   // 자가 검증 + 입력 흐름(T9) 캐시에 즉시 반영된다(단일 권위).
@@ -255,6 +269,8 @@ export function buildMemoryApi(deps: MemoryApiDeps): Hono {
   // (P4 D2 / T5). deps.backup 미주입 시 두 라우트 503(정직한 비활성). 다운로드 zip 은
   // DB 스냅샷 + memory-settings.json + manifest 만 — 비밀값·자산·토큰 미포함.
   registerBackupRoutes(app, deps);
+  // GET·POST /backup/offsite/* — 주인 전용 서버 밖 사본(최신 검증 회차 파일 단위, 비밀값 제외, 단계 G 설계 6장).
+  registerBackupOffsiteRoutes(app, deps);
   // GET·POST /server/restart — 대시보드 소유자 전용 서버 재시작 (restart-policy.ts).
   registerServerRestartRoutes(app, deps);
   // GET /doctor — 인자 0개 읽기 전용 자가 진단 (T23 / spec E). AI 가 검색 0건을
@@ -302,18 +318,9 @@ export function buildMemoryApi(deps: MemoryApiDeps): Hono {
 
 // ── Production wiring ────────────────────────────────────────────────────
 
-/**
- * settings 값이 음수 sentinel(미지정)이면 모델 연동 default 를, 0..1 로 명시되면
- * 그 사용자값을 돌려준다. search 라우트의 baselineVectorCosine sentinel 해석
- * (raw >= 0 ? raw : 모델값)과 같은 규칙을 한 줄 헬퍼로 모은다 — C1/M5 충돌·중복
- * 임계 모델 연동에 쓴다. 사용자 오버라이드(0..1)는 항상 모델 default 를 이긴다.
- */
-export function resolveModelSentinel(
-  settingValue: number,
-  modelDefault: number,
-): number {
-  return settingValue >= 0 ? settingValue : modelDefault;
-}
+// settings 값이 음수 sentinel(미지정)이면 모델 연동 default, 0..1 로 명시되면 사용자값 — 본체는 memory/conflict-band.ts
+// 한 곳이다(단계 F 설계 4.5). 기존 호출처(scripts·시험)를 위해 여기서 다시 내놓는다.
+export { resolveModelSentinel } from "./memory/conflict-band.ts";
 
 /**
  * Initialize production dependencies (real DB + Embedder via factory) and
@@ -331,6 +338,8 @@ export async function createMemoryApi(
   embedder: Embedder;
   llm: LlmClient | null;
   extractor: MemoryExtractor | undefined;
+  conflictScan: ConflictScanQueue; // C-3b 저장 뒤 충돌 검사 대기열 — index.ts 가 주기 검사·종료·배경 쓰기 표시에 쓴다
+  conflictMergeCycleSink: ReturnType<typeof createConflictMergeCycleSink>; // F1d — index.ts 가 서버 정리 회차(RunCycleDeps)에 넘긴다
   /**
    * Phase 6a T10 — 부팅 시점 구성한 정규식 Level 0 추출기 (settings.extractor.regex
    * 토글에 따라 인스턴스 또는 undefined). T9 가 deps.regexL0 + POST /memories Level
@@ -374,6 +383,14 @@ export async function createMemoryApi(
    * createMemoryApi 반환 *뒤* index.ts 가 만들므로 setCleanupRuns 와 같은 정신으로 deps 를 mutate 한다.
    */
   setBackgroundWritersRunning: (running: (() => boolean) | undefined) => void;
+  /**
+   * 정기 정리 일정 상태 주입 셋터(deps.cleanupSchedule, 단계 G 설계 10.2). 정리 스케줄러의 게이트는 createMemoryApi
+   * 반환 뒤 index.ts 가 계산하므로 setCleanupRuns 와 같은 정신으로 deps 를 mutate 한다. 채우기 전에 doctor 가
+   * 읽으면 이름 붙은 오류로 멈춘다(꺼짐으로 위장하지 않는다).
+   */
+  setCleanupSchedule: (schedule: () => CleanupScheduleView) => void;
+  /** 백업 스케줄러를 만든 뒤 index.ts 가 즉시 회차 함수(tickNow)를 deps.backup.runRoundNow 에 얹는다. */
+  setBackupRoundRunner: (run: NonNullable<NonNullable<MemoryApiDeps["backup"]>["runRoundNow"]>) => void;
   /** 문서 OCR 실행기 관리자 — index.ts 가 reconfigure·stop·isRunning 을 부른다. */
   documentOcrRuntime: DocumentOcrRuntime;
   shutdown: () => void;
@@ -394,8 +411,8 @@ export async function createMemoryApi(
   // settings.search.baselineVectorCosine 이 0..1 로 명시되면 그 값이 우선한다.
   const modelVectorBaseline = vectorBaselineOf(embeddingModel);
   // 충돌·중복 임계도 baseline 과 같은 양식으로 모델에서 자동 결정한다(2026-06-01
-  // bge-m3 정식 전환). bge-m3 → { conflictLow 0.55, conflictHigh 0.85, dedupSim
-  // 0.85 }. 아래 ConflictChecker·
+  // bge-m3 정식 전환). 값은 embedding/factory.ts 의 EMBEDDING_CONFLICT_THRESHOLDS 맵이
+  // 단일 출처다. 아래 ConflictChecker(conflictLow)·
   // MemoryExtractor 생성 시 settings.search 칸이 음수 sentinel(미지정)이면 이
   // 모델값을, 0..1 로 명시되면 사용자값을 쓴다 — baselineVectorCosine 과 같은 규칙.
   const modelConflictThresholds = conflictThresholdsOf(embeddingModel);
@@ -562,68 +579,59 @@ export async function createMemoryApi(
   // degrade 로 흡수해 available=false 로 둔다(throw 안 함) — 인스턴스는 deps 에
   // 합류하되 rerank() 가 RRF 순서를 정직하게 회신한다(spec 11.2). topK/model/host 는
   // settings.reranker 주입값 — No-hardcoding.
+  // 리랭커 점수 하한(단계 D 설계 6.5)은 여기서 한 번 정한다 — 등록 안 된 모델인데 사용자 값도 없으면
+  // 서버 시작이 그 오류로 멈춘다(모델을 내려받기 전에, 검색마다 실패하지 않게).
   let reranker: Reranker | undefined;
+  let rerankerFloor: RerankerFloorSetting | undefined;
   if (settings.reranker.enabled) {
+    rerankerFloor = resolveRerankerResultFloor(settings);
     reranker = new Reranker(rerankerConfigFromSettings(settings.reranker));
     await reranker.load();
     console.log(
       reranker.available
-        ? `[memory-api] 리랭커 로드 완료 (model ${settings.reranker.model} / topK_input ${settings.reranker.topK_input} → topK_output ${settings.reranker.topK_output} / maxPairTokens ${settings.reranker.maxPairTokens})`
+        ? `[memory-api] 리랭커 로드 완료 (model ${settings.reranker.model} / 쌍 수 상한(topK_input) ${settings.reranker.topK_input} → topK_output ${settings.reranker.topK_output} / maxPairTokens ${settings.reranker.maxPairTokens} / ${describeRerankerFloor(rerankerFloor)})`
         : `[memory-api] 리랭커를 쓸 수 없음 — 재정렬 없이 검색 순서 그대로 사용 (원인은 위 [reranker] 줄, spec 11.2)`,
     );
   } else {
     console.log("[memory-api] 리랭커 비활성 (reranker.enabled=false / 측정 전 보수 default)");
   }
 
-  const provider =
-    opts.llmProvider ?? autoDetectProvider(settings.llm.extractor);
-  const llm = buildLlmClient(provider, settings.llm.extractor, "llm.extractor", {
-    anthropicMaxRetries: EXTRACTOR_ANTHROPIC_MAX_RETRIES,
-  });
+  const provider = opts.llmProvider ?? autoDetectProvider(settings.llm.extractor);
   // Phase 5.7.1 W1 — search 묶음 키 이름 변경:
   //   conflictLow → conflictCheckMin / conflictHigh → conflictSameMax /
-  //   dedupSim → mergeSimThreshold. importanceDecay → valueDecay 묶음 이전.
+  //   dedupSim → mergeSimThreshold.
   //
   // 2026-06-18 C1/M5 — 충돌·중복 임계를 모델 연동 default 로 흘린다.
-  // settings.search 의 conflictCheckMin / conflictSameMax / mergeSimThreshold 가
+  // settings.search 의 conflictCheckMin / mergeSimThreshold 가 (conflictSameMax 는 C-3c 로 충돌 검사에서 빠졌다)
   // 음수 sentinel(-1, 미지정)이면 모델값(modelConflictThresholds)을, 0..1 로
   // 명시되면 사용자값을 쓴다 — baselineVectorCosine 의 sentinel 규칙과 같다.
   // 옛 고정 default(0.786/0.99)가 bge-m3 운영에서 닿지 못해 supersede·dedup 이
   // 조용히 꺼지던 흠을 푼다.
-  const conflictCheckMin = resolveModelSentinel(
-    settings.search.conflictCheckMin,
-    modelConflictThresholds.conflictLow,
-  );
-  const conflictSameMax = resolveModelSentinel(
-    settings.search.conflictSameMax,
-    modelConflictThresholds.conflictHigh,
-  );
+  // 충돌 1차 거름 하한(checkMin)·중복 합치기 하한(mergeSim) — 단일 출처 resolveConflictBand(단계 F 설계 4.5, R80).
+  const conflictBand = resolveConflictBand(settings.search, modelConflictThresholds);
+  const conflictCheckMin = conflictBand.checkMin;
   const mergeSimThreshold = resolveModelSentinel(
     settings.search.mergeSimThreshold,
     modelConflictThresholds.dedupSim,
   );
   const conflictChecker = new ConflictChecker(store, {
     simLow: conflictCheckMin,
-    simHigh: conflictSameMax,
-    importanceDecay: settings.valueDecay.importanceDecay,
+    mode: settings.search.conflictMode,
+    aiRecordsDecompose: () => settings.extractor.aiRecords.decompose === true,
+  });
+  // 추출 슬롯 LLM + 저장 뒤 충돌 검사 대기열·판정기(C-3b, 같은 클라이언트를 판정에 쓴다 — conflict-scan-wiring.ts).
+  const { llm, conflictScan } = buildExtractorLlmAndConflictScan({
+    store, embedder, settings, provider, checker: conflictChecker, simLow: conflictCheckMin,
   });
   const extractor = llm
     ? new MemoryExtractor(asObservableLlmClient(llm, "llm.extractor"), store, embedder, {
-        conflictChecker,
+        conflictScan, // C-3c — 새로 만든 노드를 저장 뒤 충돌 검사 대기열에 넣는다(판정·엣지는 대기열이 한다)
         duplicateSim: mergeSimThreshold,
         minImportance: settings.llm.extractor.minImportance,
         forceJsonFormat: settings.llm.extractor.forceJsonFormat,
         maxOutputTokens: settings.llm.extractor.maxOutputTokens,
       })
     : undefined;
-
-  if (llm) {
-    console.log(`[memory-api] LLM provider attached: ${llm.name}`);
-  } else if (provider !== "none") {
-    console.warn(
-      `[memory-api] requested provider '${provider}' unavailable — running without extractor`,
-    );
-  }
 
   // staticDir: src/ 기준 한 단계 위 = apps/memory/web/. 옛 default는 두
   // 단계 위(apps/web/)를 가리켜 Phase 5.5.5 S9 산출 dashboard/settings.html
@@ -708,11 +716,9 @@ export async function createMemoryApi(
     // (4-reset)로 전역 모듈 캐시를 갈아끼운다(classify-vocab CRUD→reload 단일 권위 정신).
     // 모듈 캐시는 전역이라 부팅 주입과 라우트 reload 가 한 사전을 본다.
     relationNameUserRepo,
-    // 편집 후 충돌 재검사 — extractor 에 주입한 것과 *같은 인스턴스*. PATCH
-    // /memories/:id · /memories/by-source 가 본문 변경 직후 recheckAfterEdit 로
-    // 새 모순 감지 + stale supersedes 엣지 해소를 수행한다. 같은 인스턴스라
-    // 저장·편집 두 경로의 충돌 임계·decay 가 한 값이다.
-    conflictChecker,
+    // C-3b·C-3c — 저장 경로(saveTextInput)와 편집 경로(recheckAfterEdit)가 같은 대기열에 넣는다.
+    conflictScan,
+    conflictBand, // 단계 F 설계 4.5 — 정리 단계(중복 합치기 후보 F1b)가 mergeSim 을 읽는다
     // Phase 5.7.3 W4 — GET /admin/trash/soon-to-purge 가 settings 값 참조.
     trashManagement: {
       retentionDays: settings.trashManagement.retentionDays,
@@ -729,6 +735,7 @@ export async function createMemoryApi(
     // 라우트가 재정렬을 통째로 건너뛴다(회귀 0). enabled=true 면 캐시 hit/miss 로
     // 얻은 리랭커 이전 RRF 결과 위에 한 단계 더 가동한다(spec 10.2.3 — 캐시 뒤 단계).
     reranker,
+    rerankerFloor, // 단계 D 설계 6.5 — 위에서 한 번 정한 리랭커 점수 하한(리랭커가 꺼져 있으면 undefined)
     // Phase 14a T12 — 자산 저장소 합류. POST /ingest 가 원본·canonical .md 를
     // content-addressed sha256 파일로 저장하고 asset_files / asset_file_imports row 를
     // 통해 import 이력을 기록한다. assetStore 미주입이면 POST /ingest 가 503.
@@ -747,16 +754,16 @@ export async function createMemoryApi(
     // 스냅샷 떠 zip 회신한다. dbPath 는 index.ts 가 결정해 넘긴 opts.dbPath 그대로 —
     // backup cron(index.ts) 과 같은 원천. settingsFilePath 도 index.ts 가 부팅 때 읽은
     // 그 파일(opts.settingsFilePath)이다 — 여기서 env 를 다시 읽지 않는다. backupDir 은
-    // settings.backup.dir, 버전 2종은 APP_VERSION / CURRENT_SCHEMA_VERSION 단일 출처.
+    // settings.backup.dir, 버전 2종은 APP_VERSION / CURRENT_SCHEMA_VERSION 단일 출처(serverBackupRouteDeps 가 채운다).
     // dbPath=:memory: 면 라우트가 400 정직 거부(파일 DB 전용) — deps 는 그대로 채우고 판정은 라우트가 한다.
-    backup: {
-      backupDir: settings.backup.dir,
-      dbPath: opts.dbPath,
-      settingsFilePath: opts.settingsFilePath,
-      appVersion: APP_VERSION,
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-    },
+    // backup.enabled 는 살아 있는 설정을 읽는다(스케줄러와 같은 출처 — server-backup-deps.ts).
+    backup: serverBackupRouteDeps(opts.getLiveSettings ?? (() => settings), { dbPath: opts.dbPath, settingsFilePath: opts.settingsFilePath }),
     requestRestart: opts.requestRestart,
+    cleanupSchedule: () => {
+      throw new Error(
+        "cleanupSchedule: 정기 정리 일정 상태가 아직 배선되지 않았다 — 부팅 코드(index.ts)가 setCleanupSchedule 로 채워야 한다",
+      );
+    },
   };
   // 문서 OCR 실행기 관리자 — 살아 있는 설정을 읽고, 켜기·끄기는 index.ts 가 reconfigure 로 정한다(D15).
   deps.documentOcrRuntime = createDocumentOcrRuntime({ api: deps, getSettings: opts.getLiveSettings ?? (() => settings) });
@@ -792,8 +799,15 @@ export async function createMemoryApi(
     setBackgroundWritersRunning: (running) => {
       deps.backgroundWritersRunning = running;
     },
+    setCleanupSchedule: (schedule) => {
+      deps.cleanupSchedule = schedule;
+    },
+    setBackupRoundRunner: (run) => { deps.backup!.runRoundNow = run; },
     documentOcrRuntime: deps.documentOcrRuntime,
+    conflictScan,
+    conflictMergeCycleSink: createConflictMergeCycleSink(deps), // 단계 F 6.2(판정 R99) — 서버 정리 회차의 두 단계가 제안을 넣는 묶음
     shutdown: () => {
+      conflictScan.stopAccepting(); // 기다리는 검사는 버리고(주기 검사가 다시 집는다) DB 를 닫는다
       db.close();
     },
   };

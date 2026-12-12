@@ -5,7 +5,7 @@ const record = (v: unknown): Record<string, unknown> | null => (v && typeof v ==
 
 /** The stages whose instruction the server sends with the candidates (`shared.instruction`): one source for the
  * server's own cycle and the Pet, so the cleanup AI is asked the same question either way. */
-export const SERVER_INSTRUCTION_STAGES = ["entityRegister", "regexStrengthen"] as const;
+export const SERVER_INSTRUCTION_STAGES = ["entityRegister", "regexStrengthen", "conflictResolve", "duplicateMerge"] as const;
 export type ServerInstructionStage = (typeof SERVER_INSTRUCTION_STAGES)[number];
 
 export function hasServerInstruction(stage: string): stage is ServerInstructionStage {
@@ -16,6 +16,8 @@ export function hasServerInstruction(stage: string): stage is ServerInstructionS
 const NO_FINDING_CASE: Record<ServerInstructionStage, string> = {
   entityRegister: "If the memo has no target and no date",
   regexStrengthen: "If there is no rule to propose",
+  conflictResolve: "If you cannot judge the pair from the two memories' text",
+  duplicateMerge: "If the two memories are not the same content or you cannot tell",
 };
 
 /** The instruction the server sent with the candidates. A server that sends none (an older one) stops the

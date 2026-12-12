@@ -21,9 +21,23 @@ import { BACKUP_LABELS } from "./settings-backup-labels.ts";
 
 /** GET /backup/status 응답 계약 (T5 backup.ts 라우트와 정합). */
 export interface BackupStatusResponse {
+  /** 정기 백업 사용 여부(backup.enabled). */
+  enabled: boolean;
+  /** 건강 기록(backup-health.json) 또는 읽기 오류 문구. */
+  health: BackupHealthView | { error: string };
+  /** 이번 가동에서 건강 기록을 쓰지 못한 이유. 없으면 null. */
+  healthWriteError: string | null;
+  /** 최신 검증 회차. 검증된 회차가 없으면 null. */
+  latestVerified: { round: string; at: string } | null;
+  /**
+   * 이번 가동의 마지막 회차 결과. roundDir 는 회차 폴더 이름만이다(서버가 경로를 싣지 않는다). warning 은 성공한 회차가
+   * 남긴 경고(지금은 상해 빠진 첨부뿐).
+   */
   lastResult:
-    | { ok: boolean; at: string; roundDir?: string; error?: string }
+    | { ok: boolean; at: string; roundDir?: string; error?: string; stage?: string; warning?: string }
     | null;
+  /** 최신 검증 회차에서 상해 사본에서 빠진 첨부(개수·파일 이름·서버가 지은 문장). 없으면 null. */
+  corruptAssets: { round: string; count: number; names: string[]; message: string } | null;
   nextRunAt: string | null;
   appVersion: string;
   schemaVersion: number;
@@ -33,7 +47,15 @@ export interface BackupStatusResponse {
     files: number;
     assets: number;
     bytes: number;
+    /** 검증 기록과 파일 sha256 이 있는 회차인가. */
+    verified: boolean;
   }[];
+}
+
+/** 건강 기록 중 화면이 쓰는 칸(서버 BackupHealthRecord 의 부분). */
+export interface BackupHealthView {
+  consecutiveFailures: number;
+  lastFailure: { at: string; reason: string; stage: string } | null;
 }
 
 /** 주입 계약 — default 는 apiFetch 실구현을 감싼다. */
@@ -101,6 +123,12 @@ export function renderBackupSection(
   versionLine.textContent = "";
   section.appendChild(versionLine);
 
+  // 건강 줄 — 최신 검증 회차·연속 실패·건강 기록 오류. 상태 fetch 성공 시에만 채운다.
+  const healthLine = document.createElement("p");
+  healthLine.className = "backup-section-health";
+  healthLine.textContent = "";
+  section.appendChild(healthLine);
+
   // 다운로드 사본 제외 안내 — 완전 복구 기대를 정직하게 차단.
   const note = document.createElement("p");
   note.className = "backup-section-note";
@@ -162,7 +190,7 @@ export function renderBackupSection(
     void runDownload(btn, dlStatus, deps);
   });
 
-  void loadStatus(statusLine, versionLine, deps);
+  void loadStatus(statusLine, versionLine, healthLine, deps);
 
   return section;
 }
@@ -176,6 +204,7 @@ export function renderBackupSection(
 async function loadStatus(
   statusLine: HTMLElement,
   versionLine: HTMLElement,
+  healthLine: HTMLElement,
   deps: BackupSectionDeps,
 ): Promise<void> {
   try {
@@ -185,14 +214,19 @@ async function loadStatus(
       s.lastResult === null
         ? BACKUP_LABELS.noHistory
         : s.lastResult.ok
-          ? `${formatStamp(s.lastResult.at)} 성공`
-          : `${formatStamp(s.lastResult.at)} 실패 (${s.lastResult.error ?? "원인 불명"})`;
+          ? `${formatStamp(s.lastResult.at)} 성공${
+              s.lastResult.warning === undefined ? "" : ` (${BACKUP_LABELS.warningPrefix}: ${s.lastResult.warning})`
+            }`
+          : `${formatStamp(s.lastResult.at)} 실패 (${
+              s.lastResult.stage ? `${BACKUP_LABELS.failureStagePrefix} ${s.lastResult.stage}, ` : ""
+            }${s.lastResult.error ?? "원인 불명"})`;
     const next =
       s.nextRunAt === null ? BACKUP_LABELS.noHistory : formatStamp(s.nextRunAt);
+    const verifiedCount = s.rounds.filter((round) => round.verified).length;
     const rounds =
       s.rounds.length === 0
         ? BACKUP_LABELS.noHistory
-        : `${s.rounds.length}건`;
+        : `${s.rounds.length}건 (${BACKUP_LABELS.verifiedCountPrefix} ${verifiedCount}건)`;
 
     statusLine.classList.remove("error");
     statusLine.textContent =
@@ -203,12 +237,46 @@ async function loadStatus(
     versionLine.textContent =
       `${BACKUP_LABELS.appVersionPrefix} ${s.appVersion} · ` +
       `${BACKUP_LABELS.schemaVersionPrefix} v${s.schemaVersion}`;
+
+    healthLine.classList.toggle("error", healthProblem(s));
+    healthLine.textContent = healthSummary(s);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     statusLine.classList.add("error");
     statusLine.textContent = `${BACKUP_LABELS.statusFailPrefix}: ${message}`;
     versionLine.textContent = "";
+    healthLine.textContent = "";
   }
+}
+
+/** 건강 줄을 오류색으로 보일 문제가 있는가(꺼진 백업은 문제가 아니다). */
+function healthProblem(s: BackupStatusResponse): boolean {
+  if (!s.enabled) return false;
+  if ("error" in s.health) return true;
+  return s.health.consecutiveFailures >= 1 || s.healthWriteError !== null || s.latestVerified === null || s.corruptAssets !== null;
+}
+
+/** 건강 줄 글 — 최신 검증 회차, 연속 실패(마지막 실패 원인), 빠진 첨부, 건강 기록 오류를 한 줄씩 이어 붙인다. */
+function healthSummary(s: BackupStatusResponse): string {
+  if (!s.enabled) return BACKUP_LABELS.disabled;
+  const parts: string[] = [
+    `${BACKUP_LABELS.latestVerifiedPrefix}: ${s.latestVerified === null ? BACKUP_LABELS.noVerified : formatStamp(s.latestVerified.at)}`,
+  ];
+  if ("error" in s.health) {
+    parts.push(`${BACKUP_LABELS.healthErrorPrefix}: ${s.health.error}`);
+  } else {
+    parts.push(`${BACKUP_LABELS.consecutiveFailuresPrefix}: ${s.health.consecutiveFailures}${BACKUP_LABELS.failureUnit}`);
+    const failure = s.health.lastFailure;
+    if (failure !== null) {
+      parts.push(
+        `${BACKUP_LABELS.lastFailurePrefix}: ${formatStamp(failure.at)} ` +
+          `(${BACKUP_LABELS.failureStagePrefix} ${failure.stage}, ${failure.reason})`,
+      );
+    }
+  }
+  if (s.corruptAssets !== null) parts.push(`${BACKUP_LABELS.corruptAssetsPrefix}: ${s.corruptAssets.message}`);
+  if (s.healthWriteError !== null) parts.push(`${BACKUP_LABELS.healthWriteErrorPrefix}: ${s.healthWriteError}`);
+  return parts.join(" · ");
 }
 
 /**

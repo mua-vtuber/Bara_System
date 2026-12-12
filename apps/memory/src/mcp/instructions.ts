@@ -44,6 +44,12 @@
  * 없음"으로 잘못 말하지 않게 한다. "시간 초과된 저장은 이미 들어갔을 수 있다"의 근거: 클라이언트가
  * 기다림을 끊어도 서버 쪽 저장 처리는 멈추지 않는다. 저장 전 사용자 동의는 넣지 않는다 — 사용자 개인
  * 선호라 앱 지침이 아니라 각 사용자 설정 몫이다(2026-10-22 사용자 결정).
+ *
+ * 2026-12-08 단계 E 작업 E4(설계 8.1·8.2): 이 문안은 설정과 무관한 고정 문자열이라 설정에 따라 달라지는
+ * 사실(숫자, 기본 동작)을 쓰지 않는다. 충돌 뒤 상태는 search.conflictMode 마다 달라 적지 않고, 중복 거절은
+ * writeGuard.duplicateCheck 로 끌 수 있어 "can return" 으로 적는다. 실제 값은 응답 칸(conflictCheck, status,
+ * conflicts, appliedFilters)이 알려 준다. 지침에서 뺀 두 문장은 칸 설명으로 옮겼다: search_memory project 칸
+ * (어휘만 넓힘), 수정 도구 3종의 requestId 칸(같은 재시도에만 다시 씀).
  */
 
 import type { TokenScope } from "../federation/sse-tokens.ts";
@@ -59,15 +65,15 @@ Search at these moments, not on every turn:
 - Before asking the user something they may already have told you.
 - Fixing an error: search lessons with the same symptom.
 - Before choosing output style, format or tooling: get_profile (directives, anti_preferences).
-scope.projectId accepts a project name, alias or id; an unknown or ambiguous name returns an error, not an empty result. Without a scope, recall_context and get_profile cover only memories outside any project. The search_memory project field alone expands vocabulary, not isolation.
+scope.projectId accepts a project name, alias or id; an unknown or ambiguous name returns an error, not an empty result. Without a scope, recall_context and get_profile cover only memories outside any project.
 
 SEARCHING
-For past-decision questions, use search_memory with responseMode "index", then get_memory with the ids that matter. Batch ids in one call.
+For past-decision questions, use search_memory with responseMode "index", then get_memory with the ids that matter. Batch ids in one call. Narrow with inputKind or status.
 
 DO NOT SEARCH for questions about the codebase or file structure, which your code tools answer; for information already in this conversation; or before you understand what is being asked.
 
 WHEN NOTHING IS FOUND
-A hit not answering the question is no hit. Retry with other wording, split compound questions, drop any appliedFilters date range. Two such tries per part with no relevant hit is a successful answer: report nothing stored. Do not thrash. Unexpectedly empty or wrong results: call bara_doctor before concluding memories are missing. When evidence is insufficient, say so instead of guessing.
+A hit not answering the question is no hit. Retry with other wording, split compound questions, drop any appliedFilters date range or pass autoDateRange false. Two such tries per part with no relevant hit is a successful answer: report nothing stored. Do not thrash. Unexpectedly empty or wrong results: call bara_doctor before concluding memories are missing. When evidence is insufficient, say so instead of guessing.
 
 ERRORS
 A tool error or timeout is not "nothing stored": tell the user once and continue without memory. A timed-out save may already be stored; search before saving it again. FORBIDDEN means this client's token lacks permission; do not bypass it via REST.
@@ -82,11 +88,11 @@ Ask: will this matter next month? Session-scratch details are not memories.
 Begin content with a classification chain so related memories group. Each tag is #key:value and must end with a comma or line break, or the value swallows the following text.
 Reuse values already in use; do not coin synonyms.
 Malformed tags are still saved; hashtagWarnings shows how they were read.
-A near-duplicate save returns code DUPLICATE with existingId, similarity and an excerpt. Read it; use force true only when distinct. save_preference is exempt from similarity checking.
+A near-duplicate save can return code DUPLICATE with existingId, similarity and an excerpt. Read it; use force true only when distinct. save_preference is exempt from similarity checking.
 On SECRET_DETECTED, never retry with the credential; strip it first.
 
 CORRECTING
-Read get_memory first. update_memory corrects wording; supersede_memory names an already-saved replacement for a changed fact; retract_memory withdraws it, keeping history and backups. Pass expectedRevision and a unique requestId. Reuse requestId only for identical retries. On CONFLICT, reread; never overwrite blindly. A conflicting new memory becomes disputed beside the older one; get_usage_guide explains resolving it.`;
+Read get_memory first. update_memory corrects wording or tags; supersede_memory names an already-saved replacement for a changed fact; retract_memory withdraws it, keeping history and backups. Pass expectedRevision and a unique requestId. On CONFLICT, reread; never overwrite blindly. Conflicts found after saving appear in get_memory and search conflicts; ask the user, then supersede, retract or dismiss_conflict.`;
 
 /**
  * read-only scope 전용 — WRITE_CAPABLE_SECTIONS 자리를 대신한다. 이 scope 의

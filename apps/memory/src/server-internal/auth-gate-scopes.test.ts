@@ -51,7 +51,7 @@ describe("restricted HTTP permissions", () => {
     expect((await request("read-only", path, method)).status).toBe(403);
     expect((await request("mcp-standard", path, method)).status).toBe(200);
   });
-  test.each([["DELETE", "/memories/12"], ["POST", "/cleanup-proposals/12/approve"], ["PUT", "/settings"], ["GET", "/backup/download"], ["POST", "/admin/reset-memory/"], ["GET", "/adapter-tokens"], ["GET", "/future-route"], ["PATCH", "/search"], ["GET", "/dashboard/sse-token/"]])("restricted token cannot bypass via %s %s", async (method, path) => {
+  test.each([["DELETE", "/memories/12"], ["POST", "/cleanup-proposals/12/approve"], ["POST", "/cleanup-proposals/12/undo"], ["POST", "/api/cleanup-proposals/12/undo"], ["PUT", "/settings"], ["GET", "/backup/download"], ["POST", "/admin/reset-memory/"], ["GET", "/adapter-tokens"], ["GET", "/future-route"], ["PATCH", "/search"], ["GET", "/dashboard/sse-token/"], ["POST", "/api/concept-aliases/casug_x/undo"], ["GET", "/api/concept-aliases/merged"], ["GET", "/api/maintenance/derived-rebuild/preview"], ["POST", "/api/maintenance/derived-rebuild/runs"], ["GET", "/api/maintenance/derived-rebuild/runs/derived-rebuild-1"], ["GET", "/api/maintenance/ops-repair/overview"], ["GET", "/api/maintenance/ops-repair/items/invalid_metadata"], ["POST", "/api/maintenance/ops-repair/items/invalid_metadata"]])("restricted token cannot bypass via %s %s", async (method, path) => {
     expect((await request("read-only", path, method)).status).toBe(403);
     expect((await request("mcp-standard", path, method)).status).toBe(403);
     expect((await request("full", path, method)).status).toBe(200);

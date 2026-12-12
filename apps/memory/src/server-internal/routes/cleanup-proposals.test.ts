@@ -33,6 +33,7 @@
  *       400+pending 보존 / reject 적용 함수 호출 0
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
@@ -170,6 +171,7 @@ beforeEach(() => {
   } as unknown as SqliteMemoryStore;
 
   const deps: MemoryApiDeps = {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store: storeStub,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],
@@ -704,6 +706,7 @@ describe("POST /cleanup-proposals/:id/approve — regex_pattern_add kind", () =>
     } as unknown as SqliteMemoryStore;
 
     const deps: MemoryApiDeps = {
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store: storeStub,
       retriever: undefined as unknown as MemoryApiDeps["retriever"],
       assembler: undefined as unknown as MemoryApiDeps["assembler"],
@@ -907,6 +910,7 @@ describe("POST /cleanup-proposals/:id/approve — regex_pattern_add 토글 OFF",
 
     // regexUserRepo/regexL0 미주입 = 토글 OFF.
     const deps: MemoryApiDeps = {
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store: storeStub,
       retriever: undefined as unknown as MemoryApiDeps["retriever"],
       assembler: undefined as unknown as MemoryApiDeps["assembler"],
@@ -1004,6 +1008,7 @@ describe("POST /cleanup-proposals — 외부 제안 등록", () => {
       getRawDb: () => regDb,
     } as unknown as SqliteMemoryStore;
     const deps: MemoryApiDeps = {
+      cleanupSchedule: TEST_CLEANUP_SCHEDULE,
       store: storeStub,
       retriever: undefined as unknown as MemoryApiDeps["retriever"],
       assembler: undefined as unknown as MemoryApiDeps["assembler"],

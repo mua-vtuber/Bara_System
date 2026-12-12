@@ -326,6 +326,18 @@ export const PRECISION_STRENGTH_MODE: PrecisionStrengthMode = "max";
 export const PRECISION_STRENGTH_WEIGHT = 0.2;
 
 /**
+ * 관련도 눈금 방식(D2 / 설계 10.1). 검색기 최종 점수의 관련도 합(RRF 항 + 벡터 정밀 항)을
+ * 그 질의에서 필터를 통과한 모든 후보(limit 절단 전) 중 최댓값으로 나눠 0~1 로 맞춘다.
+ * 감사용 표시다 — 갈래는 하나뿐이고 retrieve-rank.ts 가 이 방식으로 계산한다.
+ *
+ * 근거(모의, 리랭커 끈 순서, 74문항): 지금 MRR 0.825 → 관련도 합 질의 최댓값 0.901.
+ * RRF 만 나누기(0.721)·이론 최댓값(0.892)·최소·최대(0.899) 보다 낫다. 가중치(W_RRF·λ·
+ * W_RECENCY·W_IMPORTANCE·재언급·옛판 벌점·장소 가산)는 그대로다.
+ */
+export type RelevanceScaleMode = "query-max";
+export const RELEVANCE_SCALE_MODE: RelevanceScaleMode = "query-max";
+
+/**
  * 유사도 채널 보정 방식(D-N1) — 채널별 다르게 줄 수 있다(설계 §5).
  *   - vector  : dbsf(distribution-based). 측정 결과 tmm(theoretical min-max)은
  *               cosine 이론적 하한(-1)으로 정규화하면 살아남은 후보 강도가 ~1.0 근처로
@@ -422,3 +434,16 @@ export const VECTOR_BASELINE_SWEEP_GRID: number[] = [0, 0.14, 0.17, 0.2];
  * 이미지 ≈ 0.057 / 관련 이미지 0.117~0.138 (2026-06-01 A1 실측 — 채택 0.1 이 둘 사이).
  */
 export const IMAGE_VEC_BASELINE_SWEEP_GRID: number[] = [0, 0.05, 0.1, 0.15];
+
+/**
+ * 식별자 예외(단계 D 설계 6.4, 판정 R42) — 질의에서 식별자 낱말을 뽑을 때의 길이 기준.
+ * identifier-query.ts 가 읽는다. 질의의 식별자 낱말이 후보 본문에 모두 그대로 있으면 그 후보는
+ * 관련도 하한(cosine)과 리랭커 점수 하한을 면제받는다.
+ *
+ * - IDENTIFIER_TOKEN_MIN_LENGTH: 앞뒤 구두점을 뗀 덩어리가 이 길이보다 짧으면 버린다(`PG`, `API` 같은 약어 제외).
+ * - IDENTIFIER_HEX_MIN_LENGTH / IDENTIFIER_HEX_MAX_LENGTH: 16진 문자만으로 된 덩어리를 커밋 해시로 볼 길이 구간.
+ *   짧은 해시 7자부터 전체 SHA-1 40자까지다. 최대값은 설계 표의 "7~40자"를 한 곳에 두려고 같이 둔다.
+ */
+export const IDENTIFIER_TOKEN_MIN_LENGTH = 4;
+export const IDENTIFIER_HEX_MIN_LENGTH = 7;
+export const IDENTIFIER_HEX_MAX_LENGTH = 40;

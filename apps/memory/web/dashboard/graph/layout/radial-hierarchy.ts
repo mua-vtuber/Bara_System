@@ -10,7 +10,9 @@
 import type { GraphNode, GraphEdge } from "../graph-view-model.ts";
 import { isFirstTier, isSecondTier } from "./ball-assignment.ts";
 import { seedFromId } from "./force-layout.ts";
-import { MENTION_ENTITY_EDGE_TYPE } from "../../../../src/server-internal/routes/graph-nodes-shared.ts";
+// 서버 라우트 파일(graph-nodes-shared.ts)이 아니라 가져오는 모듈이 없는 공용 파일에서
+// 읽는다. 라우트 파일을 가져오면 서버 전용 모듈이 브라우저 묶음에 끌려 들어가 빌드가 깨진다.
+import { MENTION_ENTITY_EDGE_TYPE } from "../../../../src/memory/graph-edge-types.ts";
 
 /** 부모 없는 노드를 표시하는 특수 id. roots 와 구분한다. */
 export const ORPHAN_PARENT = "__orphan__";

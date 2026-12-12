@@ -20,6 +20,8 @@ import {
 } from "./save-input.ts";
 import * as evidenceService from "./shared-memory-write.ts";
 import type { MemoryEvidenceInput } from "./shared-memory-write.ts";
+import { contentHash } from "../memory/content-hash.ts";
+import { createTestConflictScan } from "../test-utils/conflict-scan-queue.ts";
 
 let embedder: Bgem3Embedder;
 let db: Database;
@@ -30,6 +32,7 @@ afterEach(() => db.close());
 
 const save = (content: string, evidence?: MemoryEvidenceInput, author = "ai-a") =>
   evidenceService.saveSharedMemoryInput(store, {
+    aiRecordsDecompose: false,
     content, source: "mcp", author, duplicateCheck: { enabled: false },
   }, evidence);
 
@@ -85,14 +88,15 @@ test("exact-content absorption retains original and new event evidence with each
   expect(readSharedMemory((await store.getNode(first.originNodeId!))!.metadata).assertionKind).toBe("ai_inference");
 });
 
-test("paraphrased cross-client retries preserve the first evidence and do not reinforce", async () => {
+test("cross-client retries of the same body preserve the first evidence and do not reinforce", async () => {
   const first = await save("Respond in Korean", {
     assertionKind: "user_statement", sourceEventId: "language-event", claimKey: "response-language", sessionRef: "session-a",
   });
-  const again = await save("The user prefers Korean answers", {
+  const again = await save("Respond in Korean", {
     assertionKind: "ai_inference", sourceEventId: "language-event", claimKey: "response-language", sessionRef: "session-b",
   }, "ai-b");
   expect(again.originNodeId).toBe(first.originNodeId);
+  expect(again.cacheHit).toBe(true);
   expect((await store.getNode(first.originNodeId!))!.mentionCount).toBe(0);
   expect(evidenceService.listMemoryEvidence(store, first.originNodeId!).records).toEqual([
     expect.objectContaining({ assertionKind: "user_statement", producer: "ai-a", sessionRef: "session-a" }),
@@ -105,10 +109,33 @@ test("interrupted new-origin recording recovers its original evidence rather tha
     assertionKind: "user_statement", sourceEventId: "interrupted-event", sessionRef: "session-a",
   })).rejects.toThrow("event fixture failure");
   db.exec("DROP TRIGGER fail_event");
-  const retry = await save("A different producer paraphrases it", {
+  const retry = await save("Keep the first original claim", {
     assertionKind: "ai_inference", sourceEventId: "interrupted-event", sessionRef: "session-b",
   }, "ai-b");
   expect((await store.getNode(retry.originNodeId!))!.mentionCount).toBe(0);
+  expect(evidenceService.listMemoryEvidence(store, retry.originNodeId!).records).toEqual([
+    expect.objectContaining({ assertionKind: "user_statement", producer: "ai-a", sessionRef: "session-a" }),
+  ]);
+});
+
+test("기록이 끊긴 사슬 원본도 재전송으로 찾는다 (stage B design 3.6)", async () => {
+  // The chained origin is stored under its prj_ id while the resend carries no project argument,
+  // so recovery must look in the project group, not only at the argument value.
+  db.exec("CREATE TRIGGER fail_event BEFORE INSERT ON memory_source_events BEGIN SELECT RAISE(ABORT, 'event fixture failure'); END");
+  await expect(save("#프로젝트:가상관측소, The fictional observatory dome opens at dusk", {
+    assertionKind: "user_statement", sourceEventId: "chained-interrupted-event", sessionRef: "session-a",
+  })).rejects.toThrow("event fixture failure");
+  db.exec("DROP TRIGGER fail_event");
+  const interrupted = db.query("SELECT id, project_id FROM knowledge_nodes WHERE source_type = 'auto_capture'")
+    .all() as Array<{ id: number; project_id: string | null }>;
+  expect(interrupted).toHaveLength(1);
+  expect(interrupted[0]!.project_id).toStartWith("prj_");
+
+  const retry = await save("#프로젝트:가상관측소, The fictional observatory dome opens at dusk", {
+    assertionKind: "ai_inference", sourceEventId: "chained-interrupted-event", sessionRef: "session-b",
+  }, "ai-b");
+  expect(retry.originNodeId).toBe(interrupted[0]!.id);
+  expect(db.query("SELECT COUNT(*) AS count FROM knowledge_nodes WHERE source_type = 'auto_capture'").get()).toEqual({ count: 1 });
   expect(evidenceService.listMemoryEvidence(store, retry.originNodeId!).records).toEqual([
     expect.objectContaining({ assertionKind: "user_statement", producer: "ai-a", sessionRef: "session-a" }),
   ]);
@@ -121,6 +148,7 @@ test("inactive or cross-project references cannot support a new memory", async (
   });
   await expect(save("Unsupported new claim", { evidenceRefs: [source.originNodeId!] })).rejects.toMatchObject({ code: "INVALID_INPUT" });
   const other = await evidenceService.saveSharedMemoryInput(store, {
+    aiRecordsDecompose: false,
     content: "A private project fact", source: "mcp", projectId: "other", duplicateCheck: { enabled: false },
   });
   await expect(save("A global claim", { evidenceRefs: [other.originNodeId!] })).rejects.toMatchObject({ code: "INVALID_INPUT" });
@@ -161,6 +189,7 @@ const TRUSTED_PARAGRAPHS = [
 test("trusted state travels in its own field to the origin and chunks; a free-form copy is replaced", async () => {
   const reference = await save("The operations team posts release notices weekly");
   const saved = await evidenceService.saveSharedMemoryInput(store, {
+    aiRecordsDecompose: false,
     content: TRUSTED_PARAGRAPHS.join("\n\n"), source: "mcp", author: "ai-a",
     duplicateCheck: { enabled: false }, chunking: { tokenCap: 60, minChunkTokens: 1 },
     extraMetadata: { note: "kept", sharedMemory: { status: "retracted", revision: 99, assertionKind: "observation" } },
@@ -182,6 +211,7 @@ test("trusted state travels in its own field to the origin and chunks; a free-fo
 test("lineage keys in free-form metadata are rejected before anything is written", async () => {
   for (const [key, value] of [["extracted", 1], ["extractedTo", [1]]] as const) {
     await expect(evidenceService.saveSharedMemoryInput(store, {
+      aiRecordsDecompose: false,
       content: "A memory that claims extraction lineage", source: "mcp", author: "ai-a",
       duplicateCheck: { enabled: false }, extraMetadata: { [key]: value },
     })).rejects.toMatchObject({ code: "INVALID_INPUT", message: `metadata.${key} is managed by the server` });
@@ -192,6 +222,7 @@ test("lineage keys in free-form metadata are rejected before anything is written
 test("saveTextInput refuses server-owned extraMetadata keys as a programming error", async () => {
   for (const key of SERVER_OWNED_METADATA_KEYS) {
     await expect(saveTextInput(store, {
+      aiRecordsDecompose: false,
       content: "A direct caller passing a trusted key", source: "mcp",
       duplicateCheck: { enabled: false }, extraMetadata: { [key]: null },
     })).rejects.toThrow(`extraMetadata.${key}`);
@@ -215,6 +246,94 @@ test("evidence reads omit malformed or credential-bearing historical ledger rows
   expect(JSON.stringify(omitted)).not.toContain("ghp_");
 });
 
+// ── Stage B design 5.2: a resend must carry the body its source event first delivered ──
+const autoCaptureCount = () =>
+  (db.query("SELECT COUNT(*) AS count FROM knowledge_nodes WHERE source_type = 'auto_capture'").get() as { count: number }).count;
+const nodesWithContent = (content: string) =>
+  (db.query("SELECT COUNT(*) AS count FROM knowledge_nodes WHERE content = ?").get(content) as { count: number }).count;
+const recordedBodyHash = (nodeId: number) =>
+  (db.query("SELECT json_extract(evidence_json, '$.bodyHash') AS hash FROM memory_source_events WHERE node_id = ?")
+    .get(nodeId) as { hash: string | null }).hash;
+
+describe("같은 sourceEventId 재전송의 본문 비교 (단계 B 설계 5.2)", () => {
+  test("같은 sourceEventId 같은 본문은 재생", async () => {
+    const first = await save("The fictional lighthouse keeper logs the tide at noon", { sourceEventId: "tide-event" });
+    expect(recordedBodyHash(first.originNodeId!)).toBe(contentHash("The fictional lighthouse keeper logs the tide at noon"));
+    const again = await save("The fictional lighthouse keeper logs the tide at noon", { sourceEventId: "tide-event" }, "ai-b");
+    expect(again.originNodeId).toBe(first.originNodeId);
+    expect(again.cacheHit).toBe(true);
+    expect(autoCaptureCount()).toBe(1);
+  });
+
+  test("같은 sourceEventId 다른 본문은 CONFLICT", async () => {
+    const first = await save("The fictional ferry leaves the harbor at seven", { sourceEventId: "ferry-event" });
+    const second = save("The fictional ferry now leaves the harbor at nine", { sourceEventId: "ferry-event" }, "ai-b");
+    await expect(second).rejects.toBeInstanceOf(evidenceService.SourceEventBodyMismatchError);
+    await expect(second).rejects.toMatchObject({
+      code: "CONFLICT", nodeId: first.originNodeId, sourceEventId: "ferry-event", comparedWithCurrentBody: false,
+      message: evidenceService.SOURCE_EVENT_BODY_MISMATCH_MESSAGES.differentBody,
+    });
+    // The error names the memory and the event, never the body.
+    const error = await second.then(() => { throw new Error("expected CONFLICT"); }, (e: unknown) => e as Error);
+    expect(error.message).not.toContain("nine");
+    expect(autoCaptureCount()).toBe(1);
+    expect(nodesWithContent("The fictional ferry now leaves the harbor at nine")).toBe(0);
+    expect(db.query("SELECT COUNT(*) AS count FROM memory_source_events").get()).toEqual({ count: 1 });
+    expect((await store.getNode(first.originNodeId!))!.mentionCount).toBe(0);
+  });
+
+  test("옛 기록 행(bodyHash 없음)도 원본 본문으로 비교", async () => {
+    const first = await save("The fictional bakery opens its oven at dawn", { sourceEventId: "oven-event" });
+    db.query("UPDATE memory_source_events SET evidence_json = json_remove(evidence_json, '$.bodyHash') WHERE node_id = ?")
+      .run(first.originNodeId!);
+    expect(recordedBodyHash(first.originNodeId!)).toBeNull();
+    const sameBody = await save("The fictional bakery opens its oven at dawn", { sourceEventId: "oven-event" });
+    expect(sameBody.originNodeId).toBe(first.originNodeId);
+    const different = save("The fictional bakery opens its oven at midnight", { sourceEventId: "oven-event" });
+    await expect(different).rejects.toMatchObject({
+      code: "CONFLICT", nodeId: first.originNodeId, sourceEventId: "oven-event", comparedWithCurrentBody: true,
+    });
+    const error = await different.then(() => { throw new Error("expected CONFLICT"); }, (e: unknown) => e as Error);
+    expect(error.message).toContain(evidenceService.SOURCE_EVENT_BODY_MISMATCH_MESSAGES.comparedWithCurrentBody);
+    expect(nodesWithContent("The fictional bakery opens its oven at midnight")).toBe(0);
+  });
+
+  test("기록이 끊긴 원본에 다른 본문이 오면 CONFLICT, 같은 본문이면 기록 행에 bodyHash 를 남긴다", async () => {
+    db.exec("CREATE TRIGGER fail_event BEFORE INSERT ON memory_source_events BEGIN SELECT RAISE(ABORT, 'event fixture failure'); END");
+    await expect(save("The fictional greenhouse waters its ferns on Monday", { sourceEventId: "fern-event" }))
+      .rejects.toThrow("event fixture failure");
+    db.exec("DROP TRIGGER fail_event");
+    const originId = (db.query("SELECT id FROM knowledge_nodes WHERE source_type = 'auto_capture'").get() as { id: number }).id;
+    await expect(save("The fictional greenhouse waters its ferns on Friday", { sourceEventId: "fern-event" }))
+      .rejects.toMatchObject({ code: "CONFLICT", nodeId: originId, sourceEventId: "fern-event" });
+    expect(db.query("SELECT COUNT(*) AS count FROM memory_source_events").get()).toEqual({ count: 0 });
+    const recovered = await save("The fictional greenhouse waters its ferns on Monday", { sourceEventId: "fern-event" });
+    expect(recovered.originNodeId).toBe(originId);
+    expect(recordedBodyHash(originId)).toBe(contentHash("The fictional greenhouse waters its ferns on Monday"));
+  });
+
+  test("bodyHash 가 든 기록 행도 근거 목록에서 빠지지 않는다", async () => {
+    const first = await save("The fictional museum rotates its exhibits each spring", {
+      assertionKind: "observation", sourceEventId: "museum-event", sessionRef: "session-m",
+    });
+    expect(recordedBodyHash(first.originNodeId!)).not.toBeNull();
+    const { records, omitted } = evidenceService.listMemoryEvidence(store, first.originNodeId!);
+    expect(omitted).toEqual({ malformed: 0, unsafe: 0 });
+    expect(records).toEqual([expect.objectContaining({ sourceEventId: "museum-event", producer: "ai-a", sessionRef: "session-m" })]);
+    // bodyHash is the server's resend check, not evidence shown to callers.
+    expect(records[0]).not.toHaveProperty("bodyHash");
+  });
+
+  test("같은 본문 흡수로 기록한 새 사건도 bodyHash 를 남긴다", async () => {
+    const first = await save("The fictional orchard harvests pears in autumn");
+    const absorbed = await save("The fictional orchard harvests pears in autumn", { sourceEventId: "pear-event" }, "ai-b");
+    expect(absorbed.originNodeId).toBe(first.originNodeId);
+    expect(recordedBodyHash(first.originNodeId!)).toBe(contentHash("The fictional orchard harvests pears in autumn"));
+    await expect(save("The fictional orchard harvests apples in autumn", { sourceEventId: "pear-event" }))
+      .rejects.toMatchObject({ code: "CONFLICT", nodeId: first.originNodeId });
+  });
+});
+
 // ── WP-B1-08: immediate extraction calls the LLM outside the write lock ─────────────
 // The LLM is a local Bun.serve answering in the Ollama /api/chat format after a delay; the
 // real OllamaClient calls it. Storage is real SQLite with the real bge-m3 embedder.
@@ -233,7 +352,7 @@ describe("saveSharedMemoryInput immediate extraction", () => {
       delayMs: LLM_DELAY_MS,
       content: JSON.stringify([{ content: EXTRACTED_CHILD, memoryType: "fact", importance: 0.6 }]),
     });
-    extractor = new MemoryExtractor(new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder, {
+    extractor = new MemoryExtractor(new OllamaClient({ baseUrl: llm.url, model: "test-model" }), store, embedder, { conflictScan: createTestConflictScan(store, embedder),
       duplicateSim: 0.999,
     });
   });
@@ -242,9 +361,12 @@ describe("saveSharedMemoryInput immediate extraction", () => {
   const extractorSettings = () => ({
     ...structuredClone(MEMORY_DEFAULTS.llm.extractor), enabled: true, mode: "immediate",
   }) as MemorySettings["llm"]["extractor"];
+  // MCP 저장은 기본으로 작은 모델 재분해를 건너뛴다. 이 묶음은 즉시 추출 흐름 자체를 보므로
+  // "AI 기록도 조각내기" 설정을 켠 경우(aiRecordsDecompose: true)로 저장한다.
   const saveImmediate = (content: string, evidence?: MemoryEvidenceInput, author = "ai-a") =>
     evidenceService.saveSharedMemoryInput(store, {
-      content, source: "mcp", author, duplicateCheck: { enabled: false }, extractor, extractorSettings: extractorSettings(),
+      content, source: "mcp", author, aiRecordsDecompose: true, duplicateCheck: { enabled: false },
+      extractor, extractorSettings: extractorSettings(),
     }, evidence);
   const childIds = () => (db.query("SELECT id FROM knowledge_nodes WHERE source_type = 'llm_extract' ORDER BY id")
     .all() as Array<{ id: number }>).map((row) => row.id);
@@ -273,17 +395,19 @@ describe("saveSharedMemoryInput immediate extraction", () => {
     expect(llm.requestCount()).toBe(1);
   }, 30_000);
 
-  test("a resend with the same sourceEventId makes no LLM call, even with different text", async () => {
+  test("a resend with the same sourceEventId makes no LLM call; a different text is refused with CONFLICT", async () => {
     const first = await saveImmediate(IMMEDIATE_TEXT, { sourceEventId: "resend-event" });
     expect(llm.requestCount()).toBe(1);
     const again = await saveImmediate(IMMEDIATE_TEXT, { sourceEventId: "resend-event" }, "ai-b");
-    const paraphrased = await saveImmediate(
+    const paraphrased = saveImmediate(
       "나는 아침마다 커피를 한 잔 마신다. 주말에는 북한산을 오르고 밤에는 추리소설을 읽는다.",
       { sourceEventId: "resend-event" },
     );
+    await expect(paraphrased).rejects.toBeInstanceOf(evidenceService.SourceEventBodyMismatchError);
+    await expect(paraphrased).rejects.toMatchObject({ code: "CONFLICT", nodeId: first.originNodeId, sourceEventId: "resend-event" });
     expect(llm.requestCount()).toBe(1);
     expect(again.originNodeId).toBe(first.originNodeId);
-    expect(paraphrased.originNodeId).toBe(first.originNodeId);
+    expect(originIds()).toEqual([first.originNodeId!]);
     expect(childIds()).toHaveLength(1);
   }, 30_000);
 
@@ -319,16 +443,16 @@ describe("saveSharedMemoryInput immediate extraction", () => {
 
   test("a prepared result for different text is refused instead of stored", async () => {
     const prepared = await prepareImmediateExtraction(store, {
-      content: IMMEDIATE_TEXT, source: "mcp", duplicateCheck: { enabled: false }, extractor, extractorSettings: extractorSettings(),
+      content: IMMEDIATE_TEXT, source: "mcp", aiRecordsDecompose: true, duplicateCheck: { enabled: false }, extractor, extractorSettings: extractorSettings(),
     });
     expect(prepared?.outcome.kind).toBe("extracted");
     await expect(saveTextInput(store, {
-      content: `${IMMEDIATE_TEXT} 나는 밤마다 산책을 한다.`, source: "mcp", duplicateCheck: { enabled: false },
+      content: `${IMMEDIATE_TEXT} 나는 밤마다 산책을 한다.`, source: "mcp", aiRecordsDecompose: true, duplicateCheck: { enabled: false },
       extractor, extractorSettings: extractorSettings(), preparedExtraction: prepared,
     })).rejects.toBeInstanceOf(PreparedExtractionMismatchError);
     // The same text normalized differently (NFD) is a different body too.
     await expect(saveTextInput(store, {
-      content: IMMEDIATE_TEXT.normalize("NFD"), source: "mcp", duplicateCheck: { enabled: false },
+      content: IMMEDIATE_TEXT.normalize("NFD"), source: "mcp", aiRecordsDecompose: true, duplicateCheck: { enabled: false },
       extractor, extractorSettings: extractorSettings(), preparedExtraction: prepared,
     })).rejects.toBeInstanceOf(PreparedExtractionMismatchError);
     expect(db.query("SELECT COUNT(*) AS count FROM knowledge_nodes").get()).toEqual({ count: 0 });
@@ -338,7 +462,7 @@ describe("saveSharedMemoryInput immediate extraction", () => {
   test("an existing origin skips the LLM; if it vanishes before the write, the write stops without an LLM call", async () => {
     const existing = await store.addNode({ content: IMMEDIATE_TEXT, sourceType: "auto_capture" });
     const args = {
-      content: IMMEDIATE_TEXT, source: "mcp", duplicateCheck: { enabled: false }, extractor, extractorSettings: extractorSettings(),
+      content: IMMEDIATE_TEXT, source: "mcp", aiRecordsDecompose: true, duplicateCheck: { enabled: false }, extractor, extractorSettings: extractorSettings(),
     };
     const prepared = await prepareImmediateExtraction(store, args);
     expect(prepared?.outcome.kind).toBe("existing_origin");

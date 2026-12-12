@@ -5,6 +5,7 @@
  * 없으면 칸 자체가 없고, 실제 처리 갈래(memory / entity_patch)에 맞는 문구가 실리는지 본다.
  * (tools-memory.int.test.ts 가 이미 700줄 가까워 따로 둔다.)
  */
+import { TEST_CLEANUP_SCHEDULE } from "../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -25,6 +26,11 @@ import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
 import { HASHTAG_WARNING_MESSAGES } from "../memory/hashtag-chain-messages.ts";
 import { HASHTAG_WARNINGS_MAX, hashtagWarningFields, prepareHashtagCheck } from "./hashtag-warning-fields.ts";
 import { registerMcpRoutes } from "./server.ts";
+import { WriteProjectLookupError } from "../server-internal/save-input-project.ts";
+import type { MemorySettings } from "../settings/memory-settings.ts";
+
+/** 저장·정리 경로가 읽는 설정 배선(getSettings) — 기본 설정 사본(Bx1). */
+const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
 
 let embedder: Bgem3Embedder;
 let tmpDir: string;
@@ -48,7 +54,7 @@ beforeEach(async () => {
     remoteAddrOf: () => "127.0.0.1",
     getMcpBodyLimit: () => MEMORY_DEFAULTS.security.maxTextBytes,
   }));
-  registerMcpRoutes(app, { store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler() });
+  registerMcpRoutes(app, { cleanupSchedule: TEST_CLEANUP_SCHEDULE, store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), getSettings: () => settings });
   server = Bun.serve({ port: 0, fetch: app.fetch, idleTimeout: 60 });
   client = new Client({ name: "hashtag-warnings", version: "0.0.1" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.port}/mcp`), {
@@ -161,14 +167,26 @@ test("분석이 실패하면 저장 결과는 두고 hashtagWarningsError 로 �
   expect(hashtagWarningFields(await prepareHashtagCheck(closedStore, "평범한 메모", null), "memory")).toEqual({});
 });
 
-test("실제 도구 호출: 프로젝트 조회가 실패해도 저장은 되고 응답에 hashtagWarningsError 가 실린다(spec 20.7 m4)", async () => {
-  // 프로젝트 이름 조회(findProjectByNameOrAlias)가 읽는 entities 표를 치워 사전 확인을 실제로 실패시킨다.
+// 옛 m4 시험(2026-10-21 설계 849줄, "실제 도구 호출: 프로젝트 조회가 실패해도 저장은 되고 응답에
+// hashtagWarningsError 가 실린다")은 없앴다(2026-12-08 판정 R69). 까닭: 프로젝트를 저장 전에 정하게 되면서
+// 사전 확인(prepareHashtagCheck)과 저장이 같은 predictWriteProject 를 같은 인자로 부른다. 그래서 사전 확인이
+// 실패하면 저장도 WriteProjectLookupError 로 실패하고(판정 R68), "저장은 됐는데 그 뒤 경고 계산만 실패"하는
+// 실제 지점이 남지 않는다(저장 뒤 analyzeHashtagChain 은 DB 를 보지 않는 순수 함수다). 대신 위의 닫힌 DB 함수
+// 수준 시험이 hashtagWarningsError 칸을, 아래 시험이 R68 의 "저장도 이름 붙은 오류로 실패한다"를 지킨다.
+test("실제 도구 호출: 프로젝트 조회가 실패하면 저장도 원인을 밝힌 오류로 실패하고 아무것도 남지 않는다(판정 R68)", async () => {
+  // 프로젝트 이름 조회(findProjectByNameOrAlias)가 읽는 entities 표를 치워 조회를 실제로 실패시킨다.
+  // 프로젝트는 쓰기 전에 정하므로(2026-12-08 단계 B 설계 3장) 사슬을 무시하고 저장하는 대체는 없다.
   db.run("ALTER TABLE entities RENAME TO entities_hidden_for_test");
-  const res = await call("store_memory", { content: "#프로젝트:바라, 배포 순서를 정리했다" });
-  expect(res.error).toBe(false);
-  expect(res.data.type).toBe("memory");
-  expect(typeof res.data.id).toBe("number");
-  expect(res.data.hashtagWarningsError.startsWith("Hashtag check failed: ")).toBe(true);
-  expect("hashtagWarnings" in res.data).toBe(false);
-  db.run("ALTER TABLE entities_hidden_for_test RENAME TO entities");
+  try {
+    const res = await call("store_memory", { content: "#프로젝트:바라, 배포 순서를 정리했다" });
+    expect(res.error).toBe(true);
+    expect(res.data.code).toBe("INTERNAL");
+    const cause = /no such table: entities/;
+    expect(res.data.message).toMatch(cause);
+    const expectedPrefix = new WriteProjectLookupError(null, new Error("")).message.split("원인:")[0]!;
+    expect(res.data.message).toContain(expectedPrefix);
+    expect((db.query("SELECT COUNT(*) AS n FROM knowledge_nodes").get() as { n: number }).n).toBe(0);
+  } finally {
+    db.run("ALTER TABLE entities_hidden_for_test RENAME TO entities");
+  }
 });

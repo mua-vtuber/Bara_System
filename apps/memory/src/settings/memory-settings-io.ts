@@ -20,24 +20,13 @@ import {
 import { basename, dirname, join } from "node:path";
 
 import { PASSWORD_FIELD_PATHS } from "./memory-schema";
-import { rerankerMaxPairTokensError } from "../memory/reranker-limits";
-import {
-  extractorMaxOutputTokensError,
-  extractorOutputExceedsOllamaContextError,
-} from "../memory/extractor-output-limit";
-import {
-  metadataInferMaxOutputTokensError,
-  metadataInferOutputExceedsOllamaContextError,
-} from "../memory/metadata-infer-output-limit";
-import { resolveOllamaNumCtx } from "../llm/ollama-num-ctx";
 import { validateStageAllocation } from "../memory/cleanup-deep-pass/cycle-budget";
-import { migrateLegacyKeys } from "./migrate-legacy-keys";
 import type { SecretCopy } from "./migrate-document-ocr-api";
 import { SecretStore } from "./secrets";
-import { backfillRetryDelayErrors, validateMemorySettings } from "./memory-settings-validate";
+import { validateMemorySettings } from "./memory-settings-validate";
+import { checkLoadedSettings, llmOutputLimitErrors } from "./memory-settings-check";
 import {
   cloneDefaults,
-  deepMergeWithDefaults,
   mergeShallowGroups,
   getByPath,
   setByPath,
@@ -228,79 +217,23 @@ export function getMemorySettings(path: string, secretsPath: string): MemorySett
   if (typeof parsed !== "object" || parsed === null) {
     throw new Error(`memory-settings 형식 오류: ${path} — 객체 필요`);
   }
-  const { migrated, warnings, secretCopies } = migrateLegacyKeys(
-    parsed as Record<string, unknown>,
-  );
+  // 옛 키 옮기기 → 기본값 병합 → 부팅 검사 전부(배분 합·재시도 대기·충돌 방식·쌍 길이·출력 한도). 복원 검사도 같은 함수를
+  // 부른다(memory-settings-check.ts). 검사에 걸리면 비밀 파일을 건드리기 전에 멈춘다.
+  const { merged, warnings, secretCopies } = checkLoadedSettings(parsed as Record<string, unknown>, path);
   // Phase 7 2차 Task 9 — 기존 운영 settings 안 인라인 키를 secret 파일로 자동 분리
-  // (멱등). migrateLegacyKeys 가 옛 키를 새 위치로 옮긴 *뒤* 라, PASSWORD_FIELD_PATHS
-  // 의 새 위치 자리를 본다. 옮긴 뒤 migrated 의 자리는 빈 문자열.
+  // (멱등). 옛 키를 새 위치로 옮긴 *뒤* 라, PASSWORD_FIELD_PATHS 의 새 위치 자리를 본다. 옮긴 뒤 그 자리는 빈 문자열.
   const secretWarnings = migrateInlineKeysToSecretFile(
-    migrated as Record<string, unknown>,
+    merged as unknown as Record<string, unknown>,
     secretStore,
   );
   for (const warning of [...warnings, ...secretWarnings]) {
     console.warn(`[memory-settings] ${warning}`);
-  }
-  const merged = deepMergeWithDefaults(migrated as Partial<MemorySettings>);
-  // 효율 가동 spec 4.A-5 — stageAllocation 합 1.0 강제. 각 예산 차원을 단계별로 나누는
-  // 비율이라 합이 1.0 이 아니면 배분이 어긋나 일부 단계가 조용히 굶는다. 로드 시점에
-  // loud fail 로 끊어 잘못된 배분이 운영에 흘러들지 않게 한다(silent fallback 금지).
-  const allocValidation = validateStageAllocation(
-    merged.cleanupDeepPass.budget.stageAllocation,
-  );
-  if (!allocValidation.ok) {
-    throw new Error(
-      `memory-settings 검증 실패: ${path} — ${allocValidation.error}`,
-    );
-  }
-  // 2026-10-14 backfill-retry-ledger spec 4.4 — 손으로 고친 파일도 최대 대기 < 첫 대기면 읽기에서 멈춘다(조용히 맞춰 쓰지 않음).
-  const retryDelayErrors = backfillRetryDelayErrors(merged as unknown as Record<string, unknown>);
-  if (retryDelayErrors.length > 0) {
-    throw new Error(`memory-settings 검증 실패: ${path} — ${retryDelayErrors.join("; ")}`);
-  }
-  // 2026-10-14 speed-step1 spec 3.2 — 손으로 고친 파일의 쌍 길이 한도도 읽기에서 멈춘다(조용히 고쳐 쓰지 않음).
-  const pairTokensError = rerankerMaxPairTokensError(merged.reranker.maxPairTokens);
-  if (pairTokensError !== null) {
-    throw new Error(`memory-settings 검증 실패: ${path} — ${pairTokensError}`);
-  }
-  // 2026-10-15 extractor-output-limit spec 3.2 — 손으로 고친 파일의 추출 출력 한도도 읽기에서 멈춘다(조용히 고쳐 쓰지 않음).
-  const outputLimitErrors = llmOutputLimitErrors(merged);
-  if (outputLimitErrors.length > 0) {
-    throw new Error(`memory-settings 검증 실패: ${path} — ${outputLimitErrors.join("; ")}`);
   }
   // secret 파일의 진짜 키를 settings 객체에 얹는다 — 호출처 회귀 0.
   overlaySecrets(merged, secretStore);
   // 옛 설정 옮기기가 정한 비밀 값 복사(문서 OCR spec D8) — 대상이 비었을 때만. 다음 저장 때 새 경로로 기록된다.
   applySecretCopies(merged, secretCopies);
   return merged;
-}
-
-/**
- * 추출 출력 한도(llm.extractor.maxOutputTokens)와 장소·시각 채우기 출력 한도(metadataInfer.maxOutputTokens)의
- * 범위와 Ollama 컨텍스트 창 관계를 본다 (extractor-output-limit spec 3.2·3.3 과 같은 규칙).
- * 환경 변수 OLLAMA_NUM_CTX 를 읽으므로 환경을 읽지 않는 validateMemorySettings 가 아닌 이 입출력 계층에 둔다.
- * 공급자가 ollama 가 아니면 환경 변수를 읽지 않는다. 잘못된 환경 변수는 던지지 않고 같은 검증 실패 문장에 담는다.
- */
-function llmOutputLimitErrors(settings: MemorySettings): string[] {
-  const slot = settings.llm.extractor;
-  // 장소·시각 채우기(metadataInfer)는 추출과 같은 llm.extractor 클라이언트를 타므로 같은 공급자·같은 창으로 함께 본다.
-  const inferLimit = settings.metadataInfer.maxOutputTokens;
-  const rangeErrors = [
-    extractorMaxOutputTokensError(slot.maxOutputTokens),
-    metadataInferMaxOutputTokensError(inferLimit),
-  ].filter((e): e is string => e !== null);
-  if (rangeErrors.length > 0) return rangeErrors;
-  if (slot.provider !== "ollama") return [];
-  let numCtx: number;
-  try {
-    numCtx = resolveOllamaNumCtx(undefined, process.env);
-  } catch (err) {
-    return [(err as Error).message];
-  }
-  return [
-    extractorOutputExceedsOllamaContextError(slot.maxOutputTokens, numCtx),
-    metadataInferOutputExceedsOllamaContextError(inferLimit, numCtx),
-  ].filter((e): e is string => e !== null);
 }
 
 /**

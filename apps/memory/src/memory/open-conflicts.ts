@@ -3,8 +3,9 @@
  * 원문(auto_capture 등) 계보 표시 확장 (WP-B1-10R).
  *
  * 열린 충돌: `contradicts` 엣지로 이어진 두 기억 양쪽이 모두 아직 해소되지 않은
- * (superseded 도 retracted 도 아닌 — 즉 active 또는 disputed) 상태인 관계. supersede나
- * retract로 어느 한쪽이 해소되면 그 엣지는 더 이상 열린 충돌이 아니다.
+ * (superseded 도 retracted 도 아닌 — 즉 active 또는 disputed) 상태이고 유효기간 안인 관계. supersede나
+ * retract로 어느 한쪽이 해소되거나 한쪽의 유효기간이 끝나면(또는 아직 시작 전이면) 그 엣지는 열린 충돌이
+ * 아니다(유효기간 조건은 2026-12-08 단계 C 4.5, T-c).
  *
  * WP-B1-08R Minor 2 가 드러낸 사례: 새 기억 N이 옛 기억 A·B 둘과 contradicts로 이어졌을 때
  * `supersede_memory(A -> N)`로 N을 채택하면(N active, A superseded) N-A 관계는 해소되지만
@@ -26,7 +27,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { isLineageInvalidated, readSharedMemory } from "./shared-memory-contract.ts";
+import { isCurrentSharedMemoryState, isLineageInvalidated, readSharedMemory } from "./shared-memory-contract.ts";
 
 interface ContradictsEdgeRow {
   source_id: number;
@@ -56,26 +57,50 @@ export interface OriginMarks {
   supersededClaims: Array<{ childId: number; replacementId: number }>;
 }
 
-/** 해소되지 않은 상태 — supersede·retract 어느 쪽도 거치지 않은 기억. */
-function isUnresolved(metadataJson: string): boolean {
+/**
+ * 해소되지 않은 상태 — supersede·retract 어느 쪽도 거치지 않았고(active 또는 disputed) 지금이 유효기간
+ * (validFrom <= at < validUntil) 안인 기억. 2026-12-08 단계 C 4.5(T-c): 옛 판정은 상태만 봐서 유효기간이
+ * 끝난 상대도 영원히 열린 충돌로 셌다. 기간 규칙은 isCurrentSharedMemoryState 하나를 쓴다 — 그 함수는
+ * active 만 현재로 보므로, disputed 도 기간만 같은 규칙으로 재도록 상태 칸만 active 로 바꿔 넘긴다.
+ *
+ * 열린 충돌의 한쪽인지를 가르는 판정은 이 함수 하나다 — 충돌 확인 화면 목록(open-conflict-page.ts)과 "충돌 아님"·충돌 상태
+ * 옮기기(conflict-dismiss.ts)도 이것을 부른다(작업 Cx2, 베낀 사본을 없앰). metadataJson = knowledge_nodes.metadata_json.
+ */
+export function isOpenConflictParty(metadataJson: string, at: number): boolean {
   const metadata = JSON.parse(metadataJson) as Record<string, unknown>;
-  const status = readSharedMemory(metadata).status;
-  return status !== "superseded" && status !== "retracted";
+  const state = readSharedMemory(metadata);
+  if (state.status !== "active" && state.status !== "disputed") return false;
+  return isCurrentSharedMemoryState({ ...state, status: "active" }, at);
+}
+
+/** 열린 contradicts 짝 하나 — nodeId 쪽에서 본 상대와 엣지 weight(충돌 검사가 잰 유사도). */
+export interface OpenConflictPair {
+  nodeId: number;
+  otherId: number;
+  similarity: number;
+  /** out = nodeId 가 엣지의 source(새 쪽), in = nodeId 가 target(옛 쪽). */
+  direction: "out" | "in";
+}
+
+interface ContradictsEdgeWeightRow extends ContradictsEdgeRow {
+  weight: number;
 }
 
 /**
- * 주어진 id들 각각에 대해, contradicts 엣지로 이어져 있고 아직 해소되지 않은 상대 id 목록을
- * 돌려준다. 두 배치 질의(엣지 조회 1회 + metadata 조회 1회)로 끝낸다 — id 수·상대 수와 무관하게
- * 호출당 SQL 2회.
+ * 주어진 id들 각각에 대해, contradicts 엣지로 이어져 있고 양쪽 모두 아직 해소되지 않은(isOpenConflictParty) 짝을
+ * 유사도(엣지 weight)와 함께 돌려준다. 두 배치 질의(엣지 조회 1회 + metadata 조회 1회)로 끝낸다 — id 수·상대
+ * 수와 무관하게 호출당 SQL 2회. 반환 맵에는 입력 id 마다 한 칸이 있다(열린 짝이 없으면 빈 배열).
+ * 한 칸 안은 상대 id 오름차순, 같으면 out 먼저.
  *
- * 결과에 없는 id(엣지가 없거나 이미 해소된 관계뿐)는 맵에서 생략한다(정직한 빈 상태 —
- * 호출자는 `.get(id) ?? []`로 읽는다).
+ * at — 유효기간을 잴 시각(기본 지금).
  */
-export function listOpenConflicts(
+export function listOpenConflictPairs(
   db: Database,
   ids: readonly number[],
-): Map<number, number[]> {
-  const result = new Map<number, number[]>();
+  at: Date = new Date(),
+): Map<number, OpenConflictPair[]> {
+  const result = new Map<number, OpenConflictPair[]>();
+  for (const id of ids) result.set(id, []);
   if (ids.length === 0) return result;
 
   const placeholders = ids.map(() => "?").join(", ");
@@ -83,46 +108,67 @@ export function listOpenConflicts(
   // 어느 쪽이 이번 결과에 표시되든 상대를 찾아야 하므로 source·target 양쪽을 함께 본다.
   const edgeRows = db
     .prepare(
-      `SELECT source_id, target_id FROM knowledge_edges
+      `SELECT source_id, target_id, weight FROM knowledge_edges
        WHERE relation = 'contradicts'
          AND (source_id IN (${placeholders}) OR target_id IN (${placeholders}))`,
     )
-    .all(...ids, ...ids) as ContradictsEdgeRow[];
+    .all(...ids, ...ids) as ContradictsEdgeWeightRow[];
   if (edgeRows.length === 0) return result;
 
-  const requested = new Set(ids);
-  const counterpartOf = new Map<number, Set<number>>();
+  const candidates: OpenConflictPair[] = [];
   const otherNodeIds = new Set<number>();
   for (const row of edgeRows) {
     if (row.source_id === row.target_id) continue;
-    if (requested.has(row.source_id)) {
-      addCounterpart(counterpartOf, row.source_id, row.target_id);
+    if (result.has(row.source_id)) {
+      candidates.push({ nodeId: row.source_id, otherId: row.target_id, similarity: row.weight, direction: "out" });
       otherNodeIds.add(row.target_id);
     }
-    if (requested.has(row.target_id)) {
-      addCounterpart(counterpartOf, row.target_id, row.source_id);
+    if (result.has(row.target_id)) {
+      candidates.push({ nodeId: row.target_id, otherId: row.source_id, similarity: row.weight, direction: "in" });
       otherNodeIds.add(row.source_id);
     }
   }
-  if (counterpartOf.size === 0) return result;
+  if (candidates.length === 0) return result;
 
   // 판정에 필요한 모든 노드(요청 id + 상대 id)의 metadata를 한 번에 읽는다. 요청 id 자체도
   // 상대의 상대일 수 있어(둘 다 이번 배치 안) 합쳐서 조회하면 중복 질의가 없다.
-  const allNodeIds = new Set<number>([...ids, ...otherNodeIds]);
-  const nodeIdList = [...allNodeIds];
+  const nodeIdList = [...new Set<number>([...ids, ...otherNodeIds])];
   const nodePlaceholders = nodeIdList.map(() => "?").join(", ");
   const metadataRows = db
     .prepare(`SELECT id, metadata_json FROM knowledge_nodes WHERE id IN (${nodePlaceholders})`)
     .all(...nodeIdList) as MetadataRow[];
+  const atMs = at.getTime();
   const unresolvedById = new Map<number, boolean>();
-  for (const row of metadataRows) unresolvedById.set(row.id, isUnresolved(row.metadata_json));
+  for (const row of metadataRows) unresolvedById.set(row.id, isOpenConflictParty(row.metadata_json, atMs));
 
-  for (const [id, counterparts] of counterpartOf) {
-    // 이 기억 자신이 이미 해소됐으면(예: get_memory로 조회한 superseded 기억) 그 관계는
-    // 더 이상 열린 충돌이 아니다.
-    if (unresolvedById.get(id) !== true) continue;
-    const open = [...counterparts].filter((otherId) => unresolvedById.get(otherId) === true);
-    if (open.length > 0) result.set(id, open.sort((a, b) => a - b));
+  // 이 기억 자신이 이미 해소됐으면(예: get_memory로 조회한 superseded 기억) 그 관계는
+  // 더 이상 열린 충돌이 아니다.
+  for (const pair of candidates) {
+    if (unresolvedById.get(pair.nodeId) !== true || unresolvedById.get(pair.otherId) !== true) continue;
+    result.get(pair.nodeId)!.push(pair);
+  }
+  for (const pairs of result.values()) {
+    pairs.sort((a, b) => a.otherId - b.otherId || (a.direction === b.direction ? 0 : a.direction === "out" ? -1 : 1));
+  }
+  return result;
+}
+
+/**
+ * 주어진 id들 각각에 대해, contradicts 엣지로 이어져 있고 아직 해소되지 않은 상대 id 목록을
+ * 돌려준다(listOpenConflictPairs 의 상대 id 를 겹침 없이 오름차순으로). 호출당 SQL 2회.
+ *
+ * 결과에 없는 id(엣지가 없거나 이미 해소된 관계뿐)는 맵에서 생략한다(정직한 빈 상태 —
+ * 호출자는 `.get(id) ?? []`로 읽는다).
+ */
+export function listOpenConflicts(
+  db: Database,
+  ids: readonly number[],
+  at: Date = new Date(),
+): Map<number, number[]> {
+  const result = new Map<number, number[]>();
+  for (const [id, pairs] of listOpenConflictPairs(db, ids, at)) {
+    if (pairs.length === 0) continue;
+    result.set(id, [...new Set(pairs.map((pair) => pair.otherId))].sort((a, b) => a - b));
   }
   return result;
 }
@@ -163,10 +209,12 @@ function addCounterpart(map: Map<number, Set<number>>, id: number, counterpart: 
  * supersededBy 대상의 current 여부 조회 1회.
  * 결과에 없는 원문 id(자식이 없거나 두 표시 모두 빈 원문)는 맵에서 생략한다(정직한 빈 상태 —
  * 호출자는 `.get(id) ?? { openConflicts: [], supersededClaims: [] }`로 읽는다).
+ * at — 열린 충돌의 유효기간을 잴 시각(기본 지금, listOpenConflicts 에 그대로 넘긴다).
  */
 export function listOriginMarks(
   db: Database,
   originIds: readonly number[],
+  at: Date = new Date(),
 ): Map<number, OriginMarks> {
   const result = new Map<number, OriginMarks>();
   if (originIds.length === 0) return result;
@@ -262,7 +310,7 @@ export function listOriginMarks(
   }
 
   // (a) 살아 있는 자식들의 열린 충돌을 한 번에 조회 — 자식 자신을 요청 id 로 넣는다.
-  const childOpenConflicts = listOpenConflicts(db, liveChildIds);
+  const childOpenConflicts = listOpenConflicts(db, liveChildIds, at);
 
   // (b) supersededBy 대상이 아직 current 인지 배치 조회(한 번). "아직 current"란 그
   // 대체 기억이 다시 supersede/retract 되지 않았다는 뜻 — status === 'active'|'disputed'.

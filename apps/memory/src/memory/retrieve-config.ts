@@ -18,7 +18,8 @@
  */
 
 import type { MemoryType, Polarity } from "./types.ts";
-import type { ResolvedMemoryScope } from "./shared-memory-contract.ts";
+import type { ResolvedMemoryScope, SharedMemoryStatus } from "./shared-memory-contract.ts";
+import type { InputKind } from "./input-kind.ts";
 import { detectCues, type SearchCues } from "./search-cues.ts";
 import {
   RRF_BLEND_WEIGHT,
@@ -124,15 +125,10 @@ export interface RetrieveOptions {
     /** image_vec(SigLIP) 채널 — Phase 11b T5. 미지정 시 true(운영 default ON). */
     imageVec?: boolean;
     /**
-     * 프로젝트 엔티티 검색 채널 — 1.2 T8. 프로젝트 hit → 그 프로젝트의 글 +
-     * 참여자 글을 후보로 끌어온다. 미지정 시 true(운영 default ON). false 면 호출
-     * 자체를 건너뛰어 후보 0개 → RRF 안 0 기여(sweep 격리 / 빈 배열 = 수학적 동일).
-     */
-    project?: boolean;
-    /**
-     * 사람 엔티티 검색 채널 — 1.2 T8. 사람 hit → 그 사람의 글(node_person_edges) +
-     * 참여 프로젝트 글을 후보로 끌어온다. 미지정 시 true(운영 default ON). false 면
-     * 호출 자체를 건너뛴다(project 채널과 같은 양식).
+     * 사람 엔티티 검색 채널 — 1.2 T8. 사람 hit → 그 사람의 글(node_person_edges)을
+     * 후보로 끌어온다. 미지정 시 true(운영 default ON). false 면 호출 자체를 건너뛴다.
+     * 프로젝트 통로(옛 `project` 칸)는 작업 D1d 에서 없앴다 — 프로젝트는 scope 거름과
+     * 저장 때 판정으로만 쓴다.
      */
     person?: boolean;
   };
@@ -256,6 +252,17 @@ export interface RetrieveOptions {
    */
   memoryType?: MemoryType;
   /**
+   * 단계 E(2026-12-08) — 저장 종류(inputKind) 한정. 지정하면 후보 pool 을 "원본의 inputKind 가 이
+   * 목록에 드는 원본과 그 파생물"로 줄인다(파생물은 inputKind 를 물려받지 않아 계보로 원본 값을 읽는다).
+   * 값 없는 옛 데이터는 어느 값에도 안 든다. 미지정(undefined) = 통과 Set 을 안 더해 byte 동일.
+   */
+  inputKinds?: readonly InputKind[];
+  /**
+   * 단계 E — 공유 기억 상태 한정(맞은 노드 자신의 값, 칸 없음 = active). 비활성 값을 넣으면 호출자가
+   * includeInactive 보기도 함께 넓혀야 한다(기본 보기는 비활성을 이미 뺀다). 미지정 = byte 동일.
+   */
+  statuses?: readonly SharedMemoryStatus[];
+  /**
    * 활용 단계6 T4 — 종류(KIND_CATEGORY="종류") 한정 검색 캡슐. 지정하면 RRF 합산
    * *전* 후보 pool 을 그 종류로 분류된 글로 줄인다. retriever 가
    * store.getNodeIdsByConceptName(kind)(T3b 가 addClassificationTag 로 심은 종류
@@ -282,6 +289,13 @@ export interface RetrieveOptions {
    * 값에 매칭되는 글 0개 → 후보 0개 → 빈 결과(에러 아님 / "그 칸값 글 없음").
    */
   fieldFilters?: Array<{ key: string; value: string }>;
+  /**
+   * 이 검색의 기준 시각(D2 / 판정 R90). 최근성·유효 중요도를 이 시각으로 계산한다.
+   * 검색 한 번 안의 모든 후보는 같은 기준 시각을 쓴다. 미지정이면 검색을 시작할 때
+   * 실제 시각을 한 번 읽는다(운영 동작). 시험이 같은 검색을 두 번 돌려 점수를 비교할 때
+   * 고정값을 넣는다.
+   */
+  now?: Date;
   /**
    * T5 sweep 전용 튜닝 오버라이드. 미지정 = search-tuning.ts 모듈 상수(운영 default).
    * RetrieveTuning 참조.
@@ -317,8 +331,8 @@ export interface ResolvedRetrieveConfig {
   effectivePrecisionWeight: number;
   /**
    * 재언급 1회당 검색 점수 가산량(P3 G3-d). options.mentionBoostPerCount(settings
-   * 경유) 미지정이면 MENTION_BOOST_PER_COUNT 모듈 default. retrieve() 가 이 값을
-   * assembleNodeScore 로 넘긴다.
+   * 경유) 미지정이면 MENTION_BOOST_PER_COUNT 모듈 default. retrieve-rank.ts 가 이 값을
+   * 점수 입력의 mentionBoostPerCount 로 담아 assembleFinalScore 로 넘긴다.
    */
   effectiveMentionBoostPerCount: number;
   effectivePrecisionMode: PrecisionStrengthMode;
@@ -329,7 +343,7 @@ export interface ResolvedRetrieveConfig {
   effectiveImageVecBaseline: number;
   imageVecK: number;
   /**
-   * 정규화된 채널 마스크 — `?? true` 정규화를 여기서 끝내 7칸 전부 확정 boolean.
+   * 정규화된 채널 마스크 — `?? true` 정규화를 여기서 끝내 6칸 전부 확정 boolean.
    * retrieve() 안에서 mask.X 를 바로 읽는다(maskImageVec 같은 별도 const 불필요).
    */
   mask: {
@@ -338,7 +352,6 @@ export interface ResolvedRetrieveConfig {
     graph: boolean;
     concept: boolean;
     imageVec: boolean;
-    project: boolean;
     person: boolean;
   };
 }
@@ -469,10 +482,9 @@ export function resolveRetrieveConfig(
     graph: true,
     concept: true,
     imageVec: true,
-    project: true,
     person: true,
   };
-  // imageVec / project / person 칸이 옛 mask 객체(11a·1.2 이전 호출자)에는
+  // imageVec / person 칸이 옛 mask 객체(11a·1.2 이전 호출자)에는
   // undefined 일 수 있다 — 미지정 = true 정합(운영 default ON / 자연 degrade).
   // sweep 에서만 false 로 한 채널을 끈다.
   const mask = {
@@ -481,7 +493,6 @@ export function resolveRetrieveConfig(
     graph: rawMask.graph,
     concept: rawMask.concept,
     imageVec: rawMask.imageVec ?? true,
-    project: rawMask.project ?? true,
     person: rawMask.person ?? true,
   };
   const imageVecK = options.imageVecK ?? DEFAULT_IMAGE_VEC_K;

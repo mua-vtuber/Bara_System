@@ -5,6 +5,7 @@
  * 사람 관계 existing_only 정책, 문자열 이름 관계값 거부를 확인한다.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import {
   afterEach,
   beforeAll,
@@ -41,6 +42,7 @@ beforeEach(() => {
   store = new SqliteMemoryStore(db, embedder);
   app = new Hono({ strict: false });
   registerEntityLensRoutes(app, {
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store,
     retriever: undefined as unknown as MemoryApiDeps["retriever"],
     assembler: undefined as unknown as MemoryApiDeps["assembler"],

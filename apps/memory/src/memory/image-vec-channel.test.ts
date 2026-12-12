@@ -90,7 +90,6 @@ describe("collectImageVecChannel", () => {
         graph: true,
         concept: true,
         imageVec: true,
-        project: true,
         person: true,
       },
     } as ResolvedRetrieveConfig;

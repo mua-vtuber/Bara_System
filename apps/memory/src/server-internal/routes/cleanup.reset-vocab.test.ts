@@ -46,6 +46,7 @@ import { startAutoCleanupTrigger } from "../../memory/auto-cleanup-trigger.ts";
 import { MemoryExtractor } from "../../memory/extractor.ts";
 import { OllamaClient } from "../../llm/ollama-client.ts";
 import { registerMemoriesFromTextRoutes } from "./memories-from-text.ts";
+import { createTestConflictScan } from "../../test-utils/conflict-scan-queue.ts";
 
 const typeNames = (): string[] => placementTypeNames();
 
@@ -220,7 +221,7 @@ describe("POST /admin/reset-memory — 백그라운드 작업 진행 중", () =>
       await gate;
       return Response.json({ model: "fixture", message: { role: "assistant", content: "[]" }, done: true });
     } });
-    const extractor = new MemoryExtractor(new OllamaClient({ baseUrl: `http://127.0.0.1:${server.port}`, model: "fixture" }), store, embedder);
+    const extractor = new MemoryExtractor(new OllamaClient({ baseUrl: `http://127.0.0.1:${server.port}`, model: "fixture" }), store, embedder, { conflictScan: createTestConflictScan(store, embedder) });
     const app = new Hono();
     const deps = { store, extractor } as unknown as MemoryApiDeps;
     registerCleanupRoutes(app, deps);

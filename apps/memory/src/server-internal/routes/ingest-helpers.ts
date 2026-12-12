@@ -51,6 +51,11 @@ export interface IngestRequestBody {
    * 갈래 모두 그 메시지의 출처 행을 남겨 메시지 삭제가 노드를 찾는다. 모양은 parseSourceMessage 가 검사한다.
    */
   sourceMessage?: unknown;
+  /**
+   * 2026-12-08 단계 B 설계 5.3 — 비슷한 기억이 있는 걸 알고도 따로 남긴다는 명시 선택(POST /memories 의 force 와
+   * 같은 뜻). 글 갈래의 유사 중복 검사만 건너뛴다. 불리언이 아니면 400.
+   */
+  force?: unknown;
 }
 
 /**
@@ -83,6 +88,8 @@ export interface IngestParsedInput {
   attachToNodeId: number | null;
   /** 검사를 통과한 sourceMessage(플랫폼 정규화·id trim). 요청에 없으면 null. */
   sourceMessage: InputSourceMessage | null;
+  /** body.force === true. 글 갈래가 유사 중복 검사를 건너뛸지 정한다(단계 B 설계 5.3). */
+  force: boolean;
 }
 
 // ── sourceMessage 검사 (WP-B1-20U 설계 17.8) ─────────────────────────────────

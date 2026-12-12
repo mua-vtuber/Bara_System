@@ -37,8 +37,8 @@ import type { SetPlaceResult } from "./place-provenance-flow.ts";
 import type { Person, PersonRelation } from "./types.ts";
 import type { ExtractedItem } from "./extractor.ts";
 import {
-  SELF_REFERENCE_PERSON_NAMES,
   normalizePersonNameForPolicy,
+  personBlockSetOf,
   type ExtractionFieldLocks,
 } from "./extraction-context.ts";
 
@@ -146,7 +146,7 @@ export async function applyExtractedMetadata(
   // 이미 있으면 source-conflict 로 거부돼 wrote=false — 덮어쓰기 0·정직하게 남긴다
   // (빈 값 위장·silent 아님).
   const place = item.place?.trim();
-  if (place && !locks?.place && isLikelyExplicitPlaceMention(item.content, place)) {
+  if (place && !locks?.place && isExplicitPlaceMention(item.content, place)) {
     try {
       const res = await store.setPlace(nodeId, place, "system");
       result.placeApplied = res.wrote;
@@ -167,7 +167,7 @@ export async function applyExtractedMetadata(
   }
 
   // ── 2. 언급된 사람 → 기존 사람 정확 매칭일 때만 mentions 엣지 ─────────────
-  const blockedPersons = personBlockSet(args);
+  const blockedPersons = personBlockSetOf(args);
   if (!locks?.person) {
     for (const rawName of item.person ?? []) {
       const name = typeof rawName === "string" ? rawName.trim() : "";
@@ -203,28 +203,25 @@ export async function applyExtractedMetadata(
   }
 
   // ── 3. 이벤트 날짜 → 정규식 1단 ISO 환산 → event_at ────────────────────────
-  // 본문 포함 가드: 모델이 준 eventDateText 는 그 문자열이 content 에 *실제로
-  // 포함돼 있을 때만* 신뢰한다. 작은 추출 모델이 시간어 없는 글에도 "오늘 날짜"
-  // 를 토막으로 지어내거나(환각) 이미 ISO 로 환산해 넣는 일이 잦은데, 그런 토막은
-  // content 에 없으므로 버리고 content 전체를 정규식 1단으로 훑는다(본문에 진짜
-  // 날짜 "2026년 5월 12일" 이 있으면 잡고, 지어낸 토막은 형식 무관 걸러진다).
+  // 모델이 준 날짜 토막(eventDateText)이 있고 그 문자열이 content 에 *실제로 들어 있을 때만*
+  // 그 토막을 now 기준으로 환산한다(2026-12-08 단계 B 설계 4.2 5번). 토막이 없거나 본문에 없는
+  // 토막(작은 모델이 지어내거나 ISO 로 바꿔 쓴 것)이면 날짜를 채우지 않는다 — 본문 전체를 훑어
+  // 아무 날짜나 잡으면 그 문장의 사건과 무관한 날짜가 사건 날짜가 되기 때문이다. 놓친 날짜는
+  // 정리 AI(entity_register 단계)가 문맥으로 채운다.
   // 가장 구체적인 표현이 연도 없는 "5월 12일"·"5/12" 이면 저장한 해를 연도로 지어내지
-  // 않고 비워 둔다 — 정리 AI(entity_register 단계)가 문맥으로 연도를 정해 채운다
-  // (docs/decisions/2026-10-16-yearless-date-cleanup-spec.md 3.1).
+  // 않고 비워 둔다(docs/decisions/2026-10-16-yearless-date-cleanup-spec.md 3.1).
   // null 은 "닫힌 날짜 없음" 정직한 결과라 setEventAt 호출 안 함(빈 값 위조 아님).
   const rawFragment = item.eventDateText?.trim();
-  const trustFragment = !!rawFragment && item.content.includes(rawFragment);
-  const dateSrc = trustFragment ? rawFragment! : item.content;
-  if (dateSrc && !locks?.eventDate) {
+  if (rawFragment && item.content.includes(rawFragment) && !locks?.eventDate) {
     try {
-      const iso = extractIngestEventDate(dateSrc, now);
+      const iso = extractIngestEventDate(rawFragment, now);
       if (iso !== null) {
         await store.setEventAt(nodeId, iso, "system");
         result.eventAtApplied = iso;
       }
     } catch (err) {
       console.warn(
-        `[metadata-apply] event_at 적용 실패 nodeId=${nodeId} src=${JSON.stringify(dateSrc.slice(0, 80))}: ${errMessage(err)}`,
+        `[metadata-apply] event_at 적용 실패 nodeId=${nodeId} src=${JSON.stringify(rawFragment.slice(0, 80))}: ${errMessage(err)}`,
       );
     }
   }
@@ -232,22 +229,33 @@ export async function applyExtractedMetadata(
   return result;
 }
 
-function personBlockSet(args: ApplyMetadataArgs): Set<string> {
-  const blocked = new Set<string>();
-  for (const name of SELF_REFERENCE_PERSON_NAMES) {
-    blocked.add(normalizePersonNameForPolicy(name));
-  }
-  for (const name of args.blockedPersonNames ?? []) {
-    blocked.add(normalizePersonNameForPolicy(name));
-  }
-  for (const name of args.explicitPersonNames ?? []) {
-    blocked.add(normalizePersonNameForPolicy(name));
-  }
-  blocked.delete("");
-  return blocked;
-}
+/**
+ * 장소 바로 뒤에 오면 장소로 보는 말. "에"·"로"·"으로" 는 여기 없다 — "회의에 늦었다"처럼
+ * 장소가 아닌 말에도 붙으므로, 그 뒤에 이동·머묾 말(PLACE_ARRIVAL_VERB_STEMS)이 올 때만 본다.
+ */
+export const PLACE_MARKERS_AFTER: readonly string[] = ["에서", "근처", "주변", "쪽"];
 
-function isLikelyExplicitPlaceMention(content: string, place: string): boolean {
+/** 장소 뒤 "에/로/으로" 다음에 오면 장소로 보는 이동·머묾 말 앞부분. */
+export const PLACE_ARRIVAL_VERB_STEMS: readonly string[] = [
+  "갔", "가서", "가기", "가려", "왔", "와서", "오기", "도착", "들렀", "들러", "머물", "묵", "살",
+];
+
+/**
+ * "에/로/으로" 갈래의 조사. 긴 것부터 본다 — "으로" 를 "로" 보다 먼저 봐야 "부산으로" 가
+ * "부산" + "으로" 로 읽힌다.
+ */
+const PLACE_ARRIVAL_PARTICLES: readonly string[] = ["으로", "에", "로"];
+
+/**
+ * 본문이 place 를 장소로 분명히 말하는가(2026-12-08 단계 B 설계 4.2·4.3). 본문에서 place 가
+ * 나오는 자리마다 다음 셋 중 하나면 참이다.
+ *   1. 바로 뒤가 PLACE_MARKERS_AFTER 중 하나("카페에서").
+ *   2. 바로 뒤가 "에/로/으로" 이고 그다음 말의 앞부분이 PLACE_ARRIVAL_VERB_STEMS 중 하나("부산에 갔다").
+ *      그다음 말 앞부분만 보므로 "부산으로 이사해 살았다"는 거짓이다.
+ *   3. 바로 앞이 "장소:"·"위치:" 같은 이름표("장소: 서울").
+ * 잘못 채우는 것보다 비우는 쪽을 고른 규칙이라 진짜 장소를 놓치는 경우가 있다.
+ */
+export function isExplicitPlaceMention(content: string, place: string): boolean {
   const normalizedContent = normalizeInlineText(content);
   const normalizedPlace = normalizeInlineText(place);
   if (!normalizedContent || !normalizedPlace) return false;
@@ -255,7 +263,7 @@ function isLikelyExplicitPlaceMention(content: string, place: string): boolean {
   for (const index of findAllIndexes(normalizedContent, normalizedPlace)) {
     const after = normalizedContent.slice(index + normalizedPlace.length);
     const before = normalizedContent.slice(0, index);
-    if (hasLocationMarkerAfter(after) || hasLocationLabelBefore(before)) {
+    if (hasPlaceMarkerAfter(after) || hasLocationLabelBefore(before)) {
       return true;
     }
   }
@@ -278,11 +286,13 @@ function findAllIndexes(haystack: string, needle: string): number[] {
   return indexes;
 }
 
-function hasLocationMarkerAfter(afterPlace: string): boolean {
+function hasPlaceMarkerAfter(afterPlace: string): boolean {
   const text = afterPlace.trimStart();
-  return /^(에서|에(?!게)|으로|로|까지|부터|근처|주변|앞|뒤|안|밖|내|쪽)(?:\b|[\s,.)]|[가-힣])/.test(
-    text,
-  );
+  if (PLACE_MARKERS_AFTER.some((marker) => text.startsWith(marker))) return true;
+  const particle = PLACE_ARRIVAL_PARTICLES.find((candidate) => text.startsWith(candidate));
+  if (particle === undefined) return false;
+  const nextWord = text.slice(particle.length).trimStart();
+  return PLACE_ARRIVAL_VERB_STEMS.some((stem) => nextWord.startsWith(stem));
 }
 
 function hasLocationLabelBefore(beforePlace: string): boolean {

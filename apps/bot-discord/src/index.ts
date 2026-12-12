@@ -64,6 +64,10 @@ import {
   handleProposalButton,
   sendProposalNotification,
 } from "./proposal-notify.ts";
+import {
+  BACKUP_FAILED_EVENT_TYPE,
+  sendBackupFailedNotification,
+} from "./backup-failed-notify.ts";
 import { logMessageEditSync, syncEditedDiscordMessage } from "./message-sync.ts";
 import { logMessageDeleteSync } from "./asset-cleanup-log.ts";
 import { pollScheduleReminders } from "./schedule-reminders.ts";
@@ -392,6 +396,25 @@ function registerDiscordEventHandlers(
       memoryApiUrl: config.memoryApiUrl,
       sseReconnectDelayMs: config.sseReconnectDelayMs,
       onEvent: async (event) => {
+        if (event.type === BACKUP_FAILED_EVENT_TYPE) {
+          // 백업 실패는 알리지 못하면 주인이 모르고 지나가므로 owner 가 없으면 경고로 드러낸다.
+          if (!ownerUser) {
+            console.warn(
+              `${tag()} [backup-failed-notify] backup_failed 를 받았지만 owner DM 대상을 못 가져와 알리지 못했다`,
+            );
+            return;
+          }
+          await sendBackupFailedNotification(
+            {
+              ownerUser,
+              onError: (e) =>
+                console.error(`${tag()} [backup-failed-notify] ${e.name}: ${e.message}`),
+              log: (m) => console.log(`${tag()} [backup-failed-notify] ${m}`),
+            },
+            event.data,
+          );
+          return;
+        }
         if (event.type !== "cleanup_proposals_ready") return;
         if (!ownerUser) return;
         await sendProposalNotification({

@@ -64,6 +64,13 @@ import {
   detectEntityRegisterStageDryRun,
   type EntityRegisterStageConfig,
 } from "./entity-register/stage-runner.ts";
+import {
+  runConflictResolveStage,
+  runDuplicateMergeStage,
+  detectConflictMergeDryRun,
+  type ConflictMergeCycleSink,
+  type ConflictMergeStageConfig,
+} from "./conflict-merge-cycle.ts";
 import type { CleanupRunContext } from "../../scheduler.ts";
 import type { RegexL0Extractor } from "../regex-l0/extractor.ts";
 import type { SqliteMemoryStore } from "../../db/store.ts";
@@ -138,6 +145,15 @@ export interface RunCycleDeps {
   lensDraftStage: LensDraftStageConfig;
   /** 항목·일정 자동 등록 단계 설정(settings.cleanupDeepPass.entityRegister). */
   entityRegisterStage: EntityRegisterStageConfig;
+  /** 충돌 정리 단계 설정(settings.cleanupDeepPass.conflictResolve). */
+  conflictResolveStage: ConflictMergeStageConfig;
+  /** 중복 합치기 단계 설정(settings.cleanupDeepPass.duplicateMerge). */
+  duplicateMergeStage: ConflictMergeStageConfig;
+  /**
+   * 충돌 정리·중복 합치기의 제안 넣기 묶음(server-internal 이 만들어 부팅 배선이 넘긴다 — 판정 R98 필수 칸).
+   * 외부 제출과 같은 검사·"제안 + 원장 한 트랜잭션" 함수를 쓴다.
+   */
+  conflictMergeSink: ConflictMergeCycleSink;
   /** 관계 엣지 자동 반영 게이트(settings.cleanupDeepPass.relationDiscovery.autoApply). */
   relationAutoApply: boolean;
   /** 각 단계 자기 게이트 결과(index.ts 가 부팅 시점 계산해 넘긴다). */
@@ -146,6 +162,8 @@ export interface RunCycleDeps {
   personLinkStageOn: boolean;
   lensDraftStageOn: boolean;
   entityRegisterStageOn: boolean;
+  conflictResolveStageOn: boolean;
+  duplicateMergeStageOn: boolean;
   /** 로그 prefix(테스트 주입). 기본 "[memory-api]". */
   logPrefix?: string;
   /** 현재 시각(테스트 주입). 기본 Date.now. */
@@ -182,6 +200,7 @@ function toAggregates(
     ...(r.batchesSplit !== undefined ? { batchesSplit: r.batchesSplit } : {}),
     ...(r.memosResentAlone !== undefined ? { memosResentAlone: r.memosResentAlone } : {}),
     ...(r.failureReasons !== undefined ? { failureReasons: r.failureReasons } : {}),
+    ...(r.conflictJudgeOff !== undefined ? { conflictJudgeOff: r.conflictJudgeOff } : {}),
   }));
   return {
     stageAggregates,
@@ -194,6 +213,64 @@ function toAggregates(
     reachedDimensions,
     durationMs,
   };
+}
+
+/**
+ * "전부 실패" 판정에 드는 단계 — 실패가 있거나 성공(completed·completedNoop)이 있는 단계.
+ * 처리는 했지만 실패도 성공도 없는 단계(404·409 로 다른 처리가 먼저 끝낸 "이미 처리됨"만 있는 단계)는
+ * 실패한 단계가 아니므로 판정과 원인 문장에서 뺀다(판정 R111 Jx2-2).
+ */
+export function allFailedJudgedStages(records: readonly StageCycleRecord[]): StageCycleRecord[] {
+  return records.filter((r) => r.failures > 0 || r.completed + r.completedNoop > 0);
+}
+
+/**
+ * 단계 기록 전체가 "하나도 성공하지 못한 실패"인지 판정한다(설계 단계 F 8.3).
+ * 판정에 드는 단계(allFailedJudgedStages)가 하나 이상이고, 그 단계 전부 completed + completedNoop 이 0 이면
+ * true(그 단계들은 실패가 있어서 들어왔으므로 실패 합은 0 보다 크다). 대상이 없어 아무것도 안 한 회차(기록 없음·
+ * 전부 0)와 이미 처리됨만 있는 회차는 정상 완료이므로 false.
+ */
+export function isRunAllFailed(records: readonly StageCycleRecord[]): boolean {
+  const judged = allFailedJudgedStages(records);
+  if (judged.length === 0) return false;
+  return judged.every((r) => r.completed + r.completedNoop === 0);
+}
+
+/** 정기 전체 실행이 전부 실패했을 때만 원인 문장에 붙는 안내. */
+const ALL_FAILED_RETRY_NOTE = "다음 자정에 다시 시도한다.";
+
+/**
+ * 모든 단계가 실패한 회차의 run 기록 원인 문장(단계 이름 나열).
+ * "다음 자정에 다시 시도한다"는 정기(scheduled) 전체 실행에서만 사실이다 — failed 회차는 정기 실행
+ * 기준점에 안 세므로 다음 자정 tick 이 같은 전체 정리를 다시 돌린다. 수동 실행·메모 저장 직후 회차는
+ * 스스로 되풀이되지 않으므로 이 말을 붙이지 않는다.
+ */
+function allFailedStopReason(
+  records: readonly StageCycleRecord[],
+  retriedAtNextMidnight: boolean,
+): string {
+  const names = allFailedJudgedStages(records)
+    .map((r) => r.stage)
+    .join(", ");
+  const base = `처리를 시도한 모든 단계(${names})가 하나도 성공하지 못해 완료로 남기지 않음.`;
+  return retriedAtNextMidnight ? `${base} ${ALL_FAILED_RETRY_NOTE}` : base;
+}
+
+/**
+ * 이 run 이 정기(scheduled) 전체 실행인가 — run 원장 행의 trigger 가 scheduled 이고 단계·메모 제한이
+ * 없는 회차. 정기 실행 기준점(lastFullRunStartedAt)이 "전체 실행"을 정하는 규칙과 같은 옵션 키를 본다.
+ */
+function isScheduledFullRun(
+  ledger: CleanupRunsLedger,
+  runId: string,
+  ctx: CleanupRunContext | undefined,
+): boolean {
+  if (ctx?.stages !== undefined || ctx?.nodeIds !== undefined) return false;
+  const row = ledger.getRun(runId);
+  if (row === null) {
+    throw new Error(`cleanup run 원장에 runId=${runId} 행이 없음 — 정기 실행 여부를 판정할 수 없음`);
+  }
+  return row.trigger === "scheduled" && row.options.stages == null && row.options.nodeIds == null;
 }
 
 /**
@@ -255,6 +332,23 @@ async function detectDryRunStages(
       stageVersion: cleanupStageLlmLimitsOf("lens_draft").stageVersion,
     });
     out.push({ stage: "lensDraft", ...l });
+  }
+  // 충돌 정리·중복 합치기(설계 6.2) — 기존 다섯 뒤.
+  for (const [stage, on, config] of [
+    ["conflictResolve", deps.conflictResolveStageOn, deps.conflictResolveStage],
+    ["duplicateMerge", deps.duplicateMergeStageOn, deps.duplicateMergeStage],
+  ] as const) {
+    if (!on || !stageIncluded(stage, stagesFilter)) continue;
+    out.push({
+      stage,
+      ...(await detectConflictMergeDryRun({
+        stage,
+        store: deps.store,
+        sink: deps.conflictMergeSink,
+        config,
+        perCallInputCap: deps.budgetConfig.maxEstimatedInputTokensPerCall,
+      })),
+    });
   }
   return out;
 }
@@ -470,6 +564,32 @@ export function createRunCycle(
           terminal: 0,
         });
       }
+      // 단계 5·6 — 충돌 정리·중복 합치기(2026-12-08 단계 F 설계 6.2). 제안만 넣는다 — 적용은 대시보드 승인뿐.
+      const conflictMergeArgs = {
+        store: deps.store,
+        eventBus: deps.eventBus,
+        sink: deps.conflictMergeSink,
+        maxAttemptsPerTarget: deps.reliability.maxAttemptsPerTarget,
+        perCallInputCap: budgetConfig.maxEstimatedInputTokensPerCall,
+      };
+      if (deps.conflictResolveStageOn && stageIncluded("conflictResolve", stagesFilter)) {
+        stageRecords.push(
+          await runConflictResolveStage({
+            ...conflictMergeArgs,
+            executor: makeStageExecutor("conflictResolve"),
+            config: deps.conflictResolveStage,
+          }),
+        );
+      }
+      if (deps.duplicateMergeStageOn && stageIncluded("duplicateMerge", stagesFilter)) {
+        stageRecords.push(
+          await runDuplicateMergeStage({
+            ...conflictMergeArgs,
+            executor: makeStageExecutor("duplicateMerge"),
+            config: deps.duplicateMergeStage,
+          }),
+        );
+      }
     } catch (e) {
       // 설정 결함(400/401/403)은 사이클 통째 중단 — 대상별 실패로 위장하지 않고 loud.
       if (e instanceof CleanupConfigError) {
@@ -519,19 +639,31 @@ export function createRunCycle(
       }),
     );
 
-    // 취소 여부 판정 — cancel 라우트가 이미 status 를 cancelled 로 바꿨으면 그대로 존중
-    // (완료로 덮지 않는다). 아니면 completed 확정.
+    // 상태 판정 — 취소가 먼저(cancel 라우트가 이미 cancelled 로 바꿨으면 완료·실패로 덮지 않는다).
+    // 취소가 아니고 처리를 시도한 모든 단계가 하나도 성공하지 못했으면 failed 로 남겨, 정기
+    // 실행 기준점(lastFullRunStartedAt 는 failed 를 세지 않는다)이 밀리지 않고 다음 자정에 재시도된다.
     if (recordRun) {
-      const status = ctx?.cancelSignal?.aborted ? "cancelled" : "completed";
+      const cancelled = ctx?.cancelSignal?.aborted === true;
+      const allFailed = !cancelled && isRunAllFailed(stageRecords);
+      const status = cancelled ? "cancelled" : allFailed ? "failed" : "completed";
+      const aggregates = toAggregates(
+        stageRecords,
+        usage,
+        budget.reachedDimensions(),
+        durationMs,
+      );
       deps.ledger.finishRun({
         runId,
         status,
-        aggregates: toAggregates(
-          stageRecords,
-          usage,
-          budget.reachedDimensions(),
-          durationMs,
-        ),
+        aggregates: allFailed
+          ? {
+              ...aggregates,
+              stopReason: allFailedStopReason(
+                stageRecords,
+                isScheduledFullRun(deps.ledger, runId, ctx),
+              ),
+            }
+          : aggregates,
       });
     }
   };

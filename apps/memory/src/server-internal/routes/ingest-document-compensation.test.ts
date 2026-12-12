@@ -14,6 +14,7 @@
  * ingestDocument 를 돌린 뒤 던지는 단계로 만든다). mock 0.
  */
 
+import { TEST_CLEANUP_SCHEDULE } from "../../test-utils/cleanup-schedule.ts";
 import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
@@ -81,6 +82,7 @@ async function makeHarness(opts: { remover?: boolean } = {}): Promise<Harness> {
   else await ensureAssetFolderPairing(store, assetStore);
   const settings = structuredClone(MEMORY_DEFAULTS) as unknown as MemorySettings;
   const app = buildMemoryApi({
+    cleanupSchedule: TEST_CLEANUP_SCHEDULE,
     store, retriever: new HybridRetriever(store, embedder), assembler: new ContextAssembler(), assetStore,
     getSettings: () => settings,
   });

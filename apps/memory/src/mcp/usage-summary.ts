@@ -12,6 +12,23 @@ export interface McpUsageRow {
   name: string;
   outcome: UsageOutcome;
   calls: number;
+  /** v54 에서 더한 칸 — 옛 줄은 전부 0(재지 않음). */
+  timed_calls: number;
+  duration_ms_sum: number;
+  duration_ms_max: number;
+  result_measured_calls: number;
+  result_rows_sum: number;
+  empty_result_calls: number;
+}
+
+/** 도구 하나의 질 지표. 분모가 0 이면 null — 재지 않은 줄을 0 으로 채우지 않는다. */
+export interface McpToolQuality {
+  timedCalls: number;
+  avgDurationMs: number | null;
+  maxDurationMs: number | null;
+  resultMeasuredCalls: number;
+  avgResultRows: number | null;
+  emptyResultShare: number | null;
 }
 
 export interface McpClientUsageSummary {
@@ -31,6 +48,8 @@ export interface McpClientUsageSummary {
   guidePerHandshake: number | null;
   /** 분류 맵에 없는 도구 이름(어느 분류에도 세지 않았다). */
   uncategorized: string[];
+  /** 도구 이름별 걸린 시간·결과 건수·빈 결과 비율(도구 호출 줄만, ok·error 합쳐 시간, 결과 건수는 잰 호출만). */
+  quality: Record<string, McpToolQuality>;
 }
 
 function ratio(numerator: number, denominator: number): number | null {
@@ -48,6 +67,7 @@ interface Accumulator {
   calls: Record<ToolUsageCategory, number>;
   errors: number;
   uncategorized: Set<string>;
+  quality: Map<string, { timed: number; sum: number; max: number; measured: number; rows: number; empty: number }>;
 }
 
 export function summarizeMcpUsage(
@@ -58,7 +78,7 @@ export function summarizeMcpUsage(
   for (const row of rows) {
     let acc = byClient.get(row.client);
     if (acc === undefined) {
-      acc = { days: new Set(), recallDays: new Set(), handshakes: 0, calls: emptyCalls(), errors: 0, uncategorized: new Set() };
+      acc = { days: new Set(), recallDays: new Set(), handshakes: 0, calls: emptyCalls(), errors: 0, uncategorized: new Set(), quality: new Map() };
       byClient.set(row.client, acc);
     }
     acc.days.add(row.day);
@@ -67,6 +87,14 @@ export function summarizeMcpUsage(
       continue;
     }
     if (row.outcome === "error") acc.errors += row.calls;
+    const q = acc.quality.get(row.name) ?? { timed: 0, sum: 0, max: 0, measured: 0, rows: 0, empty: 0 };
+    q.timed += row.timed_calls;
+    q.sum += row.duration_ms_sum;
+    q.max = Math.max(q.max, row.duration_ms_max);
+    q.measured += row.result_measured_calls;
+    q.rows += row.result_rows_sum;
+    q.empty += row.empty_result_calls;
+    acc.quality.set(row.name, q);
     const category = categories[row.name];
     if (category === undefined) {
       acc.uncategorized.add(row.name);
@@ -88,5 +116,13 @@ export function summarizeMcpUsage(
       recallPerHandshake: ratio(acc.calls.recall, acc.handshakes),
       guidePerHandshake: ratio(acc.calls.guide, acc.handshakes),
       uncategorized: [...acc.uncategorized].sort(),
+      quality: Object.fromEntries([...acc.quality.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, q]) => [name, {
+        timedCalls: q.timed,
+        avgDurationMs: ratio(q.sum, q.timed),
+        maxDurationMs: q.timed === 0 ? null : q.max,
+        resultMeasuredCalls: q.measured,
+        avgResultRows: ratio(q.rows, q.measured),
+        emptyResultShare: ratio(q.empty, q.measured),
+      }])),
     }));
 }
