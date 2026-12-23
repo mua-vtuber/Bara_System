@@ -277,17 +277,26 @@ fn duplicate_requires_its_duplicate_field_and_other_kinds_are_refused_one() {
     let duplicate = parsed.duplicate.as_ref().unwrap();
     assert_eq!(duplicate.existing_id, 7);
     assert!((duplicate.similarity - 0.9871).abs() < f64::EPSILON);
-    assert_eq!(duplicate.excerpt, "가상 등대 마을의 수요 장터는 오후 네 시에 열린다.");
+    assert_eq!(
+        duplicate.excerpt,
+        "가상 등대 마을의 수요 장터는 오후 네 시에 열린다."
+    );
     assert!(matches!(parsed.kind, Kind::Duplicate));
     assert_eq!(duration(Kind::Duplicate), duration(Kind::Error));
 
     let mut missing = valid.clone();
     missing.as_object_mut().unwrap().remove("duplicate");
-    assert!(parse_feedback(missing).is_err(), "duplicate without its field");
+    assert!(
+        parse_feedback(missing).is_err(),
+        "duplicate without its field"
+    );
 
     let mut question = valid.clone();
     question["mode"] = json!("question");
-    assert!(parse_feedback(question).is_err(), "duplicate from a question");
+    assert!(
+        parse_feedback(question).is_err(),
+        "duplicate from a question"
+    );
 
     for (field, value) in [
         ("existingId", json!(0)),
@@ -309,7 +318,10 @@ fn duplicate_requires_its_duplicate_field_and_other_kinds_are_refused_one() {
     ] {
         let mut value = json!({"id":"a_1","kind":kind,"mode":mode,"summary":"x","detail":"x"});
         value["duplicate"] = info.clone();
-        assert!(parse_feedback(value).is_err(), "{kind}/{mode} with duplicate");
+        assert!(
+            parse_feedback(value).is_err(),
+            "{kind}/{mode} with duplicate"
+        );
     }
     let mut answer = json!({"id":"a_1","kind":"answer","mode":"question","summary":"x","detail":"x","answerOutcome":"found"});
     answer["duplicate"] = info;
@@ -318,8 +330,14 @@ fn duplicate_requires_its_duplicate_field_and_other_kinds_are_refused_one() {
 
 #[test]
 fn duplicate_excerpt_is_masked_like_other_content() {
-    let parsed = parse_feedback(json!({"id":"d_1","kind":"duplicate","mode":"input","summary":"x","detail":"x",
-        "duplicate":{"existingId":3,"similarity":0.95,"excerpt":"연결 메모 Bearer abcdef"}}))
+    let parsed = parse_feedback(
+        json!({"id":"d_1","kind":"duplicate","mode":"input","summary":"x","detail":"x",
+        "duplicate":{"existingId":3,"similarity":0.95,"excerpt":"연결 메모 Bearer abcdef"}}),
+    )
     .unwrap();
-    assert!(parsed.duplicate.unwrap().excerpt.contains("[인증정보 생략]"));
+    assert!(parsed
+        .duplicate
+        .unwrap()
+        .excerpt
+        .contains("[인증정보 생략]"));
 }
