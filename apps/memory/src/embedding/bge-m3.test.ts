@@ -172,18 +172,14 @@ describe("Bgem3Embedder — batch", () => {
   );
 
   test(
-    "batch result is semantically equivalent to individual embed() (cosine > 0.98)",
+    "batch result is identical to individual embed() even when lengths differ",
     async () => {
-      // q8 quantization + batch padding/attention masking introduces small
-      // numerical drift vs single-text inference. 0.98 is the empirical floor
-      // for the current bge-m3 q8 path.
-      const texts = ["고양이는 잠을 잔다", "The cat is sleeping", "오늘 비가 온다"];
+      // 한 묶음으로 추론하면 짧은 글이 가장 긴 글 길이로 늘어나 q8 벡터가 한 건씩 만든 것과 달라진다.
+      const texts = ["고양이는 잠을 잔다", "The cat is sleeping. ".repeat(60), "오늘 비가 온다"];
       const batch = await embedder.embedBatch(texts);
-      const individual = await Promise.all(texts.map(t => embedder.embed(t)));
 
       for (let i = 0; i < texts.length; i++) {
-        const sim = cosineNorm(batch[i]!, individual[i]!);
-        expect(sim).toBeGreaterThan(0.98);
+        expect(batch[i]).toEqual(await embedder.embed(texts[i]!));
       }
     },
     EMBED_TIMEOUT_MS,

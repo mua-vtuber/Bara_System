@@ -68,8 +68,9 @@ export interface Embedder {
   embed(text: string): Promise<Float32Array>;
 
   /**
-   * Embeds many texts in one model invocation. Returns vectors in the same
-   * order as the input. Empty input returns an empty array.
+   * Embeds many texts. Returns vectors in the same order as the input, each
+   * identical to what `embed()` returns for that text. Empty input returns an
+   * empty array.
    */
   embedBatch(texts: string[]): Promise<Float32Array[]>;
 }

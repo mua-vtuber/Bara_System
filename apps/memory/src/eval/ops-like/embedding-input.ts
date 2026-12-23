@@ -11,10 +11,10 @@
  *
  * 갈래(constants.ts EMBEDDING_INPUT_MODES):
  * - recomputedFull: 모든 기억을 본문 전체(사슬 포함, H3 이전 규칙)로 — 옛 DB 를 흉내 낸다.
- * - recomputedStripped: 모든 기억을 지금 규칙(nodeEmbeddingText)으로 한 건씩 — 저장 경로(묶음 임베딩)와 계산 방식만 다른 대조군.
+ * - recomputedStripped: 모든 기억을 지금 규칙(nodeEmbeddingText)으로 한 건씩 — 저장 경로와 같은 글을 다시 계산한 대조군.
  * - recomputedMixed: 두 규칙의 글이 다른 기억을 번호 순으로 하나씩 번갈아 옛 규칙·지금 규칙으로 — 다시 임베딩 수리 전의
  *   옛 벡터와 새 벡터가 섞인 DB. 두 규칙의 글이 같은 기억은 지금 규칙(같은 글)이다.
- * 계산은 모두 한 건씩(embed) 한다 — 묶음 임베딩은 채움 때문에 벡터가 조금 달라진다(store-steps.ts 주석).
+ * 계산은 모두 한 건씩(embed) 한다.
  */
 
 import type { Database } from "bun:sqlite";

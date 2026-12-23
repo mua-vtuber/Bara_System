@@ -94,20 +94,15 @@ export class Bgem3Embedder implements Embedder {
     return new Float32Array(output.data as Float32Array);
   }
 
+  /**
+   * 글마다 따로 추론한다. 한 묶음으로 모델에 넣으면 모든 글이 가장 긴 글 길이로 늘어나고 어텐션 표가 글 수 × 길이² 로
+   * 커져, 긴 원문과 짧은 조각을 함께 저장할 때 메모리 할당이 실패한다(2026-12-23 장애: 표 하나에 약 37GB).
+   * 벡터도 함께 묶인 글에 따라 달라진다. 따로 추론하면 둘 다 없고 청크 길이의 글은 묶음보다 빠르다.
+   */
   async embedBatch(texts: string[]): Promise<Float32Array[]> {
-    if (texts.length === 0) return [];
-    const pipe = this.requirePipe();
-    const fitted: string[] = [];
-    for (const t of texts) fitted.push(await this.fitToModelInput(pipe, t));
-    const output = await pipe(fitted, { pooling: "cls", normalize: true });
-    const flat = output.data as Float32Array;
-    const dim = this.dimension;
-
-    const result: Float32Array[] = new Array(texts.length);
-    for (let i = 0; i < texts.length; i++) {
-      result[i] = flat.slice(i * dim, (i + 1) * dim);
-    }
-    return result;
+    const vectors: Float32Array[] = [];
+    for (const text of texts) vectors.push(await this.embed(text));
+    return vectors;
   }
 
   /**

@@ -151,8 +151,7 @@ export async function rebuildPortableIndexes(db: Database, assetDir: string, man
             const batch = group.inputs.slice(start, start + 8);
             let vectors: Float32Array[];
             if (group.kind === 'text' && group.table === 'person_vec') {
-                // Match PersonRepository's single-input inference as well as its trim/fallback
-                // recipe; q8 padding across differently sized batch inputs changes the output.
+                // Match PersonRepository's single-input inference as well as its trim/fallback recipe.
                 vectors = [];
                 for (const row of batch) {
                     check();

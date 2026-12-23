@@ -88,7 +88,6 @@ describe("저장 경로는 태그·분류 사슬을 뗀 본문으로 벡터를 �
   test("묶음 저장도 같은 규칙이다", async () => {
     const contents = [chained("메모: 씨앗 상자는 베란다 왼쪽 선반에 둔다."), "택배 상자 세 개 분리수거"];
     const results = await store.addNodesBatch(contents.map((content) => ({ content })));
-    // 묶음 저장은 묶음 임베딩(채움 때문에 한 건씩과 조금 다르다)이므로 같은 글 묶음을 묶음으로 임베딩한 벡터와 견준다.
     const expected = await embedder.embedBatch(contents.map(nodeEmbeddingText));
     for (const [index, { id }] of results.entries()) {
       expect(embeddingTextColumn(id)).toBe(storedEmbeddingTextOf(contents[index]!));

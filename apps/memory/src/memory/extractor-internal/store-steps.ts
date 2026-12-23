@@ -193,9 +193,8 @@ export async function planExtractionStore(
   options: PlanExtractionStoreOptions,
 ): Promise<ExtractionStorePlan> {
   const { now, items, rawResponse } = prepared;
-  // 항목마다 따로 임베딩한다(embedBatch 아님). 묶어 보내면 길이를 맞추는 채움(padding) 때문에 벡터가 따로 만든 것과
-  // 소수 셋째 자리에서 달라져, 따로 임베딩해 저장된 같은 본문 노드와의 유사도가 1 아래로 내려가 높은 흡수 임계(0.999)를
-  // 놓친다(나누기 전 동작과 어긋난다 — memories-edit.independent-save 시험으로 확인).
+  // 항목마다 따로 추론한 벡터여야 한다 — 따로 임베딩해 저장된 같은 본문 노드와의 유사도가 1 아래로 내려가면 높은 흡수
+  // 임계(0.999)를 놓친다(memories-edit.independent-save 시험으로 확인). embedBatch 도 글마다 따로 추론한다(bge-m3.ts).
   const vectors: Float32Array[] = [];
   // 저장 벡터와 같은 규칙의 글(태그를 뗀 본문, 단계 H3 node-embedding-text.ts)로 만든다 — 흡수 비교 상대도 그 규칙이다.
   for (const item of items) vectors.push(await ctx.embedder.embed(nodeEmbeddingText(item.content)));

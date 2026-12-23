@@ -29,6 +29,16 @@ import {
  *           precision 0.341880 -> 0.350427, F1 0.494017 -> 0.502564
  * 옛 수치는 공개할 수 없는 글로 잰 값이라 이후 비교 기준은 새 수치다.
  *
+ * 2026-12-23 재동결 (성능 개선 아님) — `Bgem3Embedder.embedBatch` 가 여러 글을 한 텐서로
+ * 묶지 않고 하나씩 임베딩하도록 바꿨다(긴 글이 섞이면 메모리가 폭증해 저장이 실패하던
+ * 문제 수정). 묶음 임베딩은 짧은 글을 긴 글 길이로 채워 q8 벡터가 조금 달라지는데, 이
+ * harness 는 코퍼스를 묶음으로 적재해 그 벡터로 기준을 쟀다. 이제 단건 저장과 같은
+ * 벡터로 잰다. 코퍼스·문항·검색 코드는 그대로다:
+ *   Q1~Q10 full-rrf nDCG 0.941392 -> 0.943454 (Q5 상승), recall 1.0·MRR 0.95 동일
+ *   넓은 창 nDCG 0.958386 -> 0.958307, MRR·MAP 0.945513 -> 0.945299
+ *           (EX8 정답 4위 -> 5위로 하락, EX23 상승), 나머지 3지표 동일
+ *   좁은 창 6지표 전부 동일
+ *
  * 창을 둘 다 재는 이유 — 넓은 창(상한 20, 기존 flat harness 관례 정합)에서는
  * recall 이 1.0000 천장에 붙는다. 코퍼스 90줄에 20건을 돌려주니 정답이 1위든
  * 15위든 똑같이 충족으로 세어져서, 순위가 나빠져도 수치가 안 움직인다.
@@ -44,12 +54,12 @@ const EXT_BASELINE_TOLERANCE = 1e-6;
 
 /** 넓은 창(상한 20) — 기존 flat harness 와 동일 조건. */
 const EXT_BASELINE_WIDE = {
-  avgNdcg: 0.958386,
+  avgNdcg: 0.958307,
   avgRecall: 1.0,
-  avgMrr: 0.945513,
+  avgMrr: 0.945299,
   avgPrecision: 0.055128,
   avgF1: 0.103925,
-  avgMap: 0.945513,
+  avgMap: 0.945299,
 } as const;
 
 /** 좁은 창(상한 3) — 천장에 안 붙는 회귀 감지용 계측기. */
@@ -92,14 +102,14 @@ describe("검색 평가 harness — 실 SQLite + bge-m3 기준선", () => {
 
   test("동결분 Q1~Q10 수치 불변 — 확장이 기존 기준선을 안 흔든다", async () => {
     // 확장분은 별도 코퍼스·별도 문항 셋이므로 기존 harness 출력은 그대로여야 한다.
-    // 2026-10-13 재측정(코퍼스 개인정보 교체, 위 파일 머리 주석): avgNdcg 0.941392 / recall 1.0 / mrr 0.95.
+    // 2026-12-23 재측정(하나씩 임베딩으로 변경, 위 파일 머리 주석): avgNdcg 0.943454 / recall 1.0 / mrr 0.95.
     const snap = await runHarness(embedder, {
       variants: { "full-rrf": SWEEP_VARIANTS["full-rrf"]! },
     });
     const full = snap.variants.find((v) => v.variant === "full-rrf")!;
     expect(snap.corpusLines).toBe(112);
     expect(full.perQuery.length).toBe(10);
-    expect(full.avgNdcg).toBeCloseTo(0.941392, 5);
+    expect(full.avgNdcg).toBeCloseTo(0.943454, 5);
     expect(full.avgRecall).toBeCloseTo(1.0, 5);
     expect(full.avgMrr).toBeCloseTo(0.95, 5);
   }, 600_000);

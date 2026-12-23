@@ -268,7 +268,7 @@ async function prepareUnit(deps: DerivedRebuildDeps, unit: DerivedRebuildUnit): 
   if (!unit.clearOnly && unit.kind !== "chunk" && deps.regexFragments !== null) {
     const specs = deps.regexFragments(origin);
     const contents = specs.map((spec) => toNfc(spec.args.content));
-    // 저장 통로(addNode)처럼 조각마다 따로 임베딩한다 — 묶음 임베딩은 채움 때문에 벡터가 조금 달라진다(store-steps.ts).
+    // 저장 통로(addNode)처럼 조각마다 따로 임베딩한다.
     const vectors: Float32Array[] = [];
     for (const content of contents) vectors.push(await store.embedder.embed(nodeEmbeddingText(content)));
     requireDimension(store, unit.unitId, vectors);
