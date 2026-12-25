@@ -9,7 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Bgem3Embedder } from "../../embedding/bge-m3.ts";
@@ -20,6 +20,7 @@ import { SynonymUserRepo } from "../../memory/synonyms/synonym-user-repo.ts";
 import { openMemoryDatabase } from "../migrations.ts";
 import { EntityTypeRegistryDb } from "./entity-type-registry-db.ts";
 import { StatsRepository } from "./stats-repository.ts";
+import { removeTempDir } from "../../test-utils/remove-temp-dir.ts";
 
 const DIM = 1024;
 
@@ -35,7 +36,7 @@ beforeEach(() => {
 
 afterEach(() => {
   db.close();
-  rmSync(dir, { recursive: true, force: true });
+  removeTempDir(dir);
 });
 
 function count(table: string): number {

@@ -14,7 +14,7 @@
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -46,6 +46,7 @@ import type { MemoryApiDeps } from "../types.ts";
 import { registerClassifyVocabRoutes } from "./classify-vocab.ts";
 import { registerEntityTypesRoutes } from "./entity-types.ts";
 import { registerRelationVocabRoutes } from "./relation-vocab.ts";
+import { removeTempDir } from "../../test-utils/remove-temp-dir.ts";
 
 let dir: string;
 let db: Database;
@@ -115,7 +116,7 @@ afterEach(() => {
   clearConceptVocabularyOverrides();
   resetClassifierCache();
   db.close();
-  rmSync(dir, { recursive: true, force: true });
+  removeTempDir(dir);
 });
 
 describe("DELETE /api/entity-types/:typeName — 의존 데이터가 있으면 409", () => {

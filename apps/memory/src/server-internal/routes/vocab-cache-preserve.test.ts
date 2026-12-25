@@ -13,7 +13,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -43,6 +43,7 @@ import { RelationNameUserRepo } from "../../memory/relation-vocab/relation-name-
 import type { MemoryApiDeps } from "../types.ts";
 import { registerEntityTypesRoutes } from "./entity-types.ts";
 import { registerRelationVocabRoutes } from "./relation-vocab.ts";
+import { removeTempDir } from "../../test-utils/remove-temp-dir.ts";
 
 let dir: string;
 let db: Database;
@@ -120,7 +121,7 @@ afterEach(() => {
   clearConceptVocabularyOverrides();
   resetClassifierCache();
   db.close();
-  rmSync(dir, { recursive: true, force: true });
+  removeTempDir(dir);
 });
 
 describe("종류 CRUD 라우트 — 사용자 분류 어휘 보존", () => {

@@ -9,6 +9,7 @@ import type { ImageEmbedder } from "./types";
 import { decodeToRgba, resizeRgbaExact } from "../memory/image-preserve/decode";
 import { extractFirstFramePng } from "../memory/image-preserve/gif-firstframe";
 import { SIGLIP2_REVISION } from "./model-revisions";
+import { onnxSessionOptions } from "./onnx-session-options";
 
 /**
  * SigLIP 2 base-256 (`onnx-community/siglip2-base-patch16-256-ONNX`) 이미지
@@ -132,6 +133,7 @@ export class Siglip2Embedder implements ImageEmbedder {
       this.model = await SiglipVisionModel.from_pretrained(this.modelId, {
         dtype: SIGLIP2_DTYPE,
         revision: SIGLIP2_REVISION,
+        session_options: onnxSessionOptions(),
         progress_callback: this.progressCallback,
       });
 

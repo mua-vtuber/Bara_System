@@ -14,6 +14,7 @@
     "resolveJsonModule": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
+    "incremental": true,
     "baseUrl": ".",
 
     // Best practices

@@ -38,6 +38,7 @@ import {
 } from "@huggingface/transformers";
 import type { RetrievalResult } from "./retriever.ts";
 import { RERANKER_REVISION } from "../embedding/model-revisions";
+import { onnxSessionOptions } from "../embedding/onnx-session-options";
 import type { MemorySettings } from "../settings/memory-settings-types.ts";
 import {
   pairTokensExceedModelReason,
@@ -303,6 +304,7 @@ export class Reranker {
     return await AutoModelForSequenceClassification.from_pretrained(this.model, {
       dtype: this.dtype,
       revision: this.pinnedRevision,
+      session_options: onnxSessionOptions(),
       progress_callback: progressCallback,
     });
   }

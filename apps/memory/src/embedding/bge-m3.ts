@@ -8,6 +8,7 @@ import type { Embedder } from "./types";
 import { truncateToEmbedBudget } from "../memory/token-counter";
 import type { EmbedderModel } from "./model-id";
 import { BGE_M3_REVISION } from "./model-revisions";
+import { onnxSessionOptions } from "./onnx-session-options";
 
 /**
  * bge-m3는 q8 ONNX만 사용한다. fp32는 메모리 사용량이 크고 운영 선택지로 남기면
@@ -76,6 +77,7 @@ export class Bgem3Embedder implements Embedder {
       this.pipe = (await pipeline("feature-extraction", this.modelId, {
         dtype: this.dtype,
         revision: BGE_M3_REVISION,
+        session_options: onnxSessionOptions(),
         progress_callback: progressCallback,
       })) as FeatureExtractionPipeline;
     } catch (err) {

@@ -2,7 +2,7 @@
   "compilerOptions": {
     "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"], "types": ["bun"],
-    "strict": true, "noEmit": true, "skipLibCheck": true,
+    "strict": true, "noEmit": true, "incremental": true, "skipLibCheck": true,
     "allowImportingTsExtensions": true, "verbatimModuleSyntax": true
   },
   "include": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"]

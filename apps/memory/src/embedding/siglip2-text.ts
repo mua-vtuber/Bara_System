@@ -26,6 +26,7 @@ import {
   type ProgressCallback,
 } from "@huggingface/transformers";
 import { SIGLIP2_REVISION } from "./model-revisions";
+import { onnxSessionOptions } from "./onnx-session-options";
 
 export const SIGLIP2_TEXT_MODEL_ID =
   "onnx-community/siglip2-base-patch16-256-ONNX";
@@ -71,6 +72,7 @@ async function loadTextModel(progressCallback?: ProgressCallback): Promise<Model
   return await SiglipTextModel.from_pretrained(SIGLIP2_TEXT_MODEL_ID, {
     dtype: SIGLIP2_TEXT_DTYPE,
     revision: SIGLIP2_REVISION,
+    session_options: onnxSessionOptions(),
     progress_callback: progressCallback,
   });
 }
