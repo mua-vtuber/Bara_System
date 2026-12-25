@@ -524,7 +524,7 @@ export interface MemorySettings {
     /**
      * T16(결정 D-A) — 유사-중복 저장 차단. 이미 있는 기억과 임계 이상 닮은
      * 글은 저장을 막고 기존 기억 id·발췌를 실어 회신한다(호출자가 갱신 /
-     * force 재시도를 선택). threshold 음수 = 모델 연동 sentinel(bge-m3 0.89),
+     * force 재시도를 선택). threshold 음수 = 모델 연동 sentinel(bge-m3 0.89, 긴 글 0.97),
      * 0..1 명시 = 사용자 오버라이드 — search 그룹 임계와 같은 규칙.
      */
     duplicateCheck: {

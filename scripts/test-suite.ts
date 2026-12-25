@@ -119,7 +119,12 @@ async function runBunFiles(
   ]);
 }
 
+/** 실패가 있어도 남은 테스트를 끝까지 돌리게 하는 인자. 메모리 러너에는 넘기고 bun test 에는 넘기지 않는다. */
+const KEEP_GOING_ARG = "--keep-going";
+
 const { suite, rest } = parseSuite(Bun.argv.slice(2));
+const keepGoing = rest.includes(KEEP_GOING_ARG);
+const bunTestArgs = rest.filter((arg) => arg !== KEEP_GOING_ARG);
 const setupTests = await collectTests("apps/setup/**/*.test.ts");
 const botTests = await collectTests("apps/bot-discord/**/*.test.ts");
 const { defaultTests: botDefaultTests, heavyTests: botHeavyTests } =
@@ -142,7 +147,7 @@ if (suite === "list") {
 }
 
 const code = await runMemorySuite(suite, rest);
-if (code !== 0) process.exit(code);
+if (code !== 0 && !keepGoing) process.exit(code);
 
 const selectedBotTests =
   suite === "default"
@@ -160,6 +165,6 @@ const nonMemoryCode = await runBunFiles(
   suite,
   suite === "heavy" ? "bot-heavy" : "non-memory",
   nonMemoryTests,
-  rest,
+  bunTestArgs,
 );
-process.exit(nonMemoryCode);
+process.exit(code !== 0 ? code : nonMemoryCode);

@@ -12,6 +12,7 @@ import {
   RERANKER_RESULT_FLOORS,
   rerankerResultFloorOf,
   resultFloorParamsOf,
+  storeDuplicateThresholdForText,
   storeDuplicateThresholdOf,
   vectorBaselineOf,
 } from "./factory";
@@ -80,6 +81,20 @@ describe("storeDuplicateThresholdOf", () => {
     expect(storeDuplicateThresholdOf("bge-m3")).not.toBe(
       conflictThresholdsOf("bge-m3").dedupSim,
     );
+  });
+});
+
+describe("storeDuplicateThresholdForText", () => {
+  test("한 번에 추론하는 짧은 글은 기본 임계, 구간으로 나눠 추론하는 긴 글은 더 높은 임계를 쓴다", () => {
+    expect(storeDuplicateThresholdForText("bge-m3", "렌즈를 닦고 날짜를 적었다.")).toBe(0.89);
+    expect(storeDuplicateThresholdForText("bge-m3", "렌즈를 닦고 날짜를 적었다. ".repeat(300))).toBe(0.97);
+  });
+
+  test("unknown model throws (no silent fallback)", () => {
+    expect(() =>
+      // @ts-expect-error intentional invalid value for runtime guard.
+      storeDuplicateThresholdForText("nonexistent-model", "글"),
+    ).toThrow(/Unknown embedding model/);
   });
 });
 

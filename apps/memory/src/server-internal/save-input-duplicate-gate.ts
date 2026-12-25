@@ -14,8 +14,10 @@ import {
 } from "./write-guard/duplicate-check.ts";
 import {
   DEFAULT_EMBEDDER_MODEL,
-  storeDuplicateThresholdOf,
+  storeDuplicateThresholdForText,
 } from "../embedding/factory.ts";
+import { toNfc } from "../memory/nfc.ts";
+import { nodeEmbeddingText } from "../memory/node-embedding-text.ts";
 import type { SaveTextInputArgs } from "./save-input-types.ts";
 
 /** 관문 결과 — 흡수할 원본이 있으면 그 번호, 없으면 저장이 재사용할 임베딩(관문이 계산했으면). */
@@ -38,7 +40,8 @@ export interface DuplicateGateResult {
  *     넘는다(그쪽은 안전 문제라 협상 대상이 아니다).
  *   - settings 로 꺼짐 — checkDuplicateBeforeStore 안에서 임베딩 계산 전에 판정.
  * 짧은 글·긴 글 모두 검사한다(설계 3.5). 긴 글은 원본 전체 글의 임베딩으로 비교한다 — 첫 청크와 비교하면
- * 앞부분만 같은 다른 문서를 잡는다. 이 임베딩은 원본 INSERT 가 그대로 쓰므로 추가 임베딩이 없다.
+ * 앞부분만 같은 다른 문서를 잡는다. 구간으로 나눠 추론하는 긴 글은 벡터가 구간 평균이라 더 높은 임계를 쓴다
+ * (storeDuplicateThresholdForText). 이 임베딩은 원본 INSERT 가 그대로 쓰므로 추가 임베딩이 없다.
  *
  * precomputedEmbedding 은 같은 본문으로 잠금 밖 준비가 이미 계산한 임베딩이다. 잠금 안 재검사는 그 사이
  * 들어온 닮은 기억을 잡으려고 KNN 만 다시 하고 임베딩은 다시 계산하지 않는다.
@@ -62,7 +65,7 @@ export async function runDuplicateGate(
     // 방식과 같은 양식(DEFAULT_EMBEDDER_MODEL 기준). Embedder 인터페이스는 모델
     // 식별자를 노출하지 않으므로 factory 의 운영 default 모델로 조회한다.
     resolveDuplicateThreshold(
-      storeDuplicateThresholdOf(DEFAULT_EMBEDDER_MODEL),
+      storeDuplicateThresholdForText(DEFAULT_EMBEDDER_MODEL, nodeEmbeddingText(toNfc(args.content))),
       args.duplicateCheck?.threshold,
     ),
     // 위 흡수 확인과 **같은 묶음**을 넘긴다 — 한쪽만 다른 범위를 보면

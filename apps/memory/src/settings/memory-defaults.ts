@@ -398,7 +398,7 @@ export const MEMORY_DEFAULTS = {
   // 한 번 저장되면 청크·추출 자식·수정 이력까지 퍼져 되돌리기 어려운 사고라 기본이
   // 열려 있어야 하고, 끄는 것은 사용자의 명시적 선택이어야 한다.
   // T16(결정 D-A) — 유사-중복 차단도 default ON. threshold -1 = 모델 연동
-  // sentinel(storeDuplicateThresholdOf, bge-m3 0.89 실측). 사용자가 0..1 로
+  // sentinel(storeDuplicateThresholdForText, bge-m3 0.89·긴 글 0.97 실측). 사용자가 0..1 로
   // 명시하면 그 값이 이긴다 — search 그룹 임계들과 같은 sentinel 규칙.
   writeGuard: {
     secretRejection: true,

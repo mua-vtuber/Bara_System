@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { serviceError } from "../errors.ts";
 import { availableLoopbackPort } from "./net.ts";
-import { assertSoleListener, assertTunnelListener, isSoleOwner, listeningOwners, parseSsOwners, parseWindowsOwners,
+import { assertSoleListener, assertTunnelListener, isSoleOwner, listeningOwners, parseSsOwners,
   waitForSoleListener, waitForTunnelListener, type OwnershipFailures } from "./port-owner.ts";
+import { ownersInTable, TABLE_LAYOUTS } from "./windows-listeners.ts";
 
 const windowsOnly = test.skipIf(process.platform !== "win32");
 
@@ -47,10 +48,6 @@ test("sole ownership means exactly one listening process", () => {
 });
 
 test("listener lookups accept only complete, well-formed output", () => {
-  expect([...parseWindowsOwners("4120\r\n4120\r\n5000\r\nEND\r\n")]).toEqual([4120, 5000]);
-  expect(parseWindowsOwners("END\r\n").size).toBe(0);
-  expect(thrown(() => parseWindowsOwners("4120\r\n"))).toMatchObject({ code: "PORT_OWNER_UNKNOWN" });
-  expect(thrown(() => parseWindowsOwners("Access is denied.\r\nEND\r\n"))).toMatchObject({ code: "PORT_OWNER_UNKNOWN" });
   const ss = "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n" +
     "LISTEN 0      128        127.0.0.1:41001      0.0.0.0:*     users:((\"ssh\",pid=321,fd=4))\n" +
     "LISTEN 0      511             [::]:41001         [::]:*     users:((\"node\",pid=77,fd=20),(\"node\",pid=78,fd=20))\n";
@@ -59,6 +56,45 @@ test("listener lookups accept only complete, well-formed output", () => {
   // Another user's socket without privileges shows no process: ownership is unknown, not absent.
   expect(thrown(() => parseSsOwners("LISTEN 0 128 0.0.0.0:41001 0.0.0.0:*\n"))).toMatchObject({ code: "PORT_OWNER_UNKNOWN" });
 });
+
+test("a Windows listener table is read by port, and one cut short is unknown instead of empty", () => {
+  for (const layout of Object.values(TABLE_LAYOUTS)) {
+    const table = new Uint8Array(4 + 3 * layout.rowBytes);
+    const view = new DataView(table.buffer);
+    view.setUint32(0, 3, true);
+    [[41001, 4120], [41002, 77], [41001, 5000]].forEach(([port, pid], row) => {
+      view.setUint16(4 + row * layout.rowBytes + layout.portOffset, port!, false);
+      view.setUint32(4 + row * layout.rowBytes + layout.pidOffset, pid!, true);
+    });
+    expect(ownersInTable(table, layout, 41001)).toEqual([4120, 5000]);
+    expect(ownersInTable(table, layout, 41003)).toEqual([]);
+    expect(thrown(() => ownersInTable(table.subarray(0, table.byteLength - 1), layout, 41001))).toMatchObject({ code: "PORT_OWNER_UNKNOWN" });
+  }
+});
+
+windowsOnly("the in-process table agrees with Windows' own CIM query for every listening port", async () => {
+  const query = "Get-CimInstance -Namespace 'ROOT/StandardCimv2' -ClassName 'MSFT_NetTCPConnection' -Filter 'State = 2' | " +
+    "ForEach-Object { \"$($_.LocalPort) $($_.OwningProcess)\" }";
+  const server = Bun.serve({ hostname: "::1", port: 0, fetch: () => new Response("ok") });
+  try {
+    const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    const expected = new Map<number, Set<number>>();
+    for (const line of (await new Response(child.stdout).text()).split(/\r?\n/).filter(Boolean)) {
+      const [port, pid] = line.split(" ").map(Number) as [number, number];
+      expected.set(port, (expected.get(port) ?? new Set()).add(pid));
+    }
+    expect([...expected.get(server.port!)!]).toEqual([process.pid]);
+    // Other programs open and close ports meanwhile, so only ports both answers know are compared.
+    let compared = 0;
+    for (const [port, pids] of expected) {
+      const owners = await listeningOwners(port, new AbortController().signal);
+      if (owners.size === 0) continue;
+      expect({ port, pids: [...owners].sort() }).toEqual({ port, pids: [...pids].sort() });
+      compared++;
+    }
+    expect(compared).toBeGreaterThan(expected.size / 2);
+  } finally { await server.stop(true); }
+}, 30_000);
 
 windowsOnly("the OS listener table names this process as the only owner of its real Bun.serve port", async () => {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
@@ -72,34 +108,23 @@ windowsOnly("the OS listener table names this process as the only owner of its r
   expect((await listeningOwners(port, signal)).size).toBe(0);
 }, 30_000);
 
-windowsOnly("a lookup does not block the event loop: a 10 ms timer and an HTTP request run while it is pending", async () => {
+windowsOnly("a lookup is short enough to run inside a request, and many in a row stay correct", async () => {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("served") });
+  const signal = new AbortController().signal;
   try {
+    const lookups = 200;
     const started = performance.now();
-    let timerAt = -1;
-    setTimeout(() => { timerAt = performance.now() - started; }, 10);
-    let settled = false;
-    const lookup = listeningOwners(server.port!, new AbortController().signal).finally(() => { settled = true; });
-    expect(await (await fetch(`http://127.0.0.1:${server.port}/`)).text()).toBe("served");
-    // A blocking lookup would already have finished before this line and before the timer.
-    expect(settled).toBe(false);
-    const owners = await lookup;
-    const lookupMs = performance.now() - started;
-    expect(timerAt).toBeGreaterThanOrEqual(0);
-    expect(timerAt).toBeLessThan(lookupMs);
-    expect([...owners]).toEqual([process.pid]);
+    for (let i = 0; i < lookups; i++) expect([...await listeningOwners(server.port!, signal)]).toEqual([process.pid]);
+    // The call is synchronous, so its length is how long other requests wait.
+    expect((performance.now() - started) / lookups).toBeLessThan(50);
   } finally { await server.stop(true); }
 }, 30_000);
 
-windowsOnly("cancelling a pending lookup rejects it with the abort instead of an owner set", async () => {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+test("a cancelled lookup rejects with the abort instead of an owner set", async () => {
   const controller = new AbortController();
-  try {
-    const lookup = listeningOwners(server.port!, controller.signal);
-    setTimeout(() => controller.abort(), 50);
-    expect(await rejection(lookup)).toMatchObject({ name: "AbortError" });
-  } finally { await server.stop(true); }
-}, 30_000);
+  controller.abort();
+  expect(await rejection(listeningOwners(41001, controller.signal))).toMatchObject({ name: "AbortError" });
+});
 
 windowsOnly("a second process listening on the same port fails the sole-owner check for any child", async () => {
   const child = Bun.spawn([process.execPath, "-e",

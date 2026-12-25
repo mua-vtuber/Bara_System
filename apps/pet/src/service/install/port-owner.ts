@@ -1,27 +1,16 @@
-import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
-import { join } from "node:path";
 import { messages } from "../../ui/messages.ts";
 import { serviceError } from "../errors.ts";
 import { tunnelPort } from "../validation.ts";
 import { LISTENER_PROBE_TIMEOUT_MS, PORT_OWNER_LOOKUP_TIMEOUT_MS, TUNNEL_OWNER_TIMEOUT_MS } from "./limits.ts";
-import { isRunning, runCaptured, windowsSystemRoot } from "./process.ts";
+import { isRunning, runCaptured } from "./process.ts";
+import { windowsListeningOwners } from "./windows-listeners.ts";
 
 /** Pause between listener checks while a started child has not bound its port yet. */
 const LISTENER_POLL_MS = 150;
-/** Last line of the Windows lookup. Proves the query ran to the end instead of stopping early. */
-const LOOKUP_END = "END";
 
 function assertPort(port: number): void {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError(`Invalid TCP port: ${port}`);
-}
-
-/** Windows lookup output: one owning process id per listening socket, then `END`. */
-export function parseWindowsOwners(output: string): Set<number> {
-  const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  if (lines.pop() !== LOOKUP_END || lines.some((line) => !/^\d+$/.test(line)))
-    throw serviceError("PORT_OWNER_UNKNOWN", messages.installService.ownerLookupUnreadable);
-  return new Set(lines.map(Number));
 }
 
 /** `ss -ltnp` output. A listener whose process is hidden (another user's socket without
@@ -38,33 +27,19 @@ export function parseSsOwners(output: string): Set<number> {
   return owners;
 }
 
-function lookupArgv(port: number): string[] {
-  if (process.platform === "win32") {
-    const powershell = join(windowsSystemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    if (!existsSync(powershell))
-      throw serviceError("PORT_OWNER_UNKNOWN", messages.installService.powershellMissing);
-    // CIM rather than Get-NetTCPConnection: no match is an empty result instead of an error, so
-    // every error that remains is a real failure. State 2 is Listen.
-    const query = "Get-CimInstance -Namespace 'ROOT/StandardCimv2' -ClassName 'MSFT_NetTCPConnection' " +
-      `-Filter 'LocalPort = ${port} AND State = 2'`;
-    return [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-      "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; " +
-      `foreach ($row in @(${query})) { $row.OwningProcess }; '${LOOKUP_END}'`];
-  }
-  const ss = Bun.which("ss");
-  if (!ss) throw serviceError("PORT_OWNER_UNKNOWN", messages.installService.ssCommandMissing);
-  return [ss, "-ltnp", "sport", "=", `:${port}`];
-}
-
 /** Every process listening on the TCP port, on any local address, read from the OS listener
  * table. Never inferred from a responding endpoint: another process can serve the same port.
- * Runs as an asynchronous child process, so other requests and cancellation keep being handled
- * while the lookup is in flight. */
+ * Windows answers from an in-process system call in well under a millisecond; `ss` runs as an
+ * asynchronous child process, so other requests and cancellation keep being handled meanwhile. */
 export async function listeningOwners(port: number, signal: AbortSignal): Promise<Set<number>> {
   assertPort(port);
-  const { stdout } = await runCaptured(lookupArgv(port), { signal },
+  signal.throwIfAborted();
+  if (process.platform === "win32") return windowsListeningOwners(port);
+  const ss = Bun.which("ss");
+  if (!ss) throw serviceError("PORT_OWNER_UNKNOWN", messages.installService.ssCommandMissing);
+  const { stdout } = await runCaptured([ss, "-ltnp", "sport", "=", `:${port}`], { signal },
     { timeoutMs: PORT_OWNER_LOOKUP_TIMEOUT_MS, stepName: messages.installSteps.portOwnerLookup });
-  return process.platform === "win32" ? parseWindowsOwners(stdout) : parseSsOwners(stdout);
+  return parseSsOwners(stdout);
 }
 
 /** True only when `pid` is the one and only listener. */

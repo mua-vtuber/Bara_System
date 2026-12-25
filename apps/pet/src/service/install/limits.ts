@@ -65,8 +65,7 @@ export const TUNNEL_KEEPALIVE_INTERVAL_S = 15;
 export const TUNNEL_KEEPALIVE_MAX_MISSED = 3;
 /** Wait for a started SSH tunnel to become the only listener on its local port. */
 export const TUNNEL_OWNER_TIMEOUT_MS = 15_000;
-/** One OS listener-table lookup (`port-owner.ts`). A warm Windows PowerShell CIM query takes under
- * one second; the limit leaves room for a cold PowerShell start right after login. */
+/** One `ss` listener lookup (`port-owner.ts`). Windows reads its listener table in-process and needs no limit. */
 export const PORT_OWNER_LOOKUP_TIMEOUT_MS = 15_000;
 /** One loopback TCP connect that decides whether a listener lookup is needed at all; an unanswered one is
  * handed to the lookup. On Windows a connect to a closed port may be refused only after about 2 seconds

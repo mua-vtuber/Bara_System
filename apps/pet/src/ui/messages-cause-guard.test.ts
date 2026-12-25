@@ -18,7 +18,7 @@ const CAUSE_WRITERS = ["withCause: cause", "withCauseThen: cause"];
  * belong here: the text that writes it is built with `withCause`. */
 const NEEDS_NO_CAUSE_RULE: Record<string, string[]> = {
   "a number: an HTTP status, a count of seconds, a port or an exit code": [
-    "cleanupService.mcp.requestFailed: status", "serverClient.http.failed: status", "connectionErrors.SERVER_INCOMPATIBLE: status",
+    "cleanupService.mcp.requestFailed: status", "installService.ownerLookupFailed: status", "serverClient.http.failed: status", "connectionErrors.SERVER_INCOMPATIBLE: status",
     "connectionErrors.INSTALL_SERVER_TIMEOUT: seconds", "connectionErrors.SSH_SERVER_TIMEOUT: seconds",
     "connectionErrors.REMOTE_PORT_BUSY: port", "installService.stepFailed: exitCode",
     "downloadProgress.models: part", "downloadProgress.models: parts",

@@ -8,17 +8,22 @@
  *                                  잠금 안에서 다시 센다. 지우면 FTS·이름 색인은 트리거가, 속성·개념 연결은 FK CASCADE 가 거둔다.
  *   report_fragment_only_origins — 읽기 전용: 정규식 조각만 있고 LLM 추출 기록이 없어 배포 뒤 백필 후보가 되는 원본(B 6장 10, 설계 2.3)과
  *                                  그중 AI 기록 수.
- *   report_stored_duplicates     — 읽기 전용: 같은 프로젝트 묶음 안 원본끼리 저장 중복 임계(factory 맵) 이상인 쌍. 합치기는 대시보드의
- *                                  중복 합치기 제안(F1)으로 한다.
+ *   report_stored_duplicates     — 읽기 전용: 같은 프로젝트 묶음 안 원본끼리 저장 중복 임계(factory 맵, 긴 글이 낀 쌍은 긴 글 임계)
+ *                                  이상인 쌍. 합치기는 대시보드의 중복 합치기 제안(F1)으로 한다.
  */
 
 import { cosineSimilarity } from "../../embedding/vector-utils.ts";
-import { storeDuplicateThresholdOf } from "../../embedding/factory.ts";
+import {
+  EMBEDDING_LONG_TEXT_STORE_DUPLICATE_THRESHOLDS,
+  storeDuplicateThresholdForText,
+  storeDuplicateThresholdOf,
+} from "../../embedding/factory.ts";
 import { DEFAULT_EMBEDDER_MODEL } from "../../embedding/model-id.ts";
 import { PROJECT_TYPE_NAME } from "../../db/store-internal/project-repository.ts";
 import { aiAuthoredNodeSql } from "../ai-authored.ts";
 import { originNodeSql, regexFragmentSql } from "../derived-node.ts";
 import { inputKindSql, type InputKind } from "../input-kind.ts";
+import { embeddedTextOfRow } from "../node-embedding-text.ts";
 import { projectGroupForWriteSync } from "../project-scope-resolver.ts";
 import { backfillEligibilitySql } from "../../db/store-internal/extraction-state-sql.ts";
 import {
@@ -148,6 +153,8 @@ export const reportFragmentOnlyOriginsItem: OpsRepairItemDef = {
 interface OriginVectorRow {
   id: number;
   project_id: string | null;
+  content: string;
+  embedding_text: string | null;
 }
 
 /** 원본의 프로젝트 묶음 열쇠 — 같은 묶음(옛 글자값과 prj_ 번호)이 같은 열쇠다. 전역(NULL)은 빈 열쇠. */
@@ -171,12 +178,14 @@ export const reportStoredDuplicatesItem: OpsRepairItemDef = {
   embeds: false,
   async preview(ctx): Promise<OpsRepairPreviewBody> {
     const threshold = storeDuplicateThresholdOf(DEFAULT_EMBEDDER_MODEL);
+    const longTextThreshold = EMBEDDING_LONG_TEXT_STORE_DUPLICATE_THRESHOLDS[DEFAULT_EMBEDDER_MODEL];
     const rows = ctx.db.query(
-      `SELECT kn.id AS id, kn.project_id AS project_id FROM knowledge_nodes kn
+      `SELECT kn.id AS id, kn.project_id AS project_id, kn.content AS content, kn.embedding_text AS embedding_text
+         FROM knowledge_nodes kn
         WHERE ${originNodeSql("kn")} AND kn.source_type <> ${sqlText(IMAGE_ASSET_SOURCE_TYPE)} ORDER BY kn.id`,
     ).all() as OriginVectorRow[];
     const vectors = await ctx.store.getVectorsByIds(rows.map((row) => row.id));
-    const groups = new Map<string, Array<{ id: number; vector: Float32Array; length: number }>>();
+    const groups = new Map<string, Array<{ id: number; vector: Float32Array; length: number; threshold: number }>>();
     const keyCache = new Map<string, string>();
     for (const row of rows) {
       const vector = vectors.get(row.id);
@@ -184,7 +193,8 @@ export const reportStoredDuplicatesItem: OpsRepairItemDef = {
       const length = vectorLength(vector);
       if (length === 0) continue; // 길이 0 벡터는 vector_integrity 항목이 맡는다
       const key = projectGroupKey(ctx, row.project_id, keyCache);
-      groups.set(key, [...(groups.get(key) ?? []), { id: row.id, vector, length }]);
+      const rowThreshold = storeDuplicateThresholdForText(DEFAULT_EMBEDDER_MODEL, embeddedTextOfRow(row.content, row.embedding_text));
+      groups.set(key, [...(groups.get(key) ?? []), { id: row.id, vector, length, threshold: rowThreshold }]);
     }
     const targets: OpsRepairTarget[] = [];
     for (const members of groups.values()) {
@@ -193,12 +203,12 @@ export const reportStoredDuplicatesItem: OpsRepairItemDef = {
           const a = members[i]!;
           const b = members[j]!;
           const similarity = cosineSimilarity(a.vector, b.vector) / (a.length * b.length);
-          if (similarity >= threshold) {
+          if (similarity >= Math.max(a.threshold, b.threshold)) {
             targets.push({ id: `${a.id}-${b.id}`, current: { ids: [a.id, b.id], similarity: Number(similarity.toFixed(4)) }, next: null });
           }
         }
       }
     }
-    return { targets, skipped: [], notes: { threshold, origins: rows.length } };
+    return { targets, skipped: [], notes: { threshold, longTextThreshold, origins: rows.length } };
   },
 };

@@ -3,15 +3,19 @@ import type { Embedder, ImageEmbedder } from "./types";
 import { Bgem3Embedder } from "./bge-m3";
 import { Siglip2Embedder, siglip2Embedder } from "./siglip2";
 import { DEFAULT_EMBEDDER_MODEL, VALID_MODELS, type EmbedderModel } from "./model-id";
+import { embeddingInferenceWindowTokensOf } from "./token-limits";
+import { embedTokenUpperBound } from "../memory/token-counter";
 
 // 모델 식별자(model-id.ts)와 임베딩 입력 토큰 상한(token-limits.ts)은 이 파일을 불러오지 않는 모듈에 두고
 // 여기서 다시 내보낸다 — bge-m3.ts → token-counter.ts 가 이 파일을 불러오면 서로 불러오는 고리가 생긴다.
 export { DEFAULT_EMBEDDER_MODEL, type EmbedderModel } from "./model-id";
 export {
+  EMBEDDING_INFERENCE_WINDOW_TOKENS,
   EMBEDDING_INPUT_MAX_TOKENS,
   EMBEDDING_SPECIAL_TOKEN_COUNT,
   EMBEDDING_TOKEN_UPPER_BOUND,
   embeddingContentTokenLimitOf,
+  embeddingInferenceWindowTokensOf,
   embeddingInputMaxTokensOf,
   embeddingSpecialTokenCountOf,
   embeddingTokenUpperBoundOf,
@@ -317,6 +321,25 @@ export const EMBEDDING_STORE_DUPLICATE_THRESHOLDS: Readonly<
 };
 
 /**
+ * 모델 식별자 → 구간으로 나눠 추론하는 긴 글(embed-windows.ts)의 저장 시 유사-중복 차단 임계.
+ *
+ * 긴 글의 벡터는 구간 벡터의 평균이라, 절반이 같으면 나머지가 다른 글이어도 cosine 이 짧은 글 임계(0.89)를 넘는다.
+ *
+ * - bge-m3 → 0.97. **2026-12-25 실측**(설계 문서 9편을 2,500·5,000토큰으로 잘라, 구간 1,024토큰):
+ *     스무 줄에 한 줄을 빼고 끝에 한 줄을 더한 편집본 2쌍  0.991 / 0.999
+ *     앞 절반만 같고 뒤 절반이 다른 글 4쌍                 0.928 / 0.931 / 0.931 / 0.946
+ *     서로 다른 문서 51쌍                                  최고 0.881
+ *   쌍 수가 적은 값이다. 짧은 글 임계와 같이 오탐(별개 글을 막음)을 피하는 쪽으로, 두 갈래 사이의 위쪽에 두었다.
+ *   구간 나누기 이전에 한 번에 추론해 저장한 긴 글의 벡터는 같은 글의 새 벡터와 0.85~0.94 라, 다시 임베딩하기 전에는
+ *   그 글의 편집본을 잡지 못한다(같은 본문은 해시로 흡수되어 상관없다).
+ */
+export const EMBEDDING_LONG_TEXT_STORE_DUPLICATE_THRESHOLDS: Readonly<
+  Record<EmbedderModel, number>
+> = {
+  "bge-m3": 0.97,
+};
+
+/**
  * 모델 식별자에서 저장 시 유사-중복 차단 임계를 돌려준다. aliasThresholdOf 와
  * 같은 양식 — 알 수 없는 값이면 명시 throw (mock/silent fallback 금지).
  */
@@ -328,6 +351,24 @@ export function storeDuplicateThresholdOf(model: EmbedderModel): number {
     );
   }
   return threshold;
+}
+
+/**
+ * 임베딩한 글(nodeEmbeddingText 의 결과)에 맞는 저장 시 유사-중복 차단 임계. 구간으로 나눠 추론할 만큼 길면 긴 글 임계다.
+ *
+ * 토크나이저 없이 도는 동기 판정이라 실제 토큰 대신 상한 어림(embedTokenUpperBound)을 본다. 나눠 추론하는 글은 모두 긴 글로
+ * 판정되고, 한 구간에 조금 못 미치는 글도 긴 글로 판정될 수 있다 — 그때는 덜 막는 쪽으로만 어긋난다.
+ */
+export function storeDuplicateThresholdForText(model: EmbedderModel, embeddedText: string): number {
+  const threshold = storeDuplicateThresholdOf(model);
+  if (embedTokenUpperBound(embeddedText, model) <= embeddingInferenceWindowTokensOf(model)) return threshold;
+  const longTextThreshold = EMBEDDING_LONG_TEXT_STORE_DUPLICATE_THRESHOLDS[model];
+  if (longTextThreshold === undefined) {
+    throw new Error(
+      `Unknown embedding model="${model}" for EMBEDDING_LONG_TEXT_STORE_DUPLICATE_THRESHOLDS. Valid values: ${VALID_MODELS.join(", ")}`,
+    );
+  }
+  return longTextThreshold;
 }
 
 /**

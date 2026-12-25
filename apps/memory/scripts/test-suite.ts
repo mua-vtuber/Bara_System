@@ -2,11 +2,34 @@ import { Glob } from "bun";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readBunfigTestTimeoutMs } from "../../../scripts/bunfig-test-timeout.ts";
+import { ONNX_THREADS_ENV } from "../src/embedding/onnx-session-options.ts";
+import { parallelFromResources, runBatchPool, type ParallelBudget } from "./batch-pool.ts";
 
 type SuiteName = "default" | "heavy" | "all" | "list";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const memoryRoot = dirname(scriptDir);
+
+const GIB = 1024 ** 3;
+
+/**
+ * 동시에 돌릴 묶음 수를 정하는 몫. 무거운 묶음은 파일 하나가 모델(글·재정렬·이미지)을 통째로 올려 순간 메모리가
+ * 6GB 를 넘기도 한다. 상한 4 는 잰 값이다 — 무거운 파일 31개가 차례로 503초, 4개 152초, 6개 150초였다.
+ * 값을 직접 정하려면 BARA_TEST_PARALLEL / BARA_HEAVY_TEST_PARALLEL 을 준다(1 이면 차례로).
+ */
+const PARALLEL_BUDGET: Record<RunKind, ParallelBudget> = {
+  default: { bytesPerBatch: 6 * GIB, coresPerBatch: 6, max: 4 },
+  heavy: { bytesPerBatch: 6 * GIB, coresPerBatch: 6, max: 4 },
+};
+
+/**
+ * 무거운 묶음을 동시에 돌릴 때 프로세스마다 모델이 쓸 CPU 스레드 수. 정하지 않으면 프로세스마다 코어 전부를 쓰려 해
+ * 서로 밀어낸다(무거운 파일 31개를 4개씩: 정하지 않음 327·324초, 4로 정함 238·255초). 사용자가 정한 값이 있으면 그것을 쓴다.
+ */
+const HEAVY_PARALLEL_ONNX_THREADS = "4";
+
+/** 실패한 묶음이 있어도 남은 묶음을 끝까지 돌리게 하는 인자. bun test 로는 넘기지 않는다. */
+const KEEP_GOING_ARG = "--keep-going";
 
 const PURE_EVAL_TESTS = new Set([
   "src/memory/eval/lexical-margin.test.ts",
@@ -48,7 +71,13 @@ function normalizePath(path: string): string {
   return path.split(sep).join("/");
 }
 
-function parseSuite(args: string[]): { suite: SuiteName; rest: string[] } {
+function parseSuite(rawArgs: string[]): {
+  suite: SuiteName;
+  rest: string[];
+  keepGoing: boolean;
+} {
+  const keepGoing = rawArgs.includes(KEEP_GOING_ARG);
+  const args = rawArgs.filter((arg) => arg !== KEEP_GOING_ARG);
   const first = args[0];
   if (
     first === "default" ||
@@ -56,9 +85,9 @@ function parseSuite(args: string[]): { suite: SuiteName; rest: string[] } {
     first === "all" ||
     first === "list"
   ) {
-    return { suite: first, rest: args.slice(1) };
+    return { suite: first, rest: args.slice(1), keepGoing };
   }
-  return { suite: "default", rest: args };
+  return { suite: "default", rest: args, keepGoing };
 }
 
 async function collectTests(): Promise<string[]> {
@@ -114,6 +143,7 @@ async function runBunTest(
   kind: RunKind,
   files: string[],
   rest: string[],
+  keepGoing: boolean,
 ): Promise<number> {
   if (files.length === 0) {
     console.log(`[test-suite] ${kind}: no tests selected`);
@@ -145,40 +175,62 @@ async function runBunTest(
     "--path-ignore-patterns=__bara_test_suite_runner_no_ignore__";
   const fileBatches = chunks(files, batchSize);
 
-  console.log(
-    `[test-suite] ${kind}: ${files.length} files, max-concurrency=${maxConcurrency}, timeout=${timeoutMs}ms, batch-size=${batchSize}, batches=${fileBatches.length}`,
+  const parallel = positiveIntFromEnv(
+    kind === "default" ? "BARA_TEST_PARALLEL" : "BARA_HEAVY_TEST_PARALLEL",
+    parallelFromResources(PARALLEL_BUDGET[kind]),
   );
 
-  for (let index = 0; index < fileBatches.length; index++) {
-    const batch = fileBatches[index]!;
-    console.log(
-      `[test-suite] ${kind}: batch ${index + 1}/${fileBatches.length} (${batch.length === 1 ? batch[0] : `${batch.length} files`})`,
-    );
-    const proc = Bun.spawn(
-      [
-        "bun",
-        "test",
-        ignoreOverrideArg,
-        `--max-concurrency=${maxConcurrency}`,
-        ...timeoutArg,
-        ...rest,
-        ...batch,
-      ],
-      {
-        cwd: memoryRoot,
-        stdin: "inherit",
-        stdout: "inherit",
-        stderr: "inherit",
-      },
-    );
-    const code = await proc.exited;
-    if (code !== 0) return code;
-  }
+  console.log(
+    `[test-suite] ${kind}: ${files.length} files, max-concurrency=${maxConcurrency}, timeout=${timeoutMs}ms, batch-size=${batchSize}, batches=${fileBatches.length}, parallel=${parallel}`,
+  );
 
-  return 0;
+  const env =
+    kind === "heavy" && parallel > 1
+      ? { ...process.env, [ONNX_THREADS_ENV]: process.env[ONNX_THREADS_ENV] ?? HEAVY_PARALLEL_ONNX_THREADS }
+      : process.env;
+
+  const labelOf = (index: number): string => {
+    const batch = fileBatches[index]!;
+    return `batch ${index + 1}/${fileBatches.length} (${batch.length === 1 ? batch[0] : `${batch.length} files`})`;
+  };
+
+  const result = await runBatchPool(
+    fileBatches.length,
+    { parallel, keepGoing },
+    async (index) => {
+      const proc = Bun.spawn(
+        [
+          "bun",
+          "test",
+          ignoreOverrideArg,
+          `--max-concurrency=${maxConcurrency}`,
+          ...timeoutArg,
+          ...rest,
+          ...fileBatches[index]!,
+        ],
+        { cwd: memoryRoot, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { exitCode, output: stdout + stderr };
+    },
+    (index, outcome) => {
+      console.log(`[test-suite] ${kind}: ${labelOf(index)} exit=${outcome.exitCode}`);
+      process.stdout.write(outcome.output);
+    },
+  );
+
+  if (result.failed.length > 0) {
+    console.log(`[test-suite] ${kind}: 실패한 묶음 ${result.failed.length}개, 시작하지 않은 묶음 ${result.notStarted}개`);
+    for (const index of result.failed) console.log(`[test-suite] ${kind}: FAILED ${labelOf(index)}`);
+  }
+  return result.exitCode;
 }
 
-const { suite, rest } = parseSuite(Bun.argv.slice(2));
+const { suite, rest, keepGoing } = parseSuite(Bun.argv.slice(2));
 const allTests = await collectTests();
 const { defaultTests, heavyTests } = await splitTests(allTests);
 
@@ -194,9 +246,10 @@ if (suite === "list") {
 // "all" 은 가벼운 테스트와 무거운 테스트를 각자의 묶음 규칙으로 차례로 돌린다.
 let exitCode = 0;
 if (suite === "default" || suite === "all") {
-  exitCode = await runBunTest("default", defaultTests, rest);
+  exitCode = await runBunTest("default", defaultTests, rest, keepGoing);
 }
-if (exitCode === 0 && (suite === "heavy" || suite === "all")) {
-  exitCode = await runBunTest("heavy", heavyTests, rest);
+if ((exitCode === 0 || keepGoing) && (suite === "heavy" || suite === "all")) {
+  const heavyCode = await runBunTest("heavy", heavyTests, rest, keepGoing);
+  if (exitCode === 0) exitCode = heavyCode;
 }
 process.exit(exitCode);

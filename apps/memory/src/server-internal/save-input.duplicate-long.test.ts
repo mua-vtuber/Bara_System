@@ -13,7 +13,10 @@ import type { Database } from "bun:sqlite";
 import { Bgem3Embedder } from "../embedding/bge-m3.ts";
 import { openMemoryDatabase } from "../db/migrations.ts";
 import { SqliteMemoryStore } from "../db/store.ts";
-import { DEFAULT_EMBEDDER_MODEL, storeDuplicateThresholdOf } from "../embedding/factory.ts";
+import {
+  DEFAULT_EMBEDDER_MODEL, embeddingInferenceWindowTokensOf, storeDuplicateThresholdForText,
+} from "../embedding/factory.ts";
+import type { EmbedTokenizer } from "../memory/token-counter.ts";
 import { exceedsChunkTokenCap } from "../memory/origin-chunks.ts";
 import { MEMORY_DEFAULTS } from "../settings/memory-defaults.ts";
 import { saveTextInput } from "./save-input.ts";
@@ -74,6 +77,13 @@ const MINUTES_COOLING_LAST_CHANGED = MINUTES_COOLING.replace(
   "최종 업체는 다음 주 화요일까지 메일로 정한다.",
 );
 
+/** 냉각 장치 회의록에 이어 붙여 원문을 추론 구간보다 길게 만드는 뒷글. */
+const MINUTES_COOLING_FOLLOW_UP = [
+  "설치 뒤 확인 기록\n새 냉각 장치는 예정보다 이틀 늦게 들어왔다. 바닥 하중은 받침판을 깔아 해결했고, 전기 공사는 하루 만에 끝났다. 첫날 밤에는 문이 덜 닫혀 경보가 한 번 울렸지만 온도는 기준 안에 있었다. 실험 담당은 옮겨 둔 시료를 사흘에 걸쳐 되돌려 놓았고 상한 것은 없었다.",
+  "운영 규칙\n장치 문은 한 번에 일 분 넘게 열어 두지 않는다. 온도 기록은 매주 월요일에 내려받아 보관한다. 필터는 석 달마다 닦고, 닦은 사람이 날짜와 이름을 적는다. 경보가 울리면 시설 관리에 먼저 알리고, 삼십 분 안에 돌아오지 않으면 시료를 옆 실험실 냉장고로 옮긴다.",
+  "비용 정리\n장치 값과 설치비를 더한 금액은 예산보다 조금 적었다. 남은 돈은 예비 필터와 온도 감지기를 사는 데 쓴다. 전기 요금은 한 달 뒤 옛 장치를 쓰던 때와 견주어 보기로 했다. 유지 보수 계약은 일 년 단위로 맺었고 다음 점검은 봄에 한다.",
+].join("\n\n");
+
 function save(content: string, force = false) {
   return saveTextInput(store, { aiRecordsDecompose: false, content, source: "dashboard:manual", projectId: PROJECT, chunking: CHUNKING, force });
 }
@@ -99,7 +109,7 @@ describe("긴 글 유사-중복 (설계 3.5, 판정 R10·R31)", () => {
     const error = await rejection(save(MINUTES_COOLING_LAST_CHANGED));
     // 원본(전체 글)과 비교한다 — 청크가 아니다.
     expect(error.existingId).toBe(first.originNodeId!);
-    expect(error.similarity).toBeGreaterThanOrEqual(storeDuplicateThresholdOf(DEFAULT_EMBEDDER_MODEL));
+    expect(error.similarity).toBeGreaterThanOrEqual(storeDuplicateThresholdForText(DEFAULT_EMBEDDER_MODEL, MINUTES_COOLING_LAST_CHANGED));
     expect((db.query("SELECT COUNT(*) AS c FROM knowledge_nodes").get() as { c: number }).c).toBe(nodesBefore);
   });
 
@@ -120,6 +130,23 @@ describe("긴 글 유사-중복 (설계 3.5, 판정 R10·R31)", () => {
     expect(second.originNodeId).not.toBeNull();
     expect(second.originNodeId).not.toBe(first.originNodeId);
     expect(second.cacheHit).toBe(false);
+  });
+
+  test("구간으로 나눠 추론하는 글: 앞 절반만 같은 글은 저장되고, 끝 한 문장만 바꾼 글은 거절된다", async () => {
+    const tokenizer = (embedder as unknown as { pipe: { tokenizer: EmbedTokenizer } }).pipe.tokenizer;
+    const window = embeddingInferenceWindowTokensOf(DEFAULT_EMBEDDER_MODEL);
+    const original = `${MINUTES_COOLING}\n\n${MINUTES_COOLING_FOLLOW_UP}`;
+    const halfSame = `${MINUTES_COOLING}\n\n${MINUTES_LIBRARY}`;
+    for (const text of [original, halfSame]) {
+      expect(tokenizer.encode(text, { add_special_tokens: false }).length).toBeGreaterThan(window);
+    }
+    const first = await save(original);
+    const other = await save(halfSame);
+    expect(other.cacheHit).toBe(false);
+    expect(other.originNodeId).not.toBe(first.originNodeId);
+
+    const error = await rejection(save(original.replace("다음 점검은 봄에 한다.", "다음 점검은 여름으로 미룬다.")));
+    expect(error.existingId).toBe(first.originNodeId!);
   });
 
   test("같은 긴 글을 다시 저장하면 흡수된다(청크를 다시 만들지 않는다)", async () => {

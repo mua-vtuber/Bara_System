@@ -29,6 +29,18 @@ export const EMBEDDING_SPECIAL_TOKEN_COUNT: Readonly<Record<EmbedderModel, numbe
 };
 
 /**
+ * 모델 식별자 → 추론 한 번에 넣는 글 본문의 최대 토큰 수 단일 출처. 이보다 긴 글은 이 길이 이하 구간으로 나눠 따로
+ * 추론하고 구간 벡터를 합친다(embed-windows.ts).
+ *
+ * - bge-m3 → 1024. **2026-12-25 실측**(이 PC, 다른 작업과 CPU 를 나눠 쓰는 상태): 토큰당 시간이 512토큰 1.10ms,
+ *   1,024토큰 1.44ms, 2,048토큰 2.14ms, 4,096토큰 3.28ms, 8,000토큰 6.70ms 였다. 기본 청크 한도(어림 토큰 2000)의
+ *   한글 청크는 실제 약 1,000토큰이라 나뉘지 않는다. 이 값을 바꾸면 이보다 긴 글의 벡터가 저장된 벡터와 달라진다.
+ */
+export const EMBEDDING_INFERENCE_WINDOW_TOKENS: Readonly<Record<EmbedderModel, number>> = {
+  "bge-m3": 1024,
+};
+
+/**
  * 글자 종류별 "실제 토큰 수 상한" 계수 — embedTokenUpperBound(memory/token-counter.ts)가 쓴다.
  *
  * 상한 = Σ(종류별 글자 수 × 계수) + 한 글자 낱말 수 × singleCharWord + 영숫자 덩어리 안의 바뀜 수 × alnumShift.
@@ -106,6 +118,17 @@ export function embeddingSpecialTokenCountOf(model: EmbedderModel): number {
 /** 글 본문이 쓸 수 있는 토큰 수 = 최대 입력 − 특수 토큰 수(bge-m3 8190). */
 export function embeddingContentTokenLimitOf(model: EmbedderModel): number {
   return embeddingInputMaxTokensOf(model) - embeddingSpecialTokenCountOf(model);
+}
+
+/** 추론 한 번에 넣는 글 본문의 최대 토큰 수. 맵에 없는 모델이면 이름 붙은 오류. */
+export function embeddingInferenceWindowTokensOf(model: EmbedderModel): number {
+  const tokens = EMBEDDING_INFERENCE_WINDOW_TOKENS[model];
+  if (tokens === undefined) {
+    throw new Error(
+      `Unknown embedding model="${model}" for EMBEDDING_INFERENCE_WINDOW_TOKENS. Valid values: ${VALID_MODELS.join(", ")}`,
+    );
+  }
+  return tokens;
 }
 
 /** 글자 종류별 토큰 상한 계수. 맵에 없는 모델이면 이름 붙은 오류. */

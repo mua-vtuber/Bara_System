@@ -93,10 +93,10 @@ export const serviceInstallMessages = {
       "이 포트는 설치된 메모리 서버 설정에 고정되어 있으니, 그 프로그램을 종료한 뒤 다시 시도해 주세요.",
     localPortUnavailable: "다른 서버에 예약되지 않은 로컬 포트를 찾지 못했습니다.",
     rebindTokenMissing: "연결할 서버 인증 정보가 없습니다.",
-    // Who owns a local port (`port-owner.ts`).
+    // Who owns a local port (`port-owner.ts`, `windows-listeners.ts`).
     ownerLookupUnreadable: "로컬 포트를 쓰는 프로그램 조회 결과를 읽지 못했습니다.",
     ownerNoPermission: "로컬 포트를 쓰는 프로그램을 볼 권한이 없어 소유자를 확인할 수 없습니다.",
-    powershellMissing: "Windows PowerShell을 찾지 못해 로컬 포트를 쓰는 프로그램을 확인할 수 없습니다.",
+    ownerLookupFailed: (status: number) => `Windows가 로컬 포트 목록을 알려 주지 않아 포트를 쓰는 프로그램을 확인할 수 없습니다(오류 ${status}).`,
     ssCommandMissing: "ss 명령을 찾지 못해 로컬 포트를 쓰는 프로그램을 확인할 수 없습니다.",
     // The SSH tunnel (`port-owner.ts`, `remote.ts`, `index.ts`).
     /** The tunnel's local address is not `http://127.0.0.1:<port>`: raised where the address is checked
