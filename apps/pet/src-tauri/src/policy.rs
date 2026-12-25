@@ -30,6 +30,7 @@ pub const METHODS: &[&str] = &[
     "backup.join",
     "backup.cancel",
     "selfUpdate.status",
+    "selfUpdate.check",
     "selfUpdate.acknowledge",
     "selfUpdate.install",
     "operation.cancel",
@@ -535,6 +536,16 @@ mod tests {
                     "{label} {method}"
                 );
             }
+        }
+        // Only the settings screen checks on demand; the pet window keeps to the service's own schedule.
+        let check = json!({"id":"k","method":"selfUpdate.check","params":{}});
+        assert!(validate_request("main", &check).is_ok());
+        for label in ["pet", "quick", "bubble"] {
+            assert_eq!(
+                rejection(label, check.clone()),
+                code::HOST_WINDOW_NOT_ALLOWED,
+                "{label}"
+            );
         }
         let install = json!({"id":"i","method":"selfUpdate.install","params":{"version":"0.1.9"}});
         assert!(validate_request("bubble", &install).is_ok());

@@ -61,6 +61,12 @@ pub(crate) fn valid_version(value: &str) -> bool {
         })
 }
 
+/// Which window may open which phase: the pet window and the bubble any, the settings screen (the
+/// main window) only the question its update button asks.
+fn may_open(label: &str, phase: &str) -> bool {
+    matches!(label, "pet" | "bubble") || (label == "main" && phase == "confirm")
+}
+
 /// What `show_update_bubble` does.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Opening {
@@ -158,7 +164,8 @@ fn emit(app: &AppHandle, update: &UpdateBubble, sequence: u64) -> Result<(), Hos
 }
 
 /// The pet window's notice (`phase` = `notice`, by itself) or the update button's question
-/// (`confirm`); the bubble window asks for the question when its notice is clicked. True when the
+/// (`confirm`); the bubble window asks for the question when its notice is clicked, and the main window's
+/// settings screen when its update button is pressed (`confirm` only, see `may_open`). True when the
 /// bubble now shows it; false when a notice must wait (see `decide_open`).
 #[tauri::command]
 pub fn show_update_bubble(
@@ -167,7 +174,7 @@ pub fn show_update_bubble(
     phase: String,
     version: String,
 ) -> Result<bool, HostError> {
-    if !matches!(window.label(), "pet" | "bubble") {
+    if !may_open(window.label(), &phase) {
         return Err(HostError::new(code::HOST_WINDOW_NOT_ALLOWED));
     }
     let state = app.state::<FeedbackState>();
@@ -411,6 +418,17 @@ mod tests {
             decide_step(None, "busy").unwrap_err().code(),
             code::HOST_UPDATE_BUBBLE_STATE
         );
+    }
+
+    #[test]
+    fn the_settings_screen_opens_only_the_question() {
+        for phase in ["notice", "confirm"] {
+            assert!(may_open("pet", phase), "{phase}");
+            assert!(may_open("bubble", phase), "{phase}");
+            assert!(!may_open("quick", phase), "{phase}");
+        }
+        assert!(may_open("main", "confirm"));
+        assert!(!may_open("main", "notice"));
     }
 
     #[test]

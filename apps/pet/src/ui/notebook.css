@@ -210,6 +210,10 @@
 .notebook-settings .backup-settings > .stack-actions .button { flex: 1; padding: 8px 7px; font-size: 12px; white-space: nowrap; }
 .notebook-settings .backup-settings > .stack-actions .primary { background: #ffffff28; color: var(--ink); border-color: #ada79b; }
 .notebook-settings .backup-help > summary { color: var(--muted); font-size: 12px; cursor: pointer; }
+.notebook-settings .version-settings h2 { font-size: 17px; margin: 0 0 6px; }
+.notebook-settings .version-settings .version-current { margin: 0; font-size: 13px; line-height: 1.65; }
+.notebook-settings .version-settings > .stack-actions { margin: 10px 0 0; gap: 7px; }
+.notebook-settings .version-settings > .stack-actions .button { flex: 1; padding: 8px 7px; font-size: 12px; white-space: nowrap; }
 .notebook-settings .license-settings { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-bottom: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .license-dialog .license-heading { margin: 12px 0 4px; font-size: 14px; line-height: 1.5; }
 /* Long license texts scroll inside their own box (focusable, so the keyboard scrolls it) and stay selectable. */

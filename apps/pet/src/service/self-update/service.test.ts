@@ -96,6 +96,21 @@ test("a failed check keeps the version found before, and only a new run of failu
   expect(log.match(/SELF_UPDATE_HTTP/g)?.length).toBe(3);
 });
 
+test("the user's own check asks GitHub again at once and answers with that check's outcome", async () => {
+  const w = world();
+  const service = w.start();
+  w.fail(403);
+  expect(await service.checkNow()).toMatchObject({ check: "failed", available: null, failure: { code: "SELF_UPDATE_HTTP" } });
+  expect(w.releases()).toBe(1);
+  w.fail(null);
+  expect(await service.checkNow()).toMatchObject({ check: "available", available: "0.1.9", failure: null });
+  expect(w.releases()).toBe(2);
+  await Promise.all([service.checkNow(), service.checkNow()]);
+  expect(w.releases()).toBe(3);
+  service.close();
+  await expect(service.checkNow()).rejects.toMatchObject({ code: "SHUTTING_DOWN" });
+});
+
 test("a scheduled check is skipped while the installer downloads", async () => {
   const w = world({ holdDownload: true });
   const service = w.start();

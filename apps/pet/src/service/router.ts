@@ -303,6 +303,7 @@ export class PetService {
       // The pet's own update (docs/decisions/2026-10-14-pet-self-update-spec.md). Outside the connection queue: it never
       // reaches the memory server. The pet window's first status ask of a start begins the checks (`ensureStarted`).
       case "selfUpdate.status": this.selfUpdate.ensureStarted(); return this.selfUpdate.status();
+      case "selfUpdate.check": return this.selfUpdate.checkNow();
       case "selfUpdate.acknowledge": return this.selfUpdate.acknowledge(text(params.version, messages.selfUpdate.versionField));
       case "selfUpdate.install": return this.selfUpdate.install(text(params.version, messages.selfUpdate.versionField), ctx);
       default: throw serviceError("INVALID_INPUT", messages.rpc.unsupportedRequest);

@@ -468,6 +468,8 @@ export interface RpcOperations {
   "backup.join": { params: { kind: BackupJobKind }; result: BackupResult | RestoreResult };
   "backup.cancel": { params: { kind: BackupJobKind }; result: { cancelled: boolean } };
   "selfUpdate.status": { params: Record<string, never>; result: SelfUpdateStatus };
+  /** The settings screen's "업데이트 확인": checks now and answers with that check's outcome. */
+  "selfUpdate.check": { params: Record<string, never>; result: SelfUpdateStatus };
   "selfUpdate.acknowledge": { params: { version: string }; result: SelfUpdateStatus };
   "selfUpdate.install": { params: { version: string }; result: SelfUpdateInstallResult };
   "operation.cancel": { params: { requestId: string }; result: { cancelled: boolean } };
@@ -485,7 +487,7 @@ export const RPC_METHODS: readonly RpcMethod[] = [
   "memory.save", "memory.status", "memory.search", "memory.get", "memory.update", "assistant.ask", "ai.probe", "ai.discover",
   "cleanup.run", "cleanup.list", "cleanup.onSaveStatus", "install.local", "install.remote", "ssh.inspect", "backup.export", "backup.list", "backup.restore",
   "backup.status", "backup.join", "backup.cancel",
-  "selfUpdate.status", "selfUpdate.acknowledge", "selfUpdate.install", "operation.cancel",
+  "selfUpdate.status", "selfUpdate.check", "selfUpdate.acknowledge", "selfUpdate.install", "operation.cancel",
 ];
 export interface RpcRequest { id: string; method: RpcMethod; params: unknown }
 export interface RpcError { code: string; message: string }

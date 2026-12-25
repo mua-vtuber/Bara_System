@@ -77,6 +77,15 @@ export class SelfUpdateService {
     return this.checkRun.join(QUIET);
   }
 
+  /** The user's own check from the settings screen: runs now, or joins the check already running, also while an
+   * installer downloads (that download keeps the release it started with). Its failure is in the status, not thrown. */
+  async checkNow(): Promise<SelfUpdateStatus> {
+    if (this.closed) throw serviceError("SHUTTING_DOWN", messages.rpc.shuttingDown);
+    this.ensureStarted();
+    await this.check();
+    return this.status();
+  }
+
   private async runCheck(signal: AbortSignal): Promise<void> {
     let outcome: CheckOutcome;
     // `fetchLatestRelease` never rejects; a defect that makes it throw anyway is still a failed check, not a lost one.

@@ -12,6 +12,7 @@ import { readOnboarding, startStep, type OnboardingStep } from "./onboarding-mod
 import { elapsedText, entryLine, lastRestoreText, RESTORE_UNSTOPPABLE_STAGES, restoreDoneText } from "./restore-model.ts";
 import { renderLicenses } from "./licenses.ts";
 import { renderRemoteRestorePick } from "./remote-restore-pick.ts";
+import { renderVersion } from "./version-settings.ts";
 import { downloadBar, downloadText } from "./progress-text.ts";
 import { confirmConnection, connectionCredential, enrollmentConnected, leaveSetup, offsiteStatusLines, readServerUpdate, serverUpdateReadNotice, serverUpdateText, stopSetup, tunnelPortText, updateNoticeText,
   type SetupCancellers } from "./settings-helpers.ts";
@@ -518,10 +519,11 @@ export function renderSettings(host: HTMLElement, notice: Notice, done: () => vo
   const autoStart = renderAutoStart(notice);
   const cleanupOnSave = renderCleanupOnSave(notice);
   const backup = renderBackup(notice);
+  const version = renderVersion();
   const settings = element("div", "notebook-settings");
   ai.element.querySelector("summary")?.append(element("small", "notebook-section-hint", messages.settings.aiOptional));
   autoStart.element.prepend(element("h2", "", messages.settings.autoStartHeading));
-  settings.append(element("h1", "notebook-page-title", messages.common.settings), resume, connection.element, ai.element, cleanupOnSave.element, autoStart.element, backup.element, renderLicenses());
+  settings.append(element("h1", "notebook-page-title", messages.common.settings), resume, connection.element, ai.element, cleanupOnSave.element, autoStart.element, backup.element, version.element, renderLicenses());
   host.append(settings);
   if (native) void request("settings.get", {}).then(value => {
     if (!live) return;
@@ -536,5 +538,5 @@ export function renderSettings(host: HTMLElement, notice: Notice, done: () => vo
   if (native) void request("status", {}).then(status => {
     if (live) { connection.showUpdate(status.update ?? null); connection.showServerUpdate(status.serverUpdate ?? null); connection.showTunnelPort(status.tunnelPort ?? null); }
   }).catch(() => {});
-  return () => { live = false; connection.dispose(); ai.dispose(); autoStart.dispose(); cleanupOnSave.dispose(); backup.dispose(); };
+  return () => { live = false; connection.dispose(); ai.dispose(); autoStart.dispose(); cleanupOnSave.dispose(); backup.dispose(); version.dispose(); };
 }
